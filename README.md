@@ -32,8 +32,11 @@ cargo install trunk --version 0.21.14 --locked   # 0.22 needs Rust 1.96+
 safelight serve                                  # http://127.0.0.1:7420
 ```
 
-There is no authentication yet: keep the default localhost address, or only use
-`--addr 0.0.0.0:7420` on a network you trust. For UI work, run `safelight serve` and
+The first time you open it from the same computer, it asks you to create an account
+(or run `safelight user add <name>`; also `user ls`, `user rm`, `user passwd`). Everything
+except the sign-in page then requires signing in, so `--addr 0.0.0.0:7420` is safe on your
+home network. For access from outside, put it behind an HTTPS reverse proxy (cookies are
+marked `Secure` automatically when the proxy sends `X-Forwarded-Proto: https`). For UI work, run `safelight serve` and
 `trunk serve` (in `crates/safelight-web`, port 8080) side by side; trunk proxies the API.
 
 The catalog lives at `~/Library/Application Support/Safelight/catalog.sqlite` (macOS)

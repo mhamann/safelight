@@ -7,6 +7,8 @@
 //! commit in batches, so edits interleave with a running scan instead of waiting for it.
 //! All catalog work runs on Tokio's blocking pool.
 
+pub mod auth;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response as HttpResponse};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use safelight_catalog::{Catalog, CatalogError, ScanEvent, ScanOptions};
 use safelight_core::{CollectionKind, Flag, PhotoFilter, PhotoId};
@@ -31,6 +33,8 @@ use tokio::sync::{broadcast, mpsc};
 use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::auth::{Auth, AuthUser};
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub catalog: PathBuf,
@@ -41,6 +45,9 @@ pub struct ServerConfig {
     pub readers: usize,
     /// Rescan all roots at startup.
     pub scan_on_start: bool,
+    /// Always mark session cookies `Secure` (when serving HTTPS directly; behind a proxy
+    /// `X-Forwarded-Proto: https` is detected automatically).
+    pub secure_cookies: bool,
 }
 
 pub struct AppState {
@@ -51,13 +58,19 @@ pub struct AppState {
     writer: Mutex<Catalog>,
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
+    pub(crate) auth: Auth,
 }
 
 type CatResult<T> = safelight_catalog::Result<T>;
 
 impl AppState {
     pub fn open(catalog: &Path, readers: usize) -> CatResult<Arc<Self>> {
-        let writer = Catalog::open(catalog)?;
+        Self::open_with(catalog, readers, false)
+    }
+
+    pub fn open_with(catalog: &Path, readers: usize, secure_cookies: bool) -> CatResult<Arc<Self>> {
+        let mut writer = Catalog::open(catalog)?;
+        writer.purge_expired_sessions()?;
         let previews_dir = writer.previews_dir().to_path_buf();
         let readers = (0..readers.max(1))
             .map(|_| Catalog::open(catalog).map(Mutex::new))
@@ -71,6 +84,7 @@ impl AppState {
             writer: Mutex::new(writer),
             events,
             scanning: AtomicBool::new(false),
+            auth: Auth::new(secure_cookies),
         }))
     }
 
@@ -335,12 +349,22 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    user: AuthUser,
+    headers: axum::http::HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> HttpResponse {
+    // Cookies ride along on cross-site WebSocket handshakes; refuse other origins.
+    if !auth::same_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.max_message_size(16 << 20)
-        .on_upgrade(move |socket| client_session(socket, state))
+        .on_upgrade(move |socket| client_session(socket, state, user))
+        .into_response()
 }
 
-async fn client_session(socket: WebSocket, state: Arc<AppState>) {
+async fn client_session(socket: WebSocket, state: Arc<AppState>, user: AuthUser) {
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
     let mut events = state.subscribe();
@@ -349,7 +373,14 @@ async fn client_session(socket: WebSocket, state: Arc<AppState>) {
     let writer = tokio::spawn(async move {
         loop {
             let bytes = tokio::select! {
-                Some(bytes) = out_rx.recv() => bytes,
+                bytes = out_rx.recv() => match bytes {
+                    Some(bytes) => bytes,
+                    // Reader finished (client left or session revoked): close politely.
+                    None => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                },
                 event = events.recv() => match event {
                     Ok(event) => encode(&ServerMessage::Event(event)),
                     // Fell behind: tell the client to resync rather than replaying.
@@ -367,6 +398,14 @@ async fn client_session(socket: WebSocket, state: Arc<AppState>) {
         match message {
             Message::Binary(bytes) => match decode::<ClientMessage>(&bytes) {
                 Ok(ClientMessage { id, request }) => {
+                    // Signed out (or password changed) since connecting: hang up.
+                    if state.authenticate(user.token_hash).await.is_none() {
+                        let body = Err("unauthorized: sign in again".to_owned());
+                        let _ = out_tx
+                            .send(encode(&ServerMessage::Response { id, body }))
+                            .await;
+                        break;
+                    }
                     // Requests run concurrently; a slow query never blocks a rating change.
                     let (state, out_tx) = (state.clone(), out_tx.clone());
                     tokio::spawn(async move {
@@ -382,10 +421,19 @@ async fn client_session(socket: WebSocket, state: Arc<AppState>) {
             _ => {}
         }
     }
-    writer.abort();
+    // Let the writer flush pending responses and send a close frame; don't wait forever.
+    drop(out_tx);
+    let abort = writer.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .is_err()
+    {
+        abort.abort();
+    }
 }
 
 async fn preview(
+    _user: AuthUser,
     State(state): State<Arc<AppState>>,
     UrlPath((id, edge)): UrlPath<(PhotoId, u32)>,
     Query(query): Query<HashMap<String, String>>,
@@ -401,7 +449,8 @@ async fn preview(
         if let Ok(bytes) = tokio::fs::read(&path).await {
             // Versioned URLs never change content, so browsers can skip revalidation.
             let cache = if query.contains_key("r") {
-                "public, max-age=31536000, immutable"
+                // Private: these are personal photos; no shared/proxy caching.
+                "private, max-age=31536000, immutable"
             } else {
                 "no-cache"
             };
@@ -429,6 +478,10 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/ws", get(ws_handler))
         .route("/preview/{id}/{edge}", get(preview))
         .route("/health", get(|| async { "ok" }))
+        .route("/auth/status", get(auth::status))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/setup", post(auth::setup))
+        .route("/auth/logout", post(auth::logout))
         .with_state(state);
     let app = match web_dir.filter(|d| d.join("index.html").is_file()) {
         Some(dir) => api
@@ -439,8 +492,17 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
 }
 
 pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
-    let state = AppState::open(&config.catalog, config.readers)
+    let state = AppState::open_with(&config.catalog, config.readers, config.secure_cookies)
         .map_err(|e: CatalogError| anyhow::anyhow!(e))?;
+    let users = state
+        .read(|c| c.user_count())
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if users == 0 {
+        tracing::warn!(
+            "no accounts yet: open Safelight in a browser on this computer to create one, or run `safelight user add`"
+        );
+    }
     if config.scan_on_start {
         let _ = state.start_rescan();
     }
@@ -454,10 +516,13 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     let app = router(state, config.web_dir.as_deref());
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
     tracing::info!("Safelight listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
 }

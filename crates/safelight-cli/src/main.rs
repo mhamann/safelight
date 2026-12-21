@@ -109,8 +109,8 @@ enum Command {
     Maintain,
     /// Run the server: web app, previews, and the live-sync API.
     Serve {
-        /// Listen address. `0.0.0.0:7420` exposes it to your network; there is no
-        /// authentication yet, so only do that on a network you trust.
+        /// Listen address. `0.0.0.0:7420` makes it reachable from your network (sign-in
+        /// required). For access from outside your network, put it behind HTTPS.
         #[arg(long, default_value = "127.0.0.1:7420")]
         addr: std::net::SocketAddr,
         /// Built web app directory (defaults to the in-tree `safelight-web/dist`).
@@ -119,6 +119,34 @@ enum Command {
         /// Rescan all roots at startup.
         #[arg(long)]
         scan: bool,
+        /// Always mark session cookies Secure (when this server itself is served over
+        /// HTTPS; behind a proxy, `X-Forwarded-Proto: https` is detected automatically).
+        #[arg(long)]
+        secure_cookies: bool,
+    },
+    /// Manage accounts that can sign in to the web app.
+    #[command(subcommand)]
+    User(UserCmd),
+}
+
+#[derive(Subcommand)]
+enum UserCmd {
+    /// Create an account (prompts for the password).
+    Add {
+        username: String,
+        /// Read the password from the first line of stdin instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// List accounts and their active sessions.
+    Ls,
+    /// Delete an account and sign it out everywhere.
+    Rm { username: String },
+    /// Change a password; signs the account out everywhere.
+    Passwd {
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
     },
 }
 
@@ -261,6 +289,7 @@ fn run(cli: Cli) -> Result<()> {
         addr,
         web_dir,
         scan,
+        secure_cookies,
     } = cli.command
     {
         let web_dir = web_dir.or_else(|| {
@@ -273,6 +302,7 @@ fn run(cli: Cli) -> Result<()> {
             web_dir,
             readers: 4,
             scan_on_start: scan,
+            secure_cookies,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
     }
@@ -540,6 +570,52 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),
         Command::Serve { .. } => unreachable!("handled above"),
+        Command::User(cmd) => match cmd {
+            UserCmd::Add {
+                username,
+                password_stdin,
+            } => {
+                safelight_catalog::auth::validate_username(&username)?;
+                if cat.credentials(&username)?.is_some() {
+                    bail!("user {username:?} already exists");
+                }
+                let hash = new_password_hash(password_stdin)?;
+                cat.create_user(&username, &hash)?;
+                println!("created {username}");
+            }
+            UserCmd::Ls => {
+                let users = cat.users()?;
+                if users.is_empty() {
+                    println!("no accounts yet (create one with `safelight user add <name>`)");
+                }
+                for u in users {
+                    let created = chrono::DateTime::from_timestamp(u.created_at, 0)
+                        .map(|t| t.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    println!(
+                        "{:<24} created {created}  {} active session(s)",
+                        u.username, u.active_sessions
+                    );
+                }
+            }
+            UserCmd::Rm { username } => {
+                if !cat.delete_user(&username)? {
+                    bail!("no user {username:?}");
+                }
+                println!("deleted {username} (signed out everywhere within a minute)");
+            }
+            UserCmd::Passwd {
+                username,
+                password_stdin,
+            } => {
+                if cat.credentials(&username)?.is_none() {
+                    bail!("no user {username:?}");
+                }
+                let hash = new_password_hash(password_stdin)?;
+                cat.set_password(&username, &hash)?;
+                println!("password changed for {username} (signed out everywhere within a minute)");
+            }
+        },
     }
     Ok(())
 }
@@ -849,6 +925,24 @@ fn resolve(cat: &Catalog, target: &str) -> Result<PhotoId> {
     let path = Path::new(target);
     cat.photo_id_for_path(path)?
         .ok_or_else(|| anyhow!("{target} is not a photo id or a cataloged file"))
+}
+
+/// Prompt (twice) or read stdin for a new password, validate it, and hash it.
+fn new_password_hash(from_stdin: bool) -> Result<String> {
+    let password = if from_stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_owned()
+    } else {
+        let first = rpassword::prompt_password("New password: ")?;
+        let again = rpassword::prompt_password("Repeat password: ")?;
+        if first != again {
+            bail!("passwords don't match");
+        }
+        first
+    };
+    safelight_server::auth::validate_password(&password).map_err(|e| anyhow!(e))?;
+    safelight_server::auth::hash_password(&password).map_err(|e| anyhow!(e))
 }
 
 fn report_changed(n: u64, verb: &str) {

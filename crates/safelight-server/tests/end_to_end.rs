@@ -1,89 +1,11 @@
 //! Boots a real server on a random port and talks to it like the web app does.
 
-use std::io::Cursor;
-use std::path::Path;
-use std::time::Duration;
+mod common;
 
-use futures_util::{SinkExt, StreamExt};
+use common::*;
 use safelight_catalog::Catalog;
 use safelight_core::{Flag, PhotoFilter};
-use safelight_protocol::{
-    ClientMessage, Event, PROTOCOL_VERSION, Request, Response, ServerMessage, decode, encode,
-};
-use safelight_server::{AppState, router};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_tungstenite::tungstenite::Message;
-
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-fn write_jpeg(path: &Path, seed: u8) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let img = image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([seed, x as u8, y as u8]));
-    let mut buf = Vec::new();
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Jpeg)
-        .unwrap();
-    std::fs::write(path, buf).unwrap();
-}
-
-async fn connect(addr: std::net::SocketAddr) -> Ws {
-    tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-        .await
-        .unwrap()
-        .0
-}
-
-async fn send(ws: &mut Ws, id: u32, request: Request) {
-    ws.send(Message::Binary(
-        encode(&ClientMessage { id, request }).into(),
-    ))
-    .await
-    .unwrap();
-}
-
-async fn next(ws: &mut Ws) -> ServerMessage {
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
-            .await
-            .expect("timed out")
-            .unwrap()
-            .unwrap();
-        if let Message::Binary(bytes) = msg {
-            return decode(&bytes).unwrap();
-        }
-    }
-}
-
-/// Next response with `id`, skipping events.
-async fn response(ws: &mut Ws, id: u32) -> Response {
-    loop {
-        if let ServerMessage::Response { id: got, body } = next(ws).await {
-            assert_eq!(got, id);
-            return body.expect("request failed");
-        }
-    }
-}
-
-async fn event(ws: &mut Ws, matches: impl Fn(&Event) -> bool) -> Event {
-    loop {
-        if let ServerMessage::Event(e) = next(ws).await
-            && matches(&e)
-        {
-            return e;
-        }
-    }
-}
-
-async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
-    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
-    String::from_utf8_lossy(&out).into_owned()
-}
+use safelight_protocol::{Event, PROTOCOL_VERSION, Request, Response, ServerMessage};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn browse_edit_and_live_sync() {
@@ -97,13 +19,13 @@ async fn browse_edit_and_live_sync() {
         .scan(&lib, &Default::default(), &mut |_| {})
         .unwrap();
 
-    let state = AppState::open(&catalog, 2).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(axum::serve(listener, router(state, None)).into_future());
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let auth = cookie(&token);
 
-    let mut a = connect(addr).await;
-    let mut b = connect(addr).await;
+    let mut a = connect(addr, &token).await;
+    let mut b = connect(addr, &token).await;
     send(
         &mut a,
         1,
@@ -214,19 +136,32 @@ async fn browse_edit_and_live_sync() {
     assert_eq!(detail.keywords, ["Holidays/Christmas"]);
 
     // Previews are plain HTTP with immutable caching on versioned URLs.
-    let res = http_get(addr, &format!("/preview/{id}/2048?r=1")).await;
-    assert!(res.starts_with("HTTP/1.1 200"), "{res:.200}");
-    assert!(res.to_lowercase().contains("content-type: image/jpeg"));
-    assert!(res.contains("immutable"));
-    assert!(
-        http_get(addr, "/preview/999999/512")
-            .await
-            .starts_with("HTTP/1.1 404")
+    let with_cookie = [("Cookie", auth.as_str())];
+    let res = http(
+        addr,
+        "GET",
+        &format!("/preview/{id}/2048?r=1"),
+        &with_cookie,
+        "",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("content-type").as_deref(), Some("image/jpeg"));
+    assert_eq!(
+        res.header("cache-control").as_deref(),
+        Some("private, max-age=31536000, immutable")
     );
-    assert!(
-        http_get(addr, &format!("/preview/{id}/77"))
+    assert_eq!(
+        http(addr, "GET", "/preview/999999/512", &with_cookie, "")
             .await
-            .starts_with("HTTP/1.1 404")
+            .status,
+        404
+    );
+    assert_eq!(
+        http(addr, "GET", &format!("/preview/{id}/77"), &with_cookie, "")
+            .await
+            .status,
+        404
     );
 
     // Background rescan reports progress and completion to everyone.

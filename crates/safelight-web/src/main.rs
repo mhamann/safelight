@@ -1,6 +1,7 @@
 //! Safelight web app (Leptos, client-side rendered, compiled to WASM by trunk).
 
 mod api;
+mod auth;
 mod grid;
 mod loupe;
 mod panels;
@@ -13,6 +14,7 @@ use safelight_core::{ColorLabel, Flag, SortOrder};
 use web_sys::KeyboardEvent;
 
 use crate::api::Status;
+use crate::auth::{AuthScreen, Phase};
 use crate::grid::Grid;
 use crate::loupe::Loupe;
 use crate::panels::{Inspector, Sidebar};
@@ -25,6 +27,22 @@ fn main() {
 
 #[component]
 fn Root() -> impl IntoView {
+    let phase = RwSignal::new(Phase::Checking);
+    leptos::task::spawn_local(async move {
+        match auth::status().await {
+            Ok(s) => phase.set(auth::phase_for(&s)),
+            Err(e) => phase.set(Phase::Offline(e)),
+        }
+    });
+    move || match phase.get() {
+        Phase::SignedIn(username) => view! { <Library username=username phase=phase /> }.into_any(),
+        Phase::Checking => view! { <div class="auth-screen"></div> }.into_any(),
+        _ => view! { <AuthScreen phase=phase /> }.into_any(),
+    }
+}
+
+#[component]
+fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
     let app = App::new();
     let search_box = NodeRef::<Input>::new();
 
@@ -50,13 +68,34 @@ fn Root() -> impl IntoView {
         move |event| app.handle_event(event),
         move |status| {
             app.connection.set(status);
-            if status == Status::Connected {
-                // (Re)connected: everything may have changed while we were away.
-                app.reload(app.filter_untracked());
-                app.refresh_sidebar();
+            match status {
+                Status::Connected => {
+                    // (Re)connected: everything may have changed while we were away.
+                    app.reload(app.filter_untracked());
+                    app.refresh_sidebar();
+                }
+                // A dropped socket may mean the session ended (signed out elsewhere,
+                // password changed): if so, go back to the sign-in screen.
+                Status::Disconnected => leptos::task::spawn_local(async move {
+                    if let Ok(s) = auth::status().await
+                        && !s.authenticated
+                    {
+                        api::stop();
+                        phase.set(auth::phase_for(&s));
+                    }
+                }),
+                Status::Connecting => {}
             }
         },
     );
+    on_cleanup(api::stop);
+    let sign_out = move |_| {
+        leptos::task::spawn_local(async move {
+            auth::logout().await;
+            api::stop();
+            phase.set(Phase::Login);
+        });
+    };
 
     // Re-query whenever any filter input changes.
     Effect::new(move |prev: Option<()>| {
@@ -188,6 +227,9 @@ fn Root() -> impl IntoView {
                         }}
                     </span>
                     <span class="spacer"></span>
+                    <button class="signout" title="Sign out" on:click=sign_out>
+                        {username.clone()} " · Sign out"
+                    </button>
                     <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E views"</span>
                 </footer>
             </main>

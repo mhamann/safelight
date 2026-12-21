@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub mod auth;
 mod edit;
 mod fts;
 mod lightroom;
@@ -43,6 +44,7 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_preview_rev.sql"),
+    include_str!("../migrations/003_auth.sql"),
 ];
 
 /// A top-level folder Safelight watches.

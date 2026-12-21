@@ -11,6 +11,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["std", "clo
 clap = { version = "4.6.10", features = ["derive", "env"] }
 directories = "6.0.0"
 indicatif = "0.18.6"
+rpassword = "7.5.5"
 safelight-catalog = { version = "0.1.0", path = "../safelight-catalog" }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
 safelight-server = { version = "0.1.0", path = "../safelight-server" }

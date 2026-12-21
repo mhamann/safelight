@@ -190,3 +190,26 @@ input:focus, select:focus { border-color: var(--accent); }
   .toolbar .search { width: 140px; }
   .hint { display: none; }
 }
+
+/* ---------- sign in ---------- */
+.auth-screen {
+  height: 100vh; display: grid; place-items: center;
+  background: radial-gradient(ellipse at top, #2a2420 0%, var(--bg) 60%);
+}
+.auth-card {
+  width: min(360px, calc(100vw - 32px)); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 12px; padding: 28px 28px 24px; box-shadow: 0 20px 60px #0008;
+}
+.auth-card .brand { padding: 0 0 6px; font-size: 22px; }
+.auth-card form { display: flex; flex-direction: column; gap: 10px; }
+.auth-card input { padding: 9px 11px; font-size: 14px; }
+.auth-note { color: var(--muted); margin: 0 0 6px; }
+.auth-note code { color: var(--text); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+.auth-hint { color: var(--muted); font-size: 12px; margin: -4px 0 0; }
+.auth-error { color: var(--reject); min-height: 1.2em; font-size: 13px; }
+button.primary {
+  background: var(--accent); color: #1a1205; font-weight: 600; border-radius: 7px; padding: 9px;
+}
+button.primary:disabled { opacity: 0.6; cursor: default; }
+.signout { color: var(--muted); font-size: 12px; }
+.signout:hover { color: var(--text); }

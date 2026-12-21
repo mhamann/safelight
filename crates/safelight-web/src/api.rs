@@ -32,6 +32,10 @@ struct Conn {
     pending: HashMap<u32, Pending>,
     next_id: u32,
     retry_ms: i32,
+    /// False after `stop()`: no reconnecting, no callbacks.
+    active: bool,
+    /// Identifies the current socket so handlers of an old one can't clobber state.
+    generation: u32,
     on_event: Option<Rc<dyn Fn(Event)>>,
     on_status: Option<Rc<dyn Fn(Status)>>,
 }
@@ -44,6 +48,8 @@ thread_local! {
         pending: HashMap::new(),
         next_id: 1,
         retry_ms: 250,
+        active: false,
+        generation: 0,
         on_event: None,
         on_status: None,
     });
@@ -55,8 +61,37 @@ pub fn start(on_event: impl Fn(Event) + 'static, on_status: impl Fn(Status) + 's
         let mut c = c.borrow_mut();
         c.on_event = Some(Rc::new(on_event));
         c.on_status = Some(Rc::new(on_status));
+        c.active = true;
+        c.retry_ms = 250;
     });
     connect();
+}
+
+/// Close the connection for good (e.g. after signing out) and fail pending requests.
+pub fn stop() {
+    let (ws, pending) = CONN.with(|c| {
+        let mut c = c.borrow_mut();
+        c.active = false;
+        c.open = false;
+        c.generation = c.generation.wrapping_add(1);
+        c.on_event = None;
+        c.on_status = None;
+        c.queue.clear();
+        (c.ws.take(), std::mem::take(&mut c.pending))
+    });
+    if let Some(ws) = ws {
+        let _ = ws.close();
+    }
+    for (_, tx) in pending {
+        let _ = tx.send(Err("signed out".into()));
+    }
+}
+
+fn is_current(generation: u32) -> bool {
+    CONN.with(|c| {
+        let c = c.borrow();
+        c.active && c.generation == generation
+    })
 }
 
 fn status(s: Status) {
@@ -77,6 +112,12 @@ fn ws_url() -> String {
 }
 
 fn connect() {
+    let generation = CONN.with(|c| {
+        let mut c = c.borrow_mut();
+        c.generation = c.generation.wrapping_add(1);
+        c.active.then_some(c.generation)
+    });
+    let Some(generation) = generation else { return };
     status(Status::Connecting);
     let ws = match WebSocket::new(&ws_url()) {
         Ok(ws) => ws,
@@ -88,6 +129,9 @@ fn connect() {
     ws.set_binary_type(BinaryType::Arraybuffer);
 
     let onopen = Closure::<dyn FnMut()>::new(move || {
+        if !is_current(generation) {
+            return;
+        }
         let ready = CONN.with(|c| {
             let mut c = c.borrow_mut();
             c.open = true;
@@ -114,6 +158,9 @@ fn connect() {
     onopen.forget();
 
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
+        if !is_current(generation) {
+            return;
+        }
         let bytes = js_sys::Uint8Array::new(&ev.data()).to_vec();
         match decode::<ServerMessage>(&bytes) {
             Ok(ServerMessage::Response {
@@ -141,6 +188,9 @@ fn connect() {
     onmessage.forget();
 
     let onclose = Closure::<dyn FnMut()>::new(move || {
+        if !is_current(generation) {
+            return;
+        }
         let pending = CONN.with(|c| {
             let mut c = c.borrow_mut();
             c.open = false;
@@ -160,6 +210,9 @@ fn connect() {
 }
 
 fn schedule_reconnect() {
+    if !CONN.with(|c| c.borrow().active) {
+        return;
+    }
     let delay = CONN.with(|c| {
         let mut c = c.borrow_mut();
         let d = c.retry_ms;

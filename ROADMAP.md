@@ -74,7 +74,13 @@ Done:
   headers, rescan) plus a DevTools-driven browser run against the real library.
 
 Remaining for Stage 2:
-- [ ] **Authentication** (login + session cookie) before binding beyond localhost.
+- [x] **Authentication**: Argon2id passwords; random session tokens in `HttpOnly;
+      SameSite=Lax` cookies (only their BLAKE3 hash is stored); 30-day sliding expiry;
+      per-IP lockout after 5 failures; constant-time-ish unknown-user handling; Origin
+      checks on login/logout/setup and the WebSocket; first account creatable only from
+      the server's own machine (not via a proxy) or with `safelight user add`; logout
+      and password changes revoke open WebSockets; `Secure` cookies behind HTTPS proxies.
+- [ ] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor).
 - [ ] Embed the built web app in the server binary (single-file deploy).
 - [ ] Filmstrip in loupe; compare/survey views (side-by-side culling).
 - [ ] Page grid results for very large libraries (>100k) instead of one response.
