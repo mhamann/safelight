@@ -6,6 +6,7 @@
 
 pub mod color;
 pub mod develop;
+pub mod icc;
 #[cfg(feature = "raw")]
 pub mod raw;
 

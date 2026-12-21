@@ -1,0 +1,447 @@
+//! Importing from a memory card (or any folder) into the library: copy, or convert
+//! proprietary raws to DNG, into `<destination>/YYYY/YYYY-MM-DD/`, then catalog.
+//!
+//! Safety rules:
+//! - The source is only ever read. Nothing is moved or deleted.
+//! - Every written file is fsynced, read back and re-hashed before it gets its final
+//!   name, so a flaky card reader or network share can't leave a corrupt photo behind.
+//! - Existing library files are never overwritten: a different photo with the same name
+//!   gets a `-2`, `-3`... suffix.
+//! - Re-importing the same card is a no-op: source files are recognized by content hash,
+//!   including after DNG conversion (the `import_sources` table remembers them).
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{Datelike, NaiveDate};
+use rayon::prelude::*;
+use rusqlite::params;
+use safelight_core::MediaKind;
+
+use crate::scan::{ScanReport, discover, file_for_path};
+use crate::{Catalog, CatalogError, Result, ScanOptions, now};
+
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    /// Library folder to import into (photos land in `YYYY/YYYY-MM-DD/` below it).
+    pub destination: PathBuf,
+    /// Convert proprietary raws (CR3, NEF, ARW...) to lossless DNG on the way in.
+    pub convert_to_dng: bool,
+    /// Plan only: report what would happen, write nothing.
+    pub dry_run: bool,
+    /// How the imported files are cataloged afterwards.
+    pub scan: ScanOptions,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ImportReport {
+    pub found: u64,
+    pub imported: u64,
+    pub converted: u64,
+    /// Already in the library (same content), so skipped.
+    pub already_in_library: u64,
+    pub bytes_written: u64,
+    /// `(source, destination)` for every file imported (or, in a dry run, to be imported).
+    pub planned: Vec<(PathBuf, PathBuf)>,
+    pub failed: Vec<(PathBuf, String)>,
+    pub scan: Option<ScanReport>,
+    pub elapsed_ms: u64,
+}
+
+/// A source file ready to be written.
+struct Ready {
+    source: PathBuf,
+    source_hash: [u8; 32],
+    dest_dir: String,
+    dest_name: String,
+    bytes: Arc<Vec<u8>>,
+    converted: bool,
+}
+
+enum Prepared {
+    Ready(Ready),
+    Known,
+}
+
+fn date_folder(date: NaiveDate) -> String {
+    format!(
+        "{:04}/{:04}-{:02}-{:02}",
+        date.year(),
+        date.year(),
+        date.month(),
+        date.day()
+    )
+}
+
+fn file_date(path: &Path) -> Option<NaiveDate> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(chrono::DateTime::<chrono::Local>::from(modified).date_naive())
+}
+
+fn to_dng(data: Arc<Vec<u8>>, name: &str) -> std::result::Result<Vec<u8>, String> {
+    use rawler::dng::convert::{ConvertParams, convert_raw_source};
+    let params = ConvertParams {
+        embedded: false,
+        software: concat!("Safelight ", env!("CARGO_PKG_VERSION")).into(),
+        ..Default::default()
+    };
+    let source = rawler::rawsource::RawSource::new_from_shared_vec(data);
+    let mut out = Cursor::new(Vec::new());
+    convert_raw_source(&source, &mut out, name, &params)
+        .map_err(|e| format!("DNG conversion: {e}"))?;
+    Ok(out.into_inner())
+}
+
+fn prepare(
+    found: &crate::scan::Found,
+    known: &HashSet<[u8; 32]>,
+    opts: &ImportOptions,
+) -> std::result::Result<Prepared, String> {
+    let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
+    let source_hash = *blake3::hash(&data).as_bytes();
+    if known.contains(&source_hash) {
+        return Ok(Prepared::Known);
+    }
+    let meta =
+        safelight_decode::read_metadata(&found.abs, found.kind, data.clone()).unwrap_or_default();
+    let date = meta
+        .capture_time
+        .map(|t| t.date())
+        .or_else(|| file_date(&found.abs))
+        .ok_or("no capture date and no file date")?;
+    let convert = opts.convert_to_dng && found.kind == MediaKind::Raw;
+    let (dest_name, bytes) = if convert {
+        let stem = Path::new(&found.name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Dry runs only plan; skip the (expensive) conversion.
+        let bytes = if opts.dry_run {
+            Arc::new(Vec::new())
+        } else {
+            Arc::new(to_dng(data, &found.name)?)
+        };
+        (format!("{stem}.dng"), bytes)
+    } else {
+        (found.name.clone(), data)
+    };
+    Ok(Prepared::Ready(Ready {
+        source: found.abs.clone(),
+        source_hash,
+        dest_dir: date_folder(date),
+        dest_name,
+        bytes,
+        converted: convert,
+    }))
+}
+
+/// Write `bytes` to `dir/name` (or a suffixed name if a different file is there).
+/// Returns the final path, or `None` if an identical file already exists.
+fn write_verified(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::result::Result<Option<PathBuf>, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let hash = blake3::hash(bytes);
+    let (stem, ext) = name
+        .rsplit_once('.')
+        .map(|(s, e)| (s, format!(".{e}")))
+        .unwrap_or((name, String::new()));
+    let mut target = dir.join(name);
+    let mut n = 1;
+    while target.exists() {
+        if fs::read(&target).is_ok_and(|existing| blake3::hash(&existing) == hash) {
+            return Ok(None);
+        }
+        n += 1;
+        target = dir.join(format!("{stem}-{n}{ext}"));
+    }
+    // Hidden temp name: scans ignore dotfiles, so a crash never catalogs a partial file.
+    let tmp = dir.join(format!(".{name}.safelight-import"));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    match fs::read(&tmp) {
+        Ok(back) if blake3::hash(&back) == hash => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "verification failed writing {}: content differs after write",
+                target.display()
+            ));
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("verify {}: {e}", tmp.display()));
+        }
+    }
+    fs::rename(&tmp, &target).map_err(|e| format!("rename to {}: {e}", target.display()))?;
+    Ok(Some(target))
+}
+
+impl Catalog {
+    pub fn import_from(
+        &mut self,
+        source: &Path,
+        opts: &ImportOptions,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<ImportReport> {
+        let started = Instant::now();
+        if !source.is_dir() {
+            return Err(CatalogError::RootUnavailable(source.to_path_buf()));
+        }
+        let source = source.canonicalize()?;
+        if !opts.dry_run {
+            fs::create_dir_all(&opts.destination)?;
+        }
+        let dest = opts
+            .destination
+            .canonicalize()
+            .unwrap_or_else(|_| opts.destination.clone());
+        if source.starts_with(&dest) || dest.starts_with(&source) {
+            return Err(CatalogError::Invalid(format!(
+                "source {} and destination {} overlap",
+                source.display(),
+                dest.display()
+            )));
+        }
+        // The destination must be inside a library root so the new files get cataloged.
+        let root = match self.root_for_path(&dest)? {
+            Some(r) => Some(r),
+            None if opts.dry_run => None,
+            None => Some(self.add_root(&dest)?),
+        };
+
+        let mut report = ImportReport::default();
+        let mut walk = ScanReport::default();
+        let found = discover(&source, &mut walk);
+        report.failed.extend(walk.failed);
+        report.found = found.len() as u64;
+        let total = report.found;
+
+        let known: HashSet<[u8; 32]> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT hash FROM files UNION SELECT source_hash FROM import_sources")?;
+            stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?
+                .filter_map(|h| h.ok().and_then(|h| h.try_into().ok()))
+                .collect()
+        };
+
+        let mut imported: Vec<([u8; 32], String, PathBuf)> = Vec::new();
+        let (sender, receiver) =
+            crossbeam_channel::bounded::<(PathBuf, std::result::Result<Prepared, String>)>(8);
+        std::thread::scope(|s| {
+            let known = &known;
+            s.spawn(move || {
+                found.into_par_iter().for_each_with(sender, |tx, f| {
+                    let result = prepare(&f, known, opts);
+                    let _ = tx.send((f.abs, result));
+                });
+            });
+
+            let mut seen_in_batch: HashSet<[u8; 32]> = HashSet::new();
+            let mut done = 0;
+            for (path, result) in receiver {
+                done += 1;
+                match result {
+                    Err(e) => report.failed.push((path, e)),
+                    Ok(Prepared::Known) => report.already_in_library += 1,
+                    // The same photo twice on one card (e.g. copied folders): import once.
+                    Ok(Prepared::Ready(r)) if !seen_in_batch.insert(r.source_hash) => {
+                        report.already_in_library += 1
+                    }
+                    Ok(Prepared::Ready(r)) => {
+                        let dir = dest.join(&r.dest_dir);
+                        if opts.dry_run {
+                            report.planned.push((r.source, dir.join(&r.dest_name)));
+                            report.imported += 1;
+                            report.converted += r.converted as u64;
+                        } else {
+                            match write_verified(&dir, &r.dest_name, &r.bytes) {
+                                Ok(Some(target)) => {
+                                    report.bytes_written += r.bytes.len() as u64;
+                                    report.imported += 1;
+                                    report.converted += r.converted as u64;
+                                    let name = r
+                                        .source
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    imported.push((r.source_hash, name, target.clone()));
+                                    report.planned.push((r.source, target));
+                                }
+                                Ok(None) => report.already_in_library += 1,
+                                Err(e) => report.failed.push((r.source, e)),
+                            }
+                        }
+                    }
+                }
+                progress(done, total);
+            }
+        });
+
+        if let Some(root) = root.filter(|_| !opts.dry_run && report.imported > 0) {
+            report.scan = Some(self.scan(&root.path, &opts.scan, &mut |_| {})?);
+            let tx = self.conn.transaction()?;
+            for (hash, name, path) in &imported {
+                let file_id = file_for_path(&tx, path)?.map(|(file, _)| file);
+                tx.execute(
+                    "INSERT OR IGNORE INTO import_sources (source_hash, source_name, file_id, imported_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&hash[..], name, file_id, now()],
+                )?;
+            }
+            tx.commit()?;
+        }
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDateTime;
+    use safelight_core::PhotoMetadata;
+
+    /// A JPEG with an EXIF capture time, like a camera would write.
+    fn camera_jpeg(path: &Path, seed: u8, taken: &str) {
+        crate::test_util::write_jpeg(path, seed);
+        let taken = NaiveDateTime::parse_from_str(taken, "%Y-%m-%d %H:%M:%S").unwrap();
+        let meta = PhotoMetadata {
+            capture_time: Some(taken),
+            ..Default::default()
+        };
+        let exif = safelight_decode::exif_out::exif_block(&meta, "test camera").unwrap();
+        let bytes = safelight_decode::exif_out::jpeg_with_exif(fs::read(path).unwrap(), &exif);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn imports_into_dated_folders_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("EOS_DIGITAL/DCIM/100CANON");
+        camera_jpeg(&card.join("IMG_0001.JPG"), 1, "2025-12-25 09:30:00");
+        camera_jpeg(&card.join("IMG_0002.JPG"), 2, "2025-12-25 10:00:00");
+        camera_jpeg(&card.join("IMG_0003.JPG"), 3, "2025-12-26 08:00:00");
+        fs::copy(card.join("IMG_0001.JPG"), card.join("copy-of-0001.JPG")).unwrap();
+        let library = tmp.path().join("Pictures");
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        let opts = ImportOptions {
+            destination: library.clone(),
+            convert_to_dng: true, // JPEGs are never converted
+            dry_run: true,
+            scan: Default::default(),
+        };
+
+        // Dry run: a plan, nothing written.
+        let plan = cat
+            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_, _| {})
+            .unwrap();
+        assert_eq!((plan.found, plan.imported, plan.converted), (4, 3, 0));
+        assert!(!library.exists());
+
+        let opts = ImportOptions {
+            dry_run: false,
+            ..opts
+        };
+        let r = cat
+            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_, _| {})
+            .unwrap();
+        assert_eq!((r.imported, r.already_in_library), (3, 1), "{r:?}");
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        let lib = library.canonicalize().unwrap();
+        assert!(lib.join("2025/2025-12-25/IMG_0001.JPG").is_file());
+        assert!(lib.join("2025/2025-12-25/IMG_0002.JPG").is_file());
+        assert!(lib.join("2025/2025-12-26/IMG_0003.JPG").is_file());
+        assert_eq!(r.scan.as_ref().unwrap().added, 3);
+        assert_eq!(cat.stats().unwrap().photos, 3);
+        let leftovers = walkdir::WalkDir::new(&lib)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .ends_with(".safelight-import")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no temp files left behind");
+
+        // Same card again: nothing to do.
+        let again = cat
+            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_, _| {})
+            .unwrap();
+        assert_eq!((again.imported, again.already_in_library), (0, 4));
+
+        // A different photo with a clashing name gets a suffix, never an overwrite.
+        let card2 = tmp.path().join("card2");
+        camera_jpeg(&card2.join("IMG_0001.JPG"), 9, "2025-12-25 11:00:00");
+        let r = cat.import_from(&card2, &opts, &mut |_, _| {}).unwrap();
+        assert_eq!(r.imported, 1);
+        assert!(lib.join("2025/2025-12-25/IMG_0001-2.JPG").is_file());
+        assert_eq!(cat.stats().unwrap().photos, 4);
+
+        // Importing the library into itself is refused.
+        assert!(cat.import_from(&library, &opts, &mut |_, _| {}).is_err());
+    }
+
+    /// Converts real raw files when `SAFELIGHT_SAMPLES` points at some.
+    #[test]
+    fn converts_real_raws_to_dng() {
+        let Ok(dir) = std::env::var("SAFELIGHT_SAMPLES") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card");
+        fs::create_dir_all(&card).unwrap();
+        let mut copied = 0;
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.to_lowercase().ends_with(".cr3") {
+                fs::copy(e.path(), card.join(&name)).unwrap();
+                copied += 1;
+            }
+        }
+        if copied == 0 {
+            return;
+        }
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        let opts = ImportOptions {
+            destination: tmp.path().join("lib"),
+            convert_to_dng: true,
+            dry_run: false,
+            scan: Default::default(),
+        };
+        let r = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
+        assert_eq!(
+            (r.imported, r.converted),
+            (copied, copied),
+            "{:?}",
+            r.failed
+        );
+        let photos = cat.query(&Default::default()).unwrap();
+        assert!(
+            photos
+                .iter()
+                .all(|p| p.kind == MediaKind::Dng && p.path.ends_with(".dng"))
+        );
+        assert!(photos.iter().all(|p| p.capture_time.is_some()));
+        // Re-import recognizes the CR3s even though the library holds DNGs.
+        let again = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
+        assert_eq!((again.imported, again.already_in_library), (0, copied));
+    }
+}

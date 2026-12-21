@@ -10,6 +10,7 @@ blake3 = { version = "1.8.9", features = ["rayon", "mmap"] }
 chrono = "0.4.46"
 crossbeam-channel = "0.5.17"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+rawler = { version = "0.8.0", default-features = false }
 rayon = "1.12.0"
 rusqlite = { version = "0.44.0", features = ["bundled", "chrono", "fallible_uint"] }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }

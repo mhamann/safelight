@@ -116,13 +116,13 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 const IGNORED_DIR_SUFFIXES: &[&str] = &[".lrdata", ".lrcat-data", ".photoslibrary", ".previews"];
 
-struct Found {
-    rel_dir: String,
-    name: String,
-    abs: PathBuf,
-    size: u64,
-    mtime_ns: i64,
-    kind: MediaKind,
+pub(crate) struct Found {
+    pub rel_dir: String,
+    pub name: String,
+    pub abs: PathBuf,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub kind: MediaKind,
 }
 
 struct Existing {
@@ -289,7 +289,7 @@ fn is_ignored(entry: &DirEntry) -> bool {
         && (IGNORED_DIRS.contains(&name) || IGNORED_DIR_SUFFIXES.iter().any(|s| name.ends_with(s)))
 }
 
-fn discover(root: &Path, report: &mut ScanReport) -> Vec<Found> {
+pub(crate) fn discover(root: &Path, report: &mut ScanReport) -> Vec<Found> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root)
         .follow_links(true)
@@ -861,6 +861,11 @@ fn mark_missing(
 
 /// Look up the photo for an absolute file path, if cataloged.
 pub(crate) fn photo_for_path(conn: &Connection, path: &Path) -> Result<Option<i64>> {
+    Ok(file_for_path(conn, path)?.map(|(_, photo)| photo))
+}
+
+/// `(file_id, photo_id)` for an absolute file path, if cataloged.
+pub(crate) fn file_for_path(conn: &Connection, path: &Path) -> Result<Option<(i64, i64)>> {
     let path_str = path_to_str(path)?;
     let mut stmt = conn.prepare_cached("SELECT id, path FROM roots")?;
     let roots: Vec<(i64, String)> = stmt
@@ -874,10 +879,10 @@ pub(crate) fn photo_for_path(conn: &Connection, path: &Path) -> Result<Option<i6
         let (rel_dir, name) = rest.rsplit_once('/').unwrap_or(("", rest));
         let found = conn
             .query_row(
-                "SELECT f.photo_id FROM files f JOIN folders d ON d.id = f.folder_id
+                "SELECT f.id, f.photo_id FROM files f JOIN folders d ON d.id = f.folder_id
                  WHERE d.root_id = ?1 AND d.rel_path = ?2 AND f.name = ?3",
                 params![root_id, rel_dir, name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         if found.is_some() {

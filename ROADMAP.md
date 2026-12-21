@@ -110,10 +110,16 @@ Remaining for Stage 3:
 - [ ] Working proxies for GPU editing (≈2560 px scene-linear). Storage format is the open
       question: half-float is ~26 MB/photo raw; candidates are JPEG XL (lossy, high bit
       depth; decoder `jxl-oxide` runs in WASM) or 12-bit log + zstd. Decide with Stage 4.
-- [ ] Optional DNG conversion on import (rawler's DNG writer), matching the current
-      Lightroom "Copy as DNG" workflow.
+- [x] Card import: `safelight import <card> --to <library> [--dng] [--dry-run]` copies (or
+      converts proprietary raws to lossless DNG) into `YYYY/YYYY-MM-DD/`, verifies every
+      write by re-hashing before the final rename, never overwrites (suffixes instead),
+      skips anything already imported (source hashes remembered across DNG conversion),
+      then catalogs. Converted DNGs open in Apple's raw engine and are ~7% smaller.
+- [ ] Import from the web UI (needs a server-side folder picker / card detection).
 - [ ] Better full-res demosaic (RCD or AMaZE) and highlight reconstruction.
-- [ ] Embed an sRGB ICC profile in exports; EXIF in TIFF exports.
+- [x] sRGB ICC v2 profile (generated in code, ~2.6 KB) embedded in JPEG exports; a
+      ColorSync conversion to Apple's sRGB changes 0 pixels.
+- [ ] EXIF and ICC in TIFF exports.
 - [ ] Previews still reflect "as shot": Lightroom crops/edits arrive with develop-settings
       import (Stage 5).
 

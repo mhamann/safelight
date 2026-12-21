@@ -55,6 +55,20 @@ enum Command {
         #[arg(long, default_value = "when-small")]
         previews: RawPreviews,
     },
+    /// Import from a memory card or folder into `<to>/YYYY/YYYY-MM-DD/` and catalog it.
+    /// The source is only read; re-importing the same card skips what's already in.
+    Import {
+        source: PathBuf,
+        /// Library folder to import into.
+        #[arg(long, short = 'o')]
+        to: PathBuf,
+        /// Convert proprietary raws (CR3, NEF, ARW...) to lossless DNG.
+        #[arg(long)]
+        dng: bool,
+        /// Show what would be imported without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Regenerate previews (all photos, or the given ones).
     Previews {
         targets: Vec<String>,
@@ -297,7 +311,7 @@ fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("SAFELIGHT_LOG").unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("warn,safelight_server=info")
+                tracing_subscriber::EnvFilter::new("warn,rawler=error,safelight_server=info")
             }),
         )
         .with_writer(std::io::stderr)
@@ -355,6 +369,51 @@ fn run(cli: Cli) -> Result<()> {
             println!("root {}: {}", root.id, root.path.display());
             if !no_scan {
                 scan(&mut cat, &root.path, false, previews)?;
+            }
+        }
+        Command::Import {
+            source,
+            to,
+            dng,
+            dry_run,
+        } => {
+            let bar = ProgressBar::new(0);
+            bar.set_style(
+                ProgressStyle::with_template("{bar:40} {pos}/{len} {per_sec} eta {eta}")
+                    .expect("template"),
+            );
+            let opts = safelight_catalog::ImportOptions {
+                destination: to,
+                convert_to_dng: dng,
+                dry_run,
+                scan: ScanOptions::default(),
+            };
+            let report = cat.import_from(&source, &opts, &mut |done, total| {
+                bar.set_length(total);
+                bar.set_position(done);
+            })?;
+            bar.finish_and_clear();
+            if dry_run {
+                for (from, to) in &report.planned {
+                    println!("{} → {}", from.display(), to.display());
+                }
+                println!(
+                    "would import {} of {} files ({} to convert to DNG); {} already in the library",
+                    report.imported, report.found, report.converted, report.already_in_library
+                );
+            } else {
+                println!(
+                    "imported {} of {} files ({} converted to DNG, {} written) in {:.1}s; {} already in the library",
+                    report.imported,
+                    report.found,
+                    report.converted,
+                    human_bytes(report.bytes_written),
+                    report.elapsed_ms as f64 / 1000.0,
+                    report.already_in_library
+                );
+            }
+            for (p, e) in &report.failed {
+                println!("  FAILED {}: {e}", p.display());
             }
         }
         Command::Previews { targets, source } => {

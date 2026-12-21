@@ -51,6 +51,25 @@ pub struct Probe {
 /// decoding the (larger, slower) full-size embedded JPEG.
 const GOOD_ENOUGH_PREVIEW_EDGE: u32 = 2048;
 
+/// Metadata only (no preview decoding): cheap enough to run on every file of a card.
+pub fn read_metadata(path: &Path, kind: MediaKind, data: Arc<Vec<u8>>) -> Result<PhotoMetadata> {
+    if kind.is_raw() {
+        let src = RawSource::new_from_shared_vec(data).with_path(path);
+        let decoder = rawler::get_decoder(&src).map_err(|e| DecodeError::Raw(e.to_string()))?;
+        let md = decoder
+            .raw_metadata(&src, &RawDecodeParams::default())
+            .map_err(|e| DecodeError::Raw(e.to_string()))?;
+        Ok(metadata_from_raw(&md))
+    } else {
+        Ok(
+            match exif::Reader::new().read_from_container(&mut Cursor::new(&data[..])) {
+                Ok(exif) => metadata_from_exif(&exif),
+                Err(_) => PhotoMetadata::default(),
+            },
+        )
+    }
+}
+
 pub fn probe(path: &Path, kind: MediaKind, data: Arc<Vec<u8>>) -> Result<Probe> {
     if kind.is_raw() {
         probe_raw(path, kind, data)

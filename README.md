@@ -21,6 +21,7 @@ safelight keyword add "People/Charlotte" 59
 safelight collection add "Cards/Christmas 2025" 59
 safelight import-lightroom ~/Pictures/Lightroom/"Lightroom Catalog.lrcat" --dry-run
 safelight scan                           # pick up new, moved, changed, missing files
+safelight import /Volumes/EOS_DIGITAL --to ~/Pictures --dng   # card → YYYY/YYYY-MM-DD, verified
 safelight export 59 -o ~/Desktop         # full-res JPEG with EXIF (--size 2048, --tiff)
 safelight previews --source always       # re-develop every raw preview
 ```

@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::DynamicImage;
+use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use safelight_core::PhotoId;
 use safelight_pipeline::raw::{self, Demosaicing};
@@ -106,7 +107,11 @@ impl Catalog {
         let bytes = match opts.format {
             ExportFormat::Jpeg => {
                 let mut jpeg = Vec::with_capacity(4 << 20);
-                JpegEncoder::new_with_quality(&mut jpeg, opts.jpeg_quality.clamp(1, 100))
+                let mut encoder =
+                    JpegEncoder::new_with_quality(&mut jpeg, opts.jpeg_quality.clamp(1, 100));
+                // Tag the pixels as sRGB for color-managed apps and print services.
+                let _ = encoder.set_icc_profile(safelight_pipeline::icc::srgb());
+                encoder
                     .encode_image(&img.to_rgb8())
                     .map_err(|e| invalid(e.to_string()))?;
                 let software = concat!("Safelight ", env!("CARGO_PKG_VERSION"));

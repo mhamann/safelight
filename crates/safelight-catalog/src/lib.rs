@@ -18,11 +18,13 @@ pub mod auth;
 mod edit;
 mod export;
 mod fts;
+mod import;
 mod lightroom;
 mod query;
 mod scan;
 
 pub use export::{ExportFormat, ExportOptions, Exported};
+pub use import::{ImportOptions, ImportReport};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
 pub use safelight_core as core;
 pub use scan::{RawPreviews, RebuildReport, ScanEvent, ScanOptions, ScanReport};
@@ -47,6 +49,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_init.sql"),
     include_str!("../migrations/002_preview_rev.sql"),
     include_str!("../migrations/003_auth.sql"),
+    include_str!("../migrations/004_import_sources.sql"),
 ];
 
 /// A top-level folder Safelight watches.
