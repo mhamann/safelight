@@ -269,6 +269,42 @@ pub struct PhotoSummary {
     pub missing: bool,
 }
 
+/// The minimum the grid needs per photo; compact so 100k of them stay small on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GridItem {
+    pub id: PhotoId,
+    /// Display dimensions (orientation applied); 0 when unknown.
+    pub width: u32,
+    pub height: u32,
+    pub rating: u8,
+    pub flag: Flag,
+    pub color_label: Option<ColorLabel>,
+    pub capture_time: Option<NaiveDateTime>,
+    /// Changes whenever previews are regenerated; part of the preview URL for caching.
+    pub preview_rev: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FolderInfo {
+    pub id: i64,
+    pub root_id: i64,
+    pub root_path: String,
+    /// `''` for the root itself, `/`-separated.
+    pub rel_path: String,
+    /// Photos whose files sit directly in this folder (not in subfolders).
+    pub photo_count: u64,
+}
+
+impl FolderInfo {
+    pub fn abs_path(&self) -> String {
+        if self.rel_path.is_empty() {
+            self.root_path.clone()
+        } else {
+            format!("{}/{}", self.root_path.trim_end_matches('/'), self.rel_path)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileInfo {
     pub path: String,
@@ -389,6 +425,8 @@ pub enum SortOrder {
 /// A library query. All set fields must match (AND).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PhotoFilter {
+    /// Restrict to these photos (e.g. the current selection).
+    pub ids: Option<Vec<PhotoId>>,
     /// Inclusive capture-time range.
     pub captured_from: Option<NaiveDateTime>,
     pub captured_to: Option<NaiveDateTime>,

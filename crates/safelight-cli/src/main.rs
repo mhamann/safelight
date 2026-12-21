@@ -107,6 +107,19 @@ enum Command {
     },
     /// Check database integrity and rebuild the search index.
     Maintain,
+    /// Run the server: web app, previews, and the live-sync API.
+    Serve {
+        /// Listen address. `0.0.0.0:7420` exposes it to your network; there is no
+        /// authentication yet, so only do that on a network you trust.
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        addr: std::net::SocketAddr,
+        /// Built web app directory (defaults to the in-tree `safelight-web/dist`).
+        #[arg(long, env = "SAFELIGHT_WEB_DIR")]
+        web_dir: Option<PathBuf>,
+        /// Rescan all roots at startup.
+        #[arg(long)]
+        scan: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -218,7 +231,11 @@ fn parse_kind(s: &str) -> Result<MediaKind, String> {
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_env("SAFELIGHT_LOG"))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("SAFELIGHT_LOG").unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("warn,safelight_server=info")
+            }),
+        )
         .with_writer(std::io::stderr)
         .init();
     match run(Cli::parse()) {
@@ -240,6 +257,25 @@ fn run(cli: Cli) -> Result<()> {
         Some(p) => p,
         None => default_catalog()?,
     };
+    if let Command::Serve {
+        addr,
+        web_dir,
+        scan,
+    } = cli.command
+    {
+        let web_dir = web_dir.or_else(|| {
+            let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../safelight-web/dist");
+            dev.join("index.html").is_file().then_some(dev)
+        });
+        let config = safelight_server::ServerConfig {
+            catalog: catalog_path,
+            addr,
+            web_dir,
+            readers: 4,
+            scan_on_start: scan,
+        };
+        return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
+    }
     let mut cat = Catalog::open(&catalog_path)
         .with_context(|| format!("opening {}", catalog_path.display()))?;
 
@@ -503,6 +539,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),
+        Command::Serve { .. } => unreachable!("handled above"),
     }
     Ok(())
 }
@@ -601,6 +638,7 @@ fn list(cat: &Catalog, a: ListArgs) -> Result<()> {
         None => None,
     };
     let filter = PhotoFilter {
+        ids: None,
         captured_from: from,
         captured_to: to,
         rating: a.rating,

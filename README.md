@@ -4,7 +4,7 @@ A self-hosted photo library and raw editor, written in Rust. Point it at your ph
 folders (local disk or network share); it catalogs them in seconds and never modifies
 your originals.
 
-**Status:** Stage 1 (catalog engine + CLI). See [ROADMAP.md](ROADMAP.md).
+**Status:** Stage 2 (catalog engine, CLI, server, web app). See [ROADMAP.md](ROADMAP.md).
 
 ## Quick start
 
@@ -23,6 +23,19 @@ safelight import-lightroom ~/Pictures/Lightroom/"Lightroom Catalog.lrcat" --dry-
 safelight scan                           # pick up new, moved, changed, missing files
 ```
 
+## Web app
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --version 0.21.14 --locked   # 0.22 needs Rust 1.96+
+(cd crates/safelight-web && trunk build --release)
+safelight serve                                  # http://127.0.0.1:7420
+```
+
+There is no authentication yet: keep the default localhost address, or only use
+`--addr 0.0.0.0:7420` on a network you trust. For UI work, run `safelight serve` and
+`trunk serve` (in `crates/safelight-web`, port 8080) side by side; trunk proxies the API.
+
 The catalog lives at `~/Library/Application Support/Safelight/catalog.sqlite` (macOS)
 or `~/.local/share/safelight/` (Linux); override with `--catalog` or
 `SAFELIGHT_CATALOG`. Keep it on a local disk. Photos can be anywhere.
@@ -34,7 +47,10 @@ or `~/.local/share/safelight/` (Linux); override with `--catalog` or
 | `safelight-core` | Shared types (WASM-safe): photos, filters, flags, labels |
 | `safelight-decode` | Metadata + embedded previews from raw/DNG/JPEG/TIFF/PNG/WebP |
 | `safelight-catalog` | SQLite catalog, scanner, search, keywords, collections, Lightroom import |
-| `safelight-cli` | The `safelight` command |
+| `safelight-protocol` | Wire types shared by server and browser (postcard over WebSocket) |
+| `safelight-server` | axum server: WebSocket API, preview HTTP, live sync, background scans |
+| `safelight-web` | Leptos/WASM web app (built with trunk) |
+| `safelight-cli` | The `safelight` command, including `safelight serve` |
 
 ## Development
 

@@ -53,13 +53,33 @@ Remaining for Stage 1:
 - [ ] Bounded worker memory for low-RAM NAS boxes (cap concurrent full-size decodes).
 - [ ] Report the rawler DNG `dummy`-decode issue upstream (see Findings).
 
-## Stage 2: Server, client, protocol
+## Stage 2: Server, client, protocol ✅ (core done)
 
-- `safelight-server` (axum): WebSocket command/event channel, HTTP preview endpoints,
-  multi-client live sync (rate on the laptop, see it on the phone instantly).
-- `safelight-web` (Leptos → WASM): grid, loupe, filmstrip, filter bar, keyword/collection panels.
-- Lightroom-compatible keys: P/X/U flags, 0–5 ratings, 6–9 labels, arrows, G/E/D, `\` before/after.
-- Goal: culling a 500-photo shoot feels instant.
+Done:
+- `safelight-protocol`: shared request/response/event types, `postcard` over a binary
+  WebSocket; previews over plain HTTP with `?r=<rev>` URLs served `immutable`.
+- `safelight-server` (axum): pool of SQLite read connections + one writer, so browsing
+  never waits behind edits; background rescans on their own connection with progress
+  events; every edit is broadcast so all open clients update live. `safelight serve`.
+- `safelight-web` (Leptos → WASM, 230 KB gzipped): virtualized grid (only visible rows in
+  the DOM), loupe that shows the cached thumbnail instantly and fades in the 2048 px
+  preview while prefetching neighbors, folder tree (subtree counts, collapsible),
+  collections, keywords, search, rating filter, sort, thumbnail size, inspector with
+  metadata, ratings/flags/labels, keyword and collection editing.
+- Keys: arrows, Home/End, G/E/Space/Enter/Esc views, 0–5 rating, 6–9 labels, P/X/U flags,
+  Shift+key to apply and advance, `/` search, ⌘A select all; ⌘/⇧-click selection.
+- Optimistic edits (instant locally, confirmed by the server event); automatic
+  reconnect with resync; deep links (`#/photo/59`).
+- Verified end to end: server integration test (two clients, live sync, caching
+  headers, rescan) plus a DevTools-driven browser run against the real library.
+
+Remaining for Stage 2:
+- [ ] **Authentication** (login + session cookie) before binding beyond localhost.
+- [ ] Embed the built web app in the server binary (single-file deploy).
+- [ ] Filmstrip in loupe; compare/survey views (side-by-side culling).
+- [ ] Page grid results for very large libraries (>100k) instead of one response.
+- [ ] Phone layout (the panels currently just hide under 900 px).
+- [ ] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`).
 
 ## Stage 3: Raw pipeline & working proxies
 

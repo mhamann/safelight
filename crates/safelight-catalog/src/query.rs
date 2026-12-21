@@ -6,8 +6,8 @@ use chrono::NaiveDateTime;
 use rusqlite::types::ToSql;
 use rusqlite::{OptionalExtension, Row};
 use safelight_core::{
-    ColorLabel, FileInfo, Flag, MediaKind, PhotoDetail, PhotoFilter, PhotoId, PhotoMetadata,
-    PhotoSummary, RatingFilter, SortOrder,
+    ColorLabel, FileInfo, Flag, FolderInfo, GridItem, MediaKind, PhotoDetail, PhotoFilter, PhotoId,
+    PhotoMetadata, PhotoSummary, RatingFilter, SortOrder,
 };
 
 use crate::{Catalog, CatalogError, Result, fts, join_file_path};
@@ -56,6 +56,16 @@ fn summary_from_row(r: &Row) -> rusqlite::Result<PhotoSummary> {
     })
 }
 
+fn order_clause(sort: SortOrder) -> &'static str {
+    match sort {
+        SortOrder::CaptureTime => "p.capture_time IS NULL, p.capture_time, f.name",
+        SortOrder::CaptureTimeDesc => "p.capture_time IS NULL, p.capture_time DESC, f.name",
+        SortOrder::FileName => "f.name, p.capture_time",
+        SortOrder::Rating => "p.rating DESC, p.capture_time",
+        SortOrder::ImportOrder => "p.id",
+    }
+}
+
 struct Where {
     clauses: Vec<String>,
     params: Vec<Box<dyn ToSql>>,
@@ -82,6 +92,11 @@ impl Catalog {
             clauses: Vec::new(),
             params: Vec::new(),
         };
+        if let Some(ids) = &f.ids {
+            // Integers only, so inlining is safe (and avoids SQLite's parameter limit).
+            let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            w.push(format!("p.id IN ({list})"), vec![]);
+        }
         if let Some(t) = f.captured_from {
             w.push("p.capture_time >= ?", vec![Box::new(t)]);
         }
@@ -186,13 +201,7 @@ impl Catalog {
     /// Photos matching `filter`.
     pub fn query(&self, filter: &PhotoFilter) -> Result<Vec<PhotoSummary>> {
         let w = self.build_where(filter)?;
-        let order = match filter.sort {
-            SortOrder::CaptureTime => "p.capture_time IS NULL, p.capture_time, f.name",
-            SortOrder::CaptureTimeDesc => "p.capture_time IS NULL, p.capture_time DESC, f.name",
-            SortOrder::FileName => "f.name, p.capture_time",
-            SortOrder::Rating => "p.rating DESC, p.capture_time",
-            SortOrder::ImportOrder => "p.id",
-        };
+        let order = order_clause(filter.sort);
         let sql = format!(
             "{SUMMARY_SELECT}{} ORDER BY {order} LIMIT {} OFFSET {}",
             w.sql(),
@@ -202,6 +211,67 @@ impl Catalog {
         let mut stmt = self.conn.prepare(&sql)?;
         let params: Vec<&dyn ToSql> = w.params.iter().map(|p| p.as_ref()).collect();
         let rows = stmt.query_map(params.as_slice(), summary_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Lean version of [`Catalog::query`] for grids: no paths, no per-row subqueries
+    /// beyond the primary-file join.
+    pub fn grid(&self, filter: &PhotoFilter) -> Result<Vec<GridItem>> {
+        let w = self.build_where(filter)?;
+        let sql = format!(
+            "SELECT p.id, p.width, p.height, p.orientation, p.rating, p.flag, p.color_label,
+                    p.capture_time, p.preview_rev
+             FROM photos p
+             JOIN files f ON f.id = (SELECT x.id FROM files x WHERE x.photo_id = p.id ORDER BY x.missing, x.id LIMIT 1)
+             {} ORDER BY {} LIMIT {} OFFSET {}",
+            w.sql(),
+            order_clause(filter.sort),
+            filter.limit.map(i64::from).unwrap_or(-1),
+            filter.offset.unwrap_or(0)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn ToSql> = w.params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            let dims = PhotoMetadata {
+                width: r.get(1)?,
+                height: r.get(2)?,
+                orientation: r.get(3)?,
+                ..Default::default()
+            }
+            .display_dimensions()
+            .unwrap_or((0, 0));
+            let label: Option<String> = r.get(6)?;
+            Ok(GridItem {
+                id: r.get(0)?,
+                width: dims.0,
+                height: dims.1,
+                rating: r.get(4)?,
+                flag: Flag::from_i8(r.get(5)?),
+                color_label: label.and_then(|l| l.parse().ok()),
+                capture_time: r.get(7)?,
+                preview_rev: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every folder that holds (or held) photos, with direct photo counts.
+    pub fn folders(&self) -> Result<Vec<FolderInfo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.id, d.root_id, r.path, d.rel_path,
+                    (SELECT count(DISTINCT f.photo_id) FROM files f WHERE f.folder_id = d.id AND NOT f.missing)
+             FROM folders d JOIN roots r ON r.id = d.root_id
+             ORDER BY r.path, d.rel_path",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FolderInfo {
+                id: r.get(0)?,
+                root_id: r.get(1)?,
+                root_path: r.get(2)?,
+                rel_path: r.get(3)?,
+                photo_count: r.get(4)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

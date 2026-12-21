@@ -1,0 +1,292 @@
+//! Safelight web app (Leptos, client-side rendered, compiled to WASM by trunk).
+
+mod api;
+mod grid;
+mod loupe;
+mod panels;
+mod state;
+mod util;
+
+use leptos::html::Input;
+use leptos::prelude::*;
+use safelight_core::{ColorLabel, Flag, SortOrder};
+use web_sys::KeyboardEvent;
+
+use crate::api::Status;
+use crate::grid::Grid;
+use crate::loupe::Loupe;
+use crate::panels::{Inspector, Sidebar};
+use crate::state::{App, View};
+
+fn main() {
+    console_error_panic_hook::set_once();
+    leptos::mount::mount_to_body(Root);
+}
+
+#[component]
+fn Root() -> impl IntoView {
+    let app = App::new();
+    let search_box = NodeRef::<Input>::new();
+
+    // Deep links: `#/photo/59` opens that photo in the loupe; the hash follows along.
+    if let Some(id) = read_hash() {
+        app.pending_focus.set(Some(id));
+        app.view.set(View::Loupe);
+    }
+    Effect::new(move |_| {
+        let hash = match (app.view.get(), app.focus.get()) {
+            (View::Loupe, Some(i)) => app
+                .items
+                .with_untracked(|v| v.get(i).map(|it| format!("#/photo/{}", it.id))),
+            _ => None,
+        }
+        .unwrap_or_else(|| "#/".to_owned());
+        if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&hash));
+        }
+    });
+
+    api::start(
+        move |event| app.handle_event(event),
+        move |status| {
+            app.connection.set(status);
+            if status == Status::Connected {
+                // (Re)connected: everything may have changed while we were away.
+                app.reload(app.filter_untracked());
+                app.refresh_sidebar();
+            }
+        },
+    );
+
+    // Re-query whenever any filter input changes.
+    Effect::new(move |prev: Option<()>| {
+        let filter = app.filter();
+        if prev.is_some() {
+            app.reload(filter);
+        }
+    });
+
+    // Load details for the focused photo (debounced so holding an arrow key stays smooth).
+    let detail_timer = RwSignal::new(0u32);
+    Effect::new(move |_| {
+        app.focus.track();
+        app.items.track();
+        let ticket = detail_timer.get_untracked().wrapping_add(1);
+        detail_timer.set(ticket);
+        util::set_timeout(60, move || {
+            if detail_timer.get_untracked() == ticket {
+                app.load_detail();
+            }
+        });
+    });
+
+    let keys = window_event_listener(leptos::ev::keydown, move |ev: KeyboardEvent| {
+        handle_key(app, &ev, search_box);
+    });
+    on_cleanup(move || keys.remove());
+
+    // Search applies after a short pause in typing.
+    let search_text = RwSignal::new(String::new());
+    let search_ticket = RwSignal::new(0u32);
+    let on_search = move |ev| {
+        let text = event_target_value(&ev);
+        search_text.set(text.clone());
+        let ticket = search_ticket.get_untracked().wrapping_add(1);
+        search_ticket.set(ticket);
+        util::set_timeout(120, move || {
+            if search_ticket.get_untracked() == ticket {
+                app.search.set(text);
+            }
+        });
+    };
+
+    view! {
+        <div class="app" class:loupe-mode=move || app.view.get() == View::Loupe>
+            <Sidebar app=app />
+            <main class="main">
+                <header class="toolbar">
+                    <div class="view-switch">
+                        <button class:on=move || app.view.get() == View::Grid title="Grid (G)"
+                            on:click=move |_| app.view.set(View::Grid)>"▦"</button>
+                        <button class:on=move || app.view.get() == View::Loupe title="Loupe (E)"
+                            on:click=move |_| app.view.set(View::Loupe)>"▢"</button>
+                    </div>
+                    <input
+                        class="search"
+                        type="search"
+                        placeholder="Search  (/)"
+                        node_ref=search_box
+                        prop:value=move || search_text.get()
+                        on:input=on_search
+                    />
+                    <div class="rating-filter" title="Minimum rating">
+                        {(1..=5u8).map(|n| view! {
+                            <button
+                                class:on=move || { app.min_rating.get() >= n }
+                                on:click=move |_| app.min_rating.update(|r| *r = if *r == n { 0 } else { n })
+                            >"★"</button>
+                        }).collect_view()}
+                    </div>
+                    <select
+                        on:change=move |ev| {
+                            app.sort.set(match event_target_value(&ev).as_str() {
+                                "time" => SortOrder::CaptureTime,
+                                "name" => SortOrder::FileName,
+                                "rating" => SortOrder::Rating,
+                                "imported" => SortOrder::ImportOrder,
+                                _ => SortOrder::CaptureTimeDesc,
+                            })
+                        }
+                    >
+                        <option value="time-desc" selected>"Newest first"</option>
+                        <option value="time">"Oldest first"</option>
+                        <option value="name">"File name"</option>
+                        <option value="rating">"Rating"</option>
+                        <option value="imported">"Import order"</option>
+                    </select>
+                    <input
+                        class="size"
+                        type="range"
+                        min="100"
+                        max="420"
+                        step="10"
+                        title="Thumbnail size"
+                        prop:value=move || app.thumb.get().to_string()
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse() {
+                                app.thumb.set(v);
+                            }
+                        }
+                    />
+                    <span class="spacer"></span>
+                    <span class="count">
+                        {move || {
+                            let n = app.items.with(Vec::len);
+                            let sel = app.selection.with(|s| s.len());
+                            if sel > 1 { format!("{sel} of {n} selected") } else { format!("{n} photos") }
+                        }}
+                    </span>
+                </header>
+                <div class="content">
+                    {move || match app.view.get() {
+                        View::Grid => view! { <Grid app=app /> }.into_any(),
+                        View::Loupe => view! { <Loupe app=app /> }.into_any(),
+                    }}
+                </div>
+                <footer class="statusbar">
+                    <span class=move || format!("conn {:?}", app.connection.get()).to_lowercase()>
+                        {move || match app.connection.get() {
+                            Status::Connected => "● Connected",
+                            Status::Connecting => "○ Connecting…",
+                            Status::Disconnected => "○ Offline, reconnecting…",
+                        }}
+                    </span>
+                    <span>
+                        {move || {
+                            let n = app.items.with(Vec::len);
+                            app.focus.get().map(|i| format!("{} / {n}", i + 1))
+                        }}
+                    </span>
+                    <span class="spacer"></span>
+                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E views"</span>
+                </footer>
+            </main>
+            <Inspector app=app />
+        </div>
+    }
+}
+
+fn read_hash() -> Option<safelight_core::PhotoId> {
+    let hash = web_sys::window()?.location().hash().ok()?;
+    hash.strip_prefix("#/photo/")?.parse().ok()
+}
+
+fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
+    // Let text fields have their keys (except Escape, which leaves them).
+    let in_text_field = ev
+        .target()
+        .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(t).ok())
+        .is_some_and(|el| matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"));
+    if in_text_field {
+        if ev.key() == "Escape"
+            && let Some(el) = search_box.get_untracked()
+        {
+            let _ = el.blur();
+        }
+        return;
+    }
+    if ev.meta_key() || ev.ctrl_key() || ev.alt_key() {
+        if (ev.meta_key() || ev.ctrl_key()) && ev.code() == "KeyA" {
+            app.select_all();
+            ev.prevent_default();
+        }
+        return;
+    }
+
+    let grid = app.view.get_untracked() == View::Grid;
+    let cols = app.cols.get_untracked() as isize;
+    let mut edit = false;
+    match ev.code().as_str() {
+        "ArrowRight" => app.move_focus(1),
+        "ArrowLeft" => app.move_focus(-1),
+        "ArrowDown" => app.move_focus(if grid { cols } else { 1 }),
+        "ArrowUp" => app.move_focus(if grid { -cols } else { -1 }),
+        "Home" => app.focus_index(0),
+        "End" => app.focus_index(app.items.with_untracked(Vec::len).saturating_sub(1)),
+        "KeyG" => app.view.set(View::Grid),
+        "KeyE" | "Enter" => app.view.set(View::Loupe),
+        "Space" => app.view.update(|v| {
+            *v = if *v == View::Grid {
+                View::Loupe
+            } else {
+                View::Grid
+            }
+        }),
+        "Escape" => {
+            if grid {
+                app.selection.update(|s| s.clear());
+            } else {
+                app.view.set(View::Grid);
+            }
+        }
+        "Slash" => {
+            if let Some(el) = search_box.get_untracked() {
+                let _ = el.focus();
+            }
+        }
+        "KeyP" => {
+            app.set_flag(Flag::Pick);
+            edit = true;
+        }
+        "KeyX" => {
+            app.set_flag(Flag::Reject);
+            edit = true;
+        }
+        "KeyU" => {
+            app.set_flag(Flag::None);
+            edit = true;
+        }
+        code => {
+            let digit = code
+                .strip_prefix("Digit")
+                .or_else(|| code.strip_prefix("Numpad"))
+                .and_then(|d| d.parse::<u8>().ok());
+            match digit {
+                Some(n @ 0..=5) => {
+                    app.set_rating(n);
+                    edit = true;
+                }
+                Some(n @ 6..=9) => {
+                    app.toggle_label(ColorLabel::ALL[(n - 6) as usize]);
+                    edit = true;
+                }
+                _ => return,
+            }
+        }
+    }
+    ev.prevent_default();
+    // Lightroom's Shift+key: apply, then move to the next photo.
+    if edit && ev.shift_key() && app.selection.with_untracked(|s| s.len() <= 1) {
+        app.move_focus(1);
+    }
+}

@@ -1,0 +1,14 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+# `trunk serve` for UI development: proxies the API to a running `safelight serve`.
+[serve]
+port = 8080
+
+[[proxy]]
+backend = "ws://127.0.0.1:7420/ws"
+ws = true
+
+[[proxy]]
+backend = "http://127.0.0.1:7420/preview"

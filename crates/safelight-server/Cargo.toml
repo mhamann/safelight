@@ -1,0 +1,25 @@
+[package]
+name = "safelight-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+safelight-catalog = { version = "0.1.0", path = "../safelight-catalog" }
+safelight-core = { version = "0.1.0", path = "../safelight-core" }
+safelight-protocol = { version = "0.1.0", path = "../safelight-protocol" }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "fs", "signal", "time"] }
+tower-http = { version = "0.7.1", features = ["fs", "trace", "compression-gzip"] }
+tracing = "0.1.45"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+tempfile = "3.27.0"
+tokio-tungstenite = "0.30.0"

@@ -1,0 +1,391 @@
+//! Sidebar (navigation) and inspector (metadata + quick edits).
+
+use std::collections::HashSet;
+
+use leptos::prelude::*;
+use safelight_core::{ColorLabel, Flag, FolderInfo, format_exposure_time};
+use safelight_protocol::Request;
+
+use crate::api;
+use crate::state::{App, Source};
+use crate::util::{base_name, format_bytes, format_time};
+
+#[component]
+pub fn Sidebar(app: App) -> impl IntoView {
+    let folder_toggles = RwSignal::new(HashSet::<String>::new());
+    let item = move |label: &'static str, source: Source, count: Option<u64>| {
+        let s2 = source.clone();
+        view! {
+            <li
+                class="nav-item"
+                class:active=move || app.source.get() == s2
+                on:click=move |_| app.source.set(source.clone())
+            >
+                <span class="nav-label">{label}</span>
+                <span class="count">{count.map(|c| c.to_string())}</span>
+            </li>
+        }
+    };
+
+    view! {
+        <aside class="sidebar">
+            <div class="brand">"Safelight"</div>
+            {move || {
+                let sb = app.sidebar.get();
+                let (total, picks, rejects) = sb
+                    .as_ref()
+                    .map(|s| (Some(s.total), Some(s.picks), Some(s.rejects)))
+                    .unwrap_or_default();
+                view! {
+                    <section>
+                        <h3>"Library"</h3>
+                        <ul>
+                            {item("All Photographs", Source::All, total)}
+                            {item("Picks", Source::Picks, picks)}
+                            {item("Rejected", Source::Rejects, rejects)}
+                        </ul>
+                    </section>
+                    <section>
+                        <h3>"Folders"</h3>
+                        <ul>{sb.as_ref().map(|s| folder_items(app, &s.folders, folder_toggles))}</ul>
+                    </section>
+                    <section>
+                        <h3>"Collections"</h3>
+                        <ul>
+                            {sb.as_ref().map(|s| {
+                                s.collections.iter().map(|c| {
+                                    let depth = c.path.matches('/').count();
+                                    let is_group = c.kind == safelight_core::CollectionKind::Group;
+                                    let source = Source::Collection(c.id);
+                                    let s2 = source.clone();
+                                    view! {
+                                        <li
+                                            class="nav-item"
+                                            class:group=is_group
+                                            class:active=move || app.source.get() == s2
+                                            style:padding-left=format!("{}px", 12 + depth * 14)
+                                            on:click=move |_| app.source.set(source.clone())
+                                        >
+                                            <span class="nav-label">{c.name.clone()}</span>
+                                            <span class="count">{(!is_group).then(|| c.photo_count.to_string())}</span>
+                                        </li>
+                                    }
+                                }).collect_view()
+                            })}
+                        </ul>
+                    </section>
+                    <section>
+                        <h3>"Keywords"</h3>
+                        <ul>
+                            {sb.as_ref().map(|s| {
+                                s.keywords.iter().map(|k| {
+                                    let depth = k.path.matches('/').count();
+                                    let source = Source::Keyword(k.path.clone());
+                                    let s2 = source.clone();
+                                    view! {
+                                        <li
+                                            class="nav-item"
+                                            class:active=move || app.source.get() == s2
+                                            style:padding-left=format!("{}px", 12 + depth * 14)
+                                            on:click=move |_| app.source.set(source.clone())
+                                        >
+                                            <span class="nav-label">{k.name.clone()}</span>
+                                            <span class="count">{k.photo_count}</span>
+                                        </li>
+                                    }
+                                }).collect_view()
+                            })}
+                        </ul>
+                    </section>
+                }
+            }}
+            <div class="sidebar-footer">
+                <button on:click=move |_| api::fire(Request::Rescan)>"Rescan folders"</button>
+                <div class="scan-status">{move || app.scan_status.get()}</div>
+            </div>
+        </aside>
+    }
+}
+
+/// One row of the folder tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderNode {
+    pub path: String,
+    pub name: String,
+    pub depth: usize,
+    /// Photos in this folder and everything below it.
+    pub count: u64,
+    pub has_children: bool,
+}
+
+/// Turn the catalog's flat folder list into a pre-ordered tree, synthesizing parent
+/// folders that hold no photos themselves (e.g. `2026/` above `2026/2026-04-25/`).
+pub fn folder_tree(folders: &[FolderInfo]) -> Vec<FolderNode> {
+    use std::collections::BTreeMap;
+    let mut roots: BTreeMap<&str, BTreeMap<Vec<&str>, u64>> = BTreeMap::new();
+    for f in folders {
+        let tree = roots.entry(f.root_path.as_str()).or_default();
+        let parts: Vec<&str> = f.rel_path.split('/').filter(|p| !p.is_empty()).collect();
+        // Credit this folder and every ancestor (including the root, `[]`).
+        for depth in 0..=parts.len() {
+            *tree.entry(parts[..depth].to_vec()).or_default() += f.photo_count;
+        }
+    }
+    let mut out = Vec::new();
+    for (root, tree) in roots {
+        // Vec<&str> keys sort component-wise, which is exactly pre-order.
+        let keys: Vec<&Vec<&str>> = tree.keys().collect();
+        for (i, parts) in keys.iter().enumerate() {
+            let has_children = keys
+                .get(i + 1)
+                .is_some_and(|next| next.len() > parts.len() && next.starts_with(parts));
+            let path = if parts.is_empty() {
+                root.to_owned()
+            } else {
+                format!("{root}/{}", parts.join("/"))
+            };
+            out.push(FolderNode {
+                name: parts
+                    .last()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| base_name(root).to_owned()),
+                depth: parts.len(),
+                count: tree[*parts],
+                has_children,
+                path,
+            });
+        }
+    }
+    out
+}
+
+fn folder_items(
+    app: App,
+    folders: &[FolderInfo],
+    toggled: RwSignal<HashSet<String>>,
+) -> impl IntoView + use<> {
+    // Roots and their direct children start expanded; deeper branches start collapsed.
+    let toggled_now = toggled.get();
+    let mut hide_deeper_than: Option<usize> = None;
+    folder_tree(folders)
+        .into_iter()
+        .filter_map(|node| {
+            if let Some(d) = hide_deeper_than {
+                if node.depth > d {
+                    return None;
+                }
+                hide_deeper_than = None;
+            }
+            let default_open = node.depth <= 1;
+            let open = default_open != toggled_now.contains(&node.path);
+            if node.has_children && !open {
+                hide_deeper_than = Some(node.depth);
+            }
+            let source = Source::Folder(node.path.clone());
+            let s2 = source.clone();
+            let key = node.path.clone();
+            let twisty = node.has_children.then(|| {
+                view! {
+                    <span
+                        class="twisty"
+                        on:click=move |ev| {
+                            ev.stop_propagation();
+                            toggled.update(|t| {
+                                if !t.remove(&key) {
+                                    t.insert(key.clone());
+                                }
+                            });
+                        }
+                    >
+                        {if open { "▾" } else { "▸" }}
+                    </span>
+                }
+            });
+            Some(view! {
+                <li
+                    class="nav-item"
+                    class:active=move || app.source.get() == s2
+                    style:padding-left=format!("{}px", 4 + node.depth * 14)
+                    title=node.path.clone()
+                    on:click=move |_| app.source.set(source.clone())
+                >
+                    <span class="twisty-slot">{twisty}</span>
+                    <span class="nav-label">{node.name.clone()}</span>
+                    <span class="count">{node.count}</span>
+                </li>
+            })
+        })
+        .collect_view()
+}
+
+#[component]
+pub fn Inspector(app: App) -> impl IntoView {
+    let keyword_input = RwSignal::new(String::new());
+    let collection_input = RwSignal::new(String::new());
+
+    view! {
+        <aside class="inspector">
+            {move || {
+                let Some(d) = app.detail.get() else {
+                    return view! { <div class="muted">"No photo selected"</div> }.into_any();
+                };
+                let m = d.metadata.clone();
+                let s = d.summary.clone();
+                let exposure = [
+                    m.focal_length_mm.map(|f| format!("{f:.0} mm")),
+                    m.aperture.map(|a| format!("ƒ/{a:.1}")),
+                    m.exposure_time.map(format_exposure_time),
+                    m.iso.map(|i| format!("ISO {i}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("   ");
+                let camera = [m.camera_make.clone(), m.camera_model.clone()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let dims = s.width.zip(s.height).map(|(w, h)| format!("{w} × {h}  ({:.1} MP)", (w * h) as f64 / 1e6));
+                let rating = s.rating;
+                let flag = s.flag;
+                let label = s.color_label;
+                view! {
+                    <h2 class="file-name">{s.file_name.clone()}</h2>
+                    <div class="when">{format_time(s.capture_time)}</div>
+
+                    <div class="rating-row">
+                        {(1..=5u8).map(|n| view! {
+                            <button
+                                class="star"
+                                class:on=n <= rating
+                                title=format!("{n} stars ({n})")
+                                on:click=move |_| app.set_rating(if rating == n { 0 } else { n })
+                            >"★"</button>
+                        }).collect_view()}
+                        <span class="spacer"></span>
+                        <button class="flag-btn" class:on=flag == Flag::Pick title="Pick (P)"
+                            on:click=move |_| app.set_flag(if flag == Flag::Pick { Flag::None } else { Flag::Pick })>"⚑"</button>
+                        <button class="flag-btn reject" class:on=flag == Flag::Reject title="Reject (X)"
+                            on:click=move |_| app.set_flag(if flag == Flag::Reject { Flag::None } else { Flag::Reject })>"✕"</button>
+                    </div>
+                    <div class="label-row">
+                        {ColorLabel::ALL.into_iter().map(|l| view! {
+                            <button
+                                class=format!("label-btn {}", l.as_str())
+                                class:on=label == Some(l)
+                                title=l.as_str()
+                                on:click=move |_| app.toggle_label(l)
+                            ></button>
+                        }).collect_view()}
+                    </div>
+
+                    <dl class="meta">
+                        {(!camera.is_empty()).then(|| view! { <dt>"Camera"</dt><dd>{camera.clone()}</dd> })}
+                        {m.lens.clone().map(|l| view! { <dt>"Lens"</dt><dd>{l}</dd> })}
+                        {(!exposure.is_empty()).then(|| view! { <dt>"Exposure"</dt><dd>{exposure.clone()}</dd> })}
+                        {m.exposure_bias.filter(|b| b.abs() > 0.01).map(|b| view! { <dt>"Comp."</dt><dd>{format!("{b:+.1} EV")}</dd> })}
+                        {dims.map(|d| view! { <dt>"Size"</dt><dd>{d}</dd> })}
+                        {m.gps_lat.zip(m.gps_lon).map(|(a, b)| view! { <dt>"GPS"</dt><dd>{format!("{a:.4}, {b:.4}")}</dd> })}
+                        {d.caption.clone().map(|c| view! { <dt>"Caption"</dt><dd>{c}</dd> })}
+                    </dl>
+
+                    <h3>"Keywords"</h3>
+                    <div class="chips">
+                        {d.keywords.iter().map(|k| {
+                            let k2 = k.clone();
+                            view! {
+                                <span class="chip">{k.clone()}
+                                    <button title="Remove" on:click=move |_| app.untag(k2.clone())>"×"</button>
+                                </span>
+                            }
+                        }).collect_view()}
+                    </div>
+
+                    <h3>"Collections"</h3>
+                    <div class="chips">
+                        {d.collections.iter().map(|c| view! { <span class="chip">{c.clone()}</span> }).collect_view()}
+                    </div>
+
+                    <h3>"Files"</h3>
+                    <ul class="files">
+                        {d.files.iter().map(|f| view! {
+                            <li class:missing=f.missing title=f.path.clone()>
+                                <span class="path">{f.path.clone()}</span>
+                                <span class="size">{format_bytes(f.size)}{f.missing.then_some(" · missing")}</span>
+                            </li>
+                        }).collect_view()}
+                    </ul>
+                }.into_any()
+            }}
+            <div class="quick-add">
+                <input
+                    placeholder="Add keyword (People/Charlotte)…"
+                    prop:value=move || keyword_input.get()
+                    on:input=move |ev| keyword_input.set(event_target_value(&ev))
+                    on:keydown=move |ev| {
+                        if ev.key() == "Enter" {
+                            app.tag(keyword_input.get_untracked());
+                            keyword_input.set(String::new());
+                        }
+                    }
+                />
+                <input
+                    placeholder="Add to collection…"
+                    prop:value=move || collection_input.get()
+                    on:input=move |ev| collection_input.set(event_target_value(&ev))
+                    on:keydown=move |ev| {
+                        if ev.key() == "Enter" {
+                            app.add_to_collection(collection_input.get_untracked());
+                            collection_input.set(String::new());
+                        }
+                    }
+                />
+            </div>
+        </aside>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(rel: &str, n: u64) -> FolderInfo {
+        FolderInfo {
+            id: 0,
+            root_id: 1,
+            root_path: "/p/Pictures".into(),
+            rel_path: rel.into(),
+            photo_count: n,
+        }
+    }
+
+    #[test]
+    fn tree_synthesizes_parents_and_sums_counts() {
+        let tree = folder_tree(&[
+            folder("", 5),
+            folder("2026/2026-04-25", 157),
+            folder("2026/2026-05-03", 110),
+            folder("2026-misc", 1),
+            folder("LightCraft Library/thumbs/0a", 3),
+        ]);
+        let rows: Vec<(usize, &str, u64, bool)> = tree
+            .iter()
+            .map(|n| (n.depth, n.name.as_str(), n.count, n.has_children))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (0, "Pictures", 276, true),
+                (1, "2026", 267, true),
+                (2, "2026-04-25", 157, false),
+                (2, "2026-05-03", 110, false),
+                (1, "2026-misc", 1, false),
+                (1, "LightCraft Library", 3, true),
+                (2, "thumbs", 3, true),
+                (3, "0a", 3, false),
+            ]
+        );
+        assert_eq!(tree[2].path, "/p/Pictures/2026/2026-04-25");
+    }
+}

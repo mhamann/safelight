@@ -1,0 +1,17 @@
+[package]
+name = "safelight-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+safelight-core = { version = "0.1.0", path = "../safelight-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }

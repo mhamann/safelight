@@ -272,7 +272,9 @@ fn discover(root: &Path, report: &mut ScanReport) -> Vec<Found> {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| root.to_path_buf());
                 // Usually an OS-protected folder (e.g. macOS's Photo Booth Library).
-                report.warnings.push((path, format!("skipped unreadable folder: {e}")));
+                report
+                    .warnings
+                    .push((path, format!("skipped unreadable folder: {e}")));
                 continue;
             }
         };
@@ -473,6 +475,7 @@ fn apply(
             )?;
             update_photo_metadata(tx, e.photo_id, &metadata, preview_edge)?;
             write_previews(previews_dir, e.photo_id, &previews)?;
+            bump_preview_rev(tx, e.photo_id, &previews)?;
             fts::refresh(tx, e.photo_id)?;
             report.updated += 1;
         }
@@ -515,6 +518,7 @@ fn apply(
             let photo_id = insert_photo(tx, f.kind, &metadata, preview_edge)?;
             insert_file(tx, photo_id, folder_id, &f, &hash)?;
             write_previews(previews_dir, photo_id, &previews)?;
+            bump_preview_rev(tx, photo_id, &previews)?;
             fts::refresh(tx, photo_id)?;
             report.added += 1;
         }
@@ -643,6 +647,16 @@ fn update_photo_metadata(
             now(),
         ],
     )?;
+    Ok(())
+}
+
+fn bump_preview_rev(tx: &Connection, photo_id: i64, previews: &[(u32, Vec<u8>)]) -> Result<()> {
+    if !previews.is_empty() {
+        tx.execute(
+            "UPDATE photos SET preview_rev = preview_rev + 1 WHERE id = ?1",
+            [photo_id],
+        )?;
+    }
     Ok(())
 }
 

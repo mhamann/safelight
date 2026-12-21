@@ -4,3 +4,4 @@
 *.sqlite-shm
 *.previews/
 .DS_Store
+crates/safelight-web/dist/

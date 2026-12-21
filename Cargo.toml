@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The web app targets wasm32 and is built by trunk; keep it out of native builds/tests.
+default-members = [
+    "crates/safelight-core",
+    "crates/safelight-protocol",
+    "crates/safelight-decode",
+    "crates/safelight-catalog",
+    "crates/safelight-server",
+    "crates/safelight-cli",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -40,7 +40,10 @@ pub enum CatalogError {
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    include_str!("../migrations/002_preview_rev.sql"),
+];
 
 /// A top-level folder Safelight watches.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -289,7 +292,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn preview_path(dir: &Path, photo_id: i64, edge: u32) -> PathBuf {
+/// Where the preview for `photo_id` at size bucket `edge` lives under `dir`.
+pub fn preview_path(dir: &Path, photo_id: i64, edge: u32) -> PathBuf {
     dir.join(format!("{:04}", photo_id / 1000))
         .join(format!("{photo_id}-{edge}.jpg"))
 }

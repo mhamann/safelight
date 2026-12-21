@@ -1,0 +1,340 @@
+//! Application state. Everything is a signal (cheap to copy into closures); views read
+//! what they need and re-render only when it changes.
+
+use std::collections::{HashMap, HashSet};
+
+use leptos::prelude::*;
+use safelight_core::{
+    CollectionId, ColorLabel, Flag, GridItem, PhotoDetail, PhotoFilter, PhotoId, RatingFilter,
+    SortOrder,
+};
+use safelight_protocol::{Event, Request, Response, Sidebar};
+
+use crate::api::{self, Status};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Grid,
+    Loupe,
+}
+
+/// What the library is showing (the sidebar selection).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Source {
+    #[default]
+    All,
+    Picks,
+    Rejects,
+    Folder(String),
+    Collection(CollectionId),
+    Keyword(String),
+}
+
+#[derive(Clone, Copy)]
+pub struct App {
+    pub items: RwSignal<Vec<GridItem>>,
+    pub focus: RwSignal<Option<usize>>,
+    pub selection: RwSignal<HashSet<PhotoId>>,
+    pub view: RwSignal<View>,
+    pub source: RwSignal<Source>,
+    pub search: RwSignal<String>,
+    pub min_rating: RwSignal<u8>,
+    pub sort: RwSignal<SortOrder>,
+    /// Grid cell size in CSS px.
+    pub thumb: RwSignal<u32>,
+    /// Grid columns (set by the grid; keyboard navigation needs it).
+    pub cols: RwSignal<usize>,
+    pub sidebar: RwSignal<Option<Sidebar>>,
+    pub detail: RwSignal<Option<PhotoDetail>>,
+    pub connection: RwSignal<Status>,
+    pub scan_status: RwSignal<Option<String>>,
+    pub loading: RwSignal<bool>,
+    /// Photo to focus once it appears in the grid (from a deep link).
+    pub pending_focus: RwSignal<Option<PhotoId>>,
+    /// Bumped per grid query so stale responses are dropped.
+    query_gen: RwSignal<u32>,
+    sidebar_pending: RwSignal<bool>,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            items: RwSignal::new(Vec::new()),
+            focus: RwSignal::new(None),
+            selection: RwSignal::new(HashSet::new()),
+            view: RwSignal::new(View::Grid),
+            source: RwSignal::new(Source::All),
+            search: RwSignal::new(String::new()),
+            min_rating: RwSignal::new(0),
+            sort: RwSignal::new(SortOrder::CaptureTimeDesc),
+            thumb: RwSignal::new(200),
+            cols: RwSignal::new(1),
+            sidebar: RwSignal::new(None),
+            detail: RwSignal::new(None),
+            connection: RwSignal::new(Status::Connecting),
+            scan_status: RwSignal::new(None),
+            loading: RwSignal::new(false),
+            pending_focus: RwSignal::new(None),
+            query_gen: RwSignal::new(0),
+            sidebar_pending: RwSignal::new(false),
+        }
+    }
+
+    /// Current query (tracked: reading this inside an effect subscribes to every input).
+    pub fn filter(&self) -> PhotoFilter {
+        let mut f = PhotoFilter {
+            sort: self.sort.get(),
+            ..Default::default()
+        };
+        match self.source.get() {
+            Source::All => {}
+            Source::Picks => f.flag = Some(Flag::Pick),
+            Source::Rejects => f.flag = Some(Flag::Reject),
+            Source::Folder(path) => f.folder = Some(path),
+            Source::Collection(id) => f.collection = Some(id),
+            Source::Keyword(k) => f.keyword = Some(k),
+        }
+        let text = self.search.get();
+        if !text.trim().is_empty() {
+            f.text = Some(text);
+        }
+        let r = self.min_rating.get();
+        if r > 0 {
+            f.rating = Some(RatingFilter::AtLeast(r));
+        }
+        f
+    }
+
+    /// Run the grid query, keeping focus on the same photo if it's still there.
+    pub fn reload(&self, filter: PhotoFilter) {
+        let app = *self;
+        let generation = self.query_gen.get_untracked().wrapping_add(1);
+        self.query_gen.set(generation);
+        self.loading.set(true);
+        leptos::task::spawn_local(async move {
+            let result = api::request(Request::Grid { filter }).await;
+            if app.query_gen.get_untracked() != generation {
+                return; // a newer query superseded this one
+            }
+            app.loading.set(false);
+            match result {
+                Ok(Response::Grid { items }) => {
+                    let focused_id = app
+                        .pending_focus
+                        .get_untracked()
+                        .or(app.focused_item().map(|i| i.id));
+                    app.pending_focus.set(None);
+                    let new_focus = focused_id
+                        .and_then(|id| items.iter().position(|i| i.id == id))
+                        .or(if items.is_empty() { None } else { Some(0) });
+                    let ids: HashSet<PhotoId> = items.iter().map(|i| i.id).collect();
+                    app.selection.update(|s| s.retain(|id| ids.contains(id)));
+                    app.items.set(items);
+                    app.focus.set(new_focus);
+                }
+                Ok(other) => leptos::logging::error!("unexpected response: {other:?}"),
+                Err(e) => leptos::logging::error!("grid query failed: {e}"),
+            }
+        });
+    }
+
+    pub fn refresh_sidebar(&self) {
+        // Coalesce bursts (e.g. many PhotosChanged events while culling).
+        if self.sidebar_pending.get_untracked() {
+            return;
+        }
+        self.sidebar_pending.set(true);
+        let app = *self;
+        crate::util::set_timeout(150, move || {
+            app.sidebar_pending.set(false);
+            leptos::task::spawn_local(async move {
+                if let Ok(Response::Sidebar(s)) = api::request(Request::Sidebar).await {
+                    app.sidebar.set(Some(s));
+                }
+            });
+        });
+    }
+
+    pub fn focused_item(&self) -> Option<GridItem> {
+        let i = self.focus.get_untracked()?;
+        self.items.with_untracked(|v| v.get(i).cloned())
+    }
+
+    /// Photos an action applies to: the selection, or else the focused photo.
+    pub fn targets(&self) -> Vec<PhotoId> {
+        let sel = self.selection.get_untracked();
+        if !sel.is_empty() {
+            return sel.into_iter().collect();
+        }
+        self.focused_item().map(|i| vec![i.id]).unwrap_or_default()
+    }
+
+    pub fn move_focus(&self, delta: isize) {
+        let n = self.items.with_untracked(Vec::len);
+        if n == 0 {
+            return;
+        }
+        let current = self.focus.get_untracked().unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, n as isize - 1) as usize;
+        self.focus.set(Some(next));
+    }
+
+    pub fn focus_index(&self, index: usize) {
+        if index < self.items.with_untracked(Vec::len) {
+            self.focus.set(Some(index));
+        }
+    }
+
+    /// Apply a change locally right away, then tell the server. The server's
+    /// `PhotosChanged` event confirms it (and updates other clients).
+    fn optimistic(&self, ids: &[PhotoId], change: impl Fn(&mut GridItem)) {
+        let ids: HashSet<PhotoId> = ids.iter().copied().collect();
+        self.items.update(|items| {
+            items
+                .iter_mut()
+                .filter(|i| ids.contains(&i.id))
+                .for_each(&change)
+        });
+    }
+
+    pub fn set_rating(&self, rating: u8) {
+        let ids = self.targets();
+        if ids.is_empty() {
+            return;
+        }
+        self.optimistic(&ids, |i| i.rating = rating);
+        api::fire(Request::SetRating { ids, rating });
+    }
+
+    pub fn set_flag(&self, flag: Flag) {
+        let ids = self.targets();
+        if ids.is_empty() {
+            return;
+        }
+        self.optimistic(&ids, |i| i.flag = flag);
+        api::fire(Request::SetFlag { ids, flag });
+    }
+
+    /// Lightroom behavior: applying the label every target already has clears it.
+    pub fn toggle_label(&self, label: ColorLabel) {
+        let ids = self.targets();
+        if ids.is_empty() {
+            return;
+        }
+        let set: HashSet<PhotoId> = ids.iter().copied().collect();
+        let all_have = self.items.with_untracked(|v| {
+            v.iter()
+                .filter(|i| set.contains(&i.id))
+                .all(|i| i.color_label == Some(label))
+        });
+        let new = if all_have { None } else { Some(label) };
+        self.optimistic(&ids, |i| i.color_label = new);
+        api::fire(Request::SetColorLabel { ids, label: new });
+    }
+
+    pub fn tag(&self, keyword: String) {
+        let ids = self.targets();
+        if !ids.is_empty() && !keyword.trim().is_empty() {
+            api::fire(Request::Tag { ids, keyword });
+        }
+    }
+
+    pub fn untag(&self, keyword: String) {
+        let ids = self.targets();
+        if !ids.is_empty() {
+            api::fire(Request::Untag { ids, keyword });
+        }
+    }
+
+    pub fn add_to_collection(&self, collection: String) {
+        let ids = self.targets();
+        if !ids.is_empty() && !collection.trim().is_empty() {
+            api::fire(Request::AddToCollection { ids, collection });
+        }
+    }
+
+    pub fn select_all(&self) {
+        let all = self
+            .items
+            .with_untracked(|v| v.iter().map(|i| i.id).collect());
+        self.selection.set(all);
+    }
+
+    pub fn load_detail(&self) {
+        let Some(item) = self.focused_item() else {
+            self.detail.set(None);
+            return;
+        };
+        let app = *self;
+        leptos::task::spawn_local(async move {
+            if let Ok(Response::Photo(d)) = api::request(Request::Photo { id: item.id }).await {
+                // Ignore if focus moved on while we waited.
+                if app.focused_item().map(|i| i.id) == Some(d.summary.id) {
+                    app.detail.set(Some(*d));
+                }
+            }
+        });
+    }
+
+    pub fn handle_event(&self, event: Event) {
+        match event {
+            Event::PhotosChanged(changed) => {
+                let by_id: HashMap<PhotoId, GridItem> =
+                    changed.into_iter().map(|i| (i.id, i)).collect();
+                self.items.update(|items| {
+                    for item in items.iter_mut() {
+                        if let Some(new) = by_id.get(&item.id) {
+                            *item = new.clone();
+                        }
+                    }
+                });
+                if self
+                    .focused_item()
+                    .is_some_and(|i| by_id.contains_key(&i.id))
+                {
+                    self.load_detail();
+                }
+                self.refresh_sidebar();
+            }
+            Event::LibraryChanged => {
+                self.reload(self.filter_untracked());
+                self.refresh_sidebar();
+                self.load_detail();
+            }
+            Event::ScanProgress { root, done, total } => {
+                let name = crate::util::base_name(&root).to_owned();
+                self.scan_status
+                    .set(Some(format!("Scanning {name}: {done} / {total}")));
+            }
+            Event::ScanFinished {
+                added,
+                updated,
+                moved,
+                missing,
+                failed,
+            } => {
+                let mut parts = vec![format!("{added} new")];
+                if updated > 0 {
+                    parts.push(format!("{updated} updated"));
+                }
+                if moved > 0 {
+                    parts.push(format!("{moved} moved"));
+                }
+                if missing > 0 {
+                    parts.push(format!("{missing} missing"));
+                }
+                if failed > 0 {
+                    parts.push(format!("{failed} failed"));
+                }
+                self.scan_status
+                    .set(Some(format!("Scan complete: {}", parts.join(", "))));
+                let app = *self;
+                crate::util::set_timeout(6000, move || app.scan_status.set(None));
+            }
+        }
+    }
+
+    pub fn filter_untracked(&self) -> PhotoFilter {
+        untrack(|| self.filter())
+    }
+}

@@ -1,0 +1,463 @@
+//! The Safelight server: serves the web app, previews over HTTP, and the command/event
+//! WebSocket.
+//!
+//! Concurrency model: SQLite in WAL mode allows many readers alongside one writer, so
+//! the server keeps a small pool of read connections (grid queries, photo details) and
+//! one write connection (ratings, keywords...). Scans open their own connection and
+//! commit in batches, so edits interleave with a running scan instead of waiting for it.
+//! All catalog work runs on Tokio's blocking pool.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response as HttpResponse};
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
+use safelight_catalog::{Catalog, CatalogError, ScanEvent, ScanOptions};
+use safelight_core::{CollectionKind, Flag, PhotoFilter, PhotoId};
+use safelight_protocol::{
+    ClientMessage, Event, GRID_EDGE, LOUPE_EDGE, PROTOCOL_VERSION, Request, Response,
+    ServerMessage, Sidebar, decode, encode,
+};
+use tokio::sync::{broadcast, mpsc};
+use tower_http::compression::CompressionLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub catalog: PathBuf,
+    pub addr: SocketAddr,
+    /// Built web app (`trunk build` output). Without it only the API is served.
+    pub web_dir: Option<PathBuf>,
+    /// Read connections in the pool.
+    pub readers: usize,
+    /// Rescan all roots at startup.
+    pub scan_on_start: bool,
+}
+
+pub struct AppState {
+    catalog_path: PathBuf,
+    previews_dir: PathBuf,
+    readers: Vec<Mutex<Catalog>>,
+    next_reader: AtomicUsize,
+    writer: Mutex<Catalog>,
+    events: broadcast::Sender<Event>,
+    scanning: AtomicBool,
+}
+
+type CatResult<T> = safelight_catalog::Result<T>;
+
+impl AppState {
+    pub fn open(catalog: &Path, readers: usize) -> CatResult<Arc<Self>> {
+        let writer = Catalog::open(catalog)?;
+        let previews_dir = writer.previews_dir().to_path_buf();
+        let readers = (0..readers.max(1))
+            .map(|_| Catalog::open(catalog).map(Mutex::new))
+            .collect::<CatResult<_>>()?;
+        let (events, _) = broadcast::channel(1024);
+        Ok(Arc::new(Self {
+            catalog_path: catalog.to_path_buf(),
+            previews_dir,
+            readers,
+            next_reader: AtomicUsize::new(0),
+            writer: Mutex::new(writer),
+            events,
+            scanning: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, event: Event) {
+        // No receivers is fine: nobody is connected.
+        let _ = self.events.send(event);
+    }
+
+    /// Run `f` on an idle read connection (or wait for one).
+    async fn read<T, F>(self: &Arc<Self>, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Catalog) -> CatResult<T> + Send + 'static,
+    {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let n = state.readers.len();
+            let start = state.next_reader.fetch_add(1, Ordering::Relaxed);
+            let guard = (0..n)
+                .find_map(|i| state.readers[(start + i) % n].try_lock().ok())
+                .unwrap_or_else(|| {
+                    state.readers[start % n]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                });
+            f(&guard)
+        })
+        .await
+        .map_err(|e| format!("internal error: {e}"))?
+        .map_err(|e| e.to_string())
+    }
+
+    async fn write<T, F>(self: &Arc<Self>, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Catalog) -> CatResult<T> + Send + 'static,
+    {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = state.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| format!("internal error: {e}"))?
+        .map_err(|e| e.to_string())
+    }
+
+    /// Apply an edit to `ids`, then tell every client what those photos look like now.
+    async fn edit<F>(
+        self: &Arc<Self>,
+        ids: Vec<PhotoId>,
+        structural: bool,
+        f: F,
+    ) -> Result<Response, String>
+    where
+        F: FnOnce(&mut Catalog, &[PhotoId]) -> CatResult<u64> + Send + 'static,
+    {
+        let (count, items) = self
+            .write(move |c| {
+                let count = f(c, &ids)?;
+                let items = c.grid(&PhotoFilter {
+                    ids: Some(ids),
+                    include_missing: true,
+                    ..Default::default()
+                })?;
+                Ok((count, items))
+            })
+            .await?;
+        if !items.is_empty() {
+            self.emit(Event::PhotosChanged(items));
+        }
+        if structural {
+            self.emit(Event::LibraryChanged);
+        }
+        Ok(Response::Changed { count })
+    }
+
+    /// Rescan every reachable root in the background, streaming progress as events.
+    pub fn start_rescan(self: &Arc<Self>) -> Result<Response, String> {
+        if self.scanning.swap(true, Ordering::SeqCst) {
+            return Err("a scan is already running".into());
+        }
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = state.rescan_blocking();
+            state.scanning.store(false, Ordering::SeqCst);
+            match result {
+                Ok(finished) => {
+                    state.emit(finished);
+                    state.emit(Event::LibraryChanged);
+                }
+                Err(e) => tracing::error!("scan failed: {e}"),
+            }
+        });
+        Ok(Response::ScanStarted)
+    }
+
+    fn rescan_blocking(&self) -> CatResult<Event> {
+        // Own connection: commits in batches, so edits from clients interleave.
+        let mut cat = Catalog::open(&self.catalog_path)?;
+        let (mut added, mut updated, mut moved, mut missing, mut failed) = (0, 0, 0, 0, 0);
+        for root in cat.roots()? {
+            if !root.available {
+                tracing::warn!("skipping offline root {}", root.path.display());
+                continue;
+            }
+            let name = root.path.display().to_string();
+            let (mut done, mut total, mut last) = (0u64, 0u64, Instant::now());
+            let report = cat.scan(
+                &root.path,
+                &ScanOptions::default(),
+                &mut |event| match event {
+                    ScanEvent::Discovered { to_process, .. } => {
+                        total = to_process;
+                        self.emit(Event::ScanProgress {
+                            root: name.clone(),
+                            done,
+                            total,
+                        });
+                    }
+                    ScanEvent::Processed { .. } => {
+                        done += 1;
+                        if done == total || last.elapsed() > Duration::from_millis(100) {
+                            last = Instant::now();
+                            self.emit(Event::ScanProgress {
+                                root: name.clone(),
+                                done,
+                                total,
+                            });
+                        }
+                    }
+                },
+            )?;
+            tracing::info!(
+                "scanned {}: {} new, {} updated, {} moved, {} missing in {} ms",
+                name,
+                report.added,
+                report.updated,
+                report.moved,
+                report.missing,
+                report.elapsed_ms
+            );
+            added += report.added;
+            updated += report.updated;
+            moved += report.moved;
+            missing += report.missing;
+            failed += report.failed.len() as u64;
+        }
+        Ok(Event::ScanFinished {
+            added,
+            updated,
+            moved,
+            missing,
+            failed,
+        })
+    }
+}
+
+async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, String> {
+    match request {
+        Request::Hello { protocol } => {
+            if protocol != PROTOCOL_VERSION {
+                return Err(format!(
+                    "protocol mismatch: server {PROTOCOL_VERSION}, client {protocol}; reload the page"
+                ));
+            }
+            Ok(Response::Welcome {
+                server_version: env!("CARGO_PKG_VERSION").into(),
+                protocol: PROTOCOL_VERSION,
+            })
+        }
+        Request::Grid { filter } => state
+            .read(move |c| c.grid(&filter))
+            .await
+            .map(|items| Response::Grid { items }),
+        Request::Photo { id } => state
+            .read(move |c| c.photo(id))
+            .await
+            .map(|p| Response::Photo(Box::new(p))),
+        Request::Sidebar => state
+            .read(|c| {
+                let stats = c.stats()?;
+                let rejects = c.count(&PhotoFilter {
+                    flag: Some(Flag::Reject),
+                    ..Default::default()
+                })?;
+                Ok(Sidebar {
+                    total: c.count(&PhotoFilter::default())?,
+                    picks: stats.picks,
+                    rejects,
+                    folders: c.folders()?,
+                    collections: c.collections()?,
+                    keywords: c.keywords()?,
+                })
+            })
+            .await
+            .map(Response::Sidebar),
+        Request::SetRating { ids, rating } => {
+            state
+                .edit(ids, false, move |c, ids| c.set_rating(ids, rating))
+                .await
+        }
+        Request::SetFlag { ids, flag } => {
+            state
+                .edit(ids, false, move |c, ids| c.set_flag(ids, flag))
+                .await
+        }
+        Request::SetColorLabel { ids, label } => {
+            state
+                .edit(ids, false, move |c, ids| c.set_color_label(ids, label))
+                .await
+        }
+        Request::SetCaption { ids, caption } => {
+            state
+                .edit(ids, false, move |c, ids| {
+                    c.set_caption(ids, caption.as_deref())
+                })
+                .await
+        }
+        Request::Tag { ids, keyword } => {
+            state
+                .edit(ids, true, move |c, ids| {
+                    let k = c.ensure_keyword(&keyword)?;
+                    c.tag(ids, k)
+                })
+                .await
+        }
+        Request::Untag { ids, keyword } => {
+            state
+                .edit(ids, true, move |c, ids| {
+                    let mut n = 0;
+                    for k in c.keyword_ids_matching(&keyword)? {
+                        n += c.untag(ids, k)?;
+                    }
+                    Ok(n)
+                })
+                .await
+        }
+        Request::AddToCollection { ids, collection } => {
+            state
+                .edit(ids, true, move |c, ids| {
+                    let id = match c.find_collection(&collection)? {
+                        Some(id) => id,
+                        None => c.ensure_collection(&collection, CollectionKind::Manual)?,
+                    };
+                    c.add_to_collection(id, ids)
+                })
+                .await
+        }
+        Request::RemoveFromCollection { ids, collection } => {
+            state
+                .edit(ids, true, move |c, ids| {
+                    c.remove_from_collection(collection, ids)
+                })
+                .await
+        }
+        Request::Rescan => state.start_rescan(),
+    }
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    ws.max_message_size(16 << 20)
+        .on_upgrade(move |socket| client_session(socket, state))
+}
+
+async fn client_session(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sink, mut stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+    let mut events = state.subscribe();
+
+    // One task owns the socket's write half: responses and broadcast events both go here.
+    let writer = tokio::spawn(async move {
+        loop {
+            let bytes = tokio::select! {
+                Some(bytes) = out_rx.recv() => bytes,
+                event = events.recv() => match event {
+                    Ok(event) => encode(&ServerMessage::Event(event)),
+                    // Fell behind: tell the client to resync rather than replaying.
+                    Err(broadcast::error::RecvError::Lagged(_)) => encode(&ServerMessage::Event(Event::LibraryChanged)),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(message)) = stream.next().await {
+        match message {
+            Message::Binary(bytes) => match decode::<ClientMessage>(&bytes) {
+                Ok(ClientMessage { id, request }) => {
+                    // Requests run concurrently; a slow query never blocks a rating change.
+                    let (state, out_tx) = (state.clone(), out_tx.clone());
+                    tokio::spawn(async move {
+                        let body = handle(&state, request).await;
+                        let _ = out_tx
+                            .send(encode(&ServerMessage::Response { id, body }))
+                            .await;
+                    });
+                }
+                Err(e) => tracing::warn!("undecodable client message: {e}"),
+            },
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    writer.abort();
+}
+
+async fn preview(
+    State(state): State<Arc<AppState>>,
+    UrlPath((id, edge)): UrlPath<(PhotoId, u32)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HttpResponse {
+    // Serve the requested size, else the other one (e.g. a small original only got one).
+    let candidates = match edge {
+        GRID_EDGE => [GRID_EDGE, LOUPE_EDGE],
+        LOUPE_EDGE => [LOUPE_EDGE, GRID_EDGE],
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    for e in candidates {
+        let path = safelight_catalog::preview_path(&state.previews_dir, id, e);
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            // Versioned URLs never change content, so browsers can skip revalidation.
+            let cache = if query.contains_key("r") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            return (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, cache),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+const NO_WEB_UI: &str = "<!doctype html><meta charset=utf-8><title>Safelight</title>\
+<body style='font:16px system-ui;margin:3em'><h1>Safelight server is running</h1>\
+<p>The web app isn't built yet. Run <code>trunk build --release</code> in \
+<code>crates/safelight-web</code>, then restart with <code>--web-dir</code> pointing at its \
+<code>dist</code> folder.</p>";
+
+pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
+    let api = Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/preview/{id}/{edge}", get(preview))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(state);
+    let app = match web_dir.filter(|d| d.join("index.html").is_file()) {
+        Some(dir) => api
+            .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")))),
+        None => api.fallback(|| async { Html(NO_WEB_UI) }),
+    };
+    app.layer(CompressionLayer::new())
+}
+
+pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
+    let state = AppState::open(&config.catalog, config.readers)
+        .map_err(|e: CatalogError| anyhow::anyhow!(e))?;
+    if config.scan_on_start {
+        let _ = state.start_rescan();
+    }
+    if config
+        .web_dir
+        .as_deref()
+        .is_none_or(|d| !d.join("index.html").is_file())
+    {
+        tracing::warn!("web app not found; serving the API only");
+    }
+    let app = router(state, config.web_dir.as_deref());
+    let listener = tokio::net::TcpListener::bind(config.addr).await?;
+    tracing::info!("Safelight listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
