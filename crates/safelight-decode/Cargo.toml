@@ -1,0 +1,21 @@
+[package]
+name = "safelight-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+fast_image_resize = { version = "6.2.0", features = ["image"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+kamadak-exif = "0.6.2"
+rawler = { version = "0.8.0", default-features = false }
+safelight-core = { version = "0.1.0", path = "../safelight-core" }
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+blake3 = "1.8.9"

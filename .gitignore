@@ -1,0 +1,6 @@
+/target
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.previews/
+.DS_Store

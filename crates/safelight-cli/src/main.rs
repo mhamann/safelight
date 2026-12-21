@@ -1,0 +1,833 @@
+//! `safelight`: command-line access to a Safelight catalog. Until the server and web UI
+//! exist, this is the way to drive the catalog; afterwards it stays useful for scripting.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressStyle};
+use safelight_catalog::{Catalog, LightroomImportOptions, ScanEvent, ScanOptions};
+use safelight_core::{
+    CollectionKind, ColorLabel, Flag, MediaKind, PhotoFilter, PhotoId, PhotoSummary, RatingFilter,
+    SortOrder, format_exposure_time,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "safelight",
+    version,
+    about = "Self-hosted photo library",
+    propagate_version = true
+)]
+struct Cli {
+    /// Catalog database. Must be on a local disk; photos can live anywhere.
+    #[arg(long, global = true, env = "SAFELIGHT_CATALOG")]
+    catalog: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Add a folder (local or network share) to the library and scan it.
+    Add {
+        path: PathBuf,
+        /// Register without scanning.
+        #[arg(long)]
+        no_scan: bool,
+    },
+    /// Rescan roots for new, changed, moved and missing photos (all roots by default).
+    Scan {
+        paths: Vec<PathBuf>,
+        /// Re-read every file even if it looks unchanged.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List library roots.
+    Roots,
+    /// Forget a root and photos that only exist there. Never touches files on disk.
+    RemoveRoot { path: PathBuf },
+    /// List photos matching filters (and optional search text).
+    Ls(ListArgs),
+    /// Show everything known about one photo.
+    Show {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print (or open) the path of a photo's generated preview.
+    Preview {
+        target: String,
+        #[arg(long, default_value_t = 2048)]
+        size: u32,
+        #[arg(long)]
+        open: bool,
+    },
+    /// Set star rating (0-5).
+    Rate {
+        rating: u8,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Set pick flag: pick, reject, or none.
+    Flag {
+        flag: Flag,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Set color label (red, yellow, green, blue, purple, or none).
+    Label {
+        label: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Set caption ("" clears).
+    Caption {
+        caption: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    #[command(subcommand)]
+    Keyword(KeywordCmd),
+    #[command(subcommand)]
+    Collection(CollectionCmd),
+    /// Photos stored as more than one file.
+    Dupes,
+    /// Library totals.
+    Stats,
+    /// Copy ratings, flags, labels, captions, keywords and collections from Lightroom Classic.
+    ImportLightroom {
+        lrcat: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check database integrity and rebuild the search index.
+    Maintain,
+}
+
+#[derive(Subcommand)]
+enum KeywordCmd {
+    /// List keywords with photo counts.
+    Ls,
+    /// Tag photos. Keyword paths use `/`, e.g. `People/Charlotte`.
+    Add {
+        keyword: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Remove a keyword from photos.
+    Rm {
+        keyword: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CollectionCmd {
+    /// List collections.
+    Ls,
+    /// Create a collection; parent path components become groups (`Family/2025/Christmas`).
+    New {
+        path: String,
+        /// Create a group (folder of collections) instead.
+        #[arg(long)]
+        group: bool,
+    },
+    /// Add photos to a collection (created if needed).
+    Add {
+        collection: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Remove photos from a collection.
+    Rm {
+        collection: String,
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Delete a collection (photos are untouched).
+    Delete { collection: String },
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Search text (file and folder names, camera, lens, keywords, captions, dates).
+    text: Vec<String>,
+    /// Captured on this day (YYYY-MM-DD).
+    #[arg(long, conflicts_with_all = ["from", "to"])]
+    on: Option<NaiveDate>,
+    /// Captured at or after (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS).
+    #[arg(long)]
+    from: Option<String>,
+    /// Captured at or before (a bare date includes that whole day).
+    #[arg(long)]
+    to: Option<String>,
+    /// e.g. `3`, `>=3`, `4+`, `<=1`
+    #[arg(long)]
+    rating: Option<RatingFilter>,
+    #[arg(long)]
+    flag: Option<Flag>,
+    #[arg(long)]
+    label: Option<ColorLabel>,
+    #[arg(long)]
+    camera: Option<String>,
+    #[arg(long)]
+    lens: Option<String>,
+    #[arg(long)]
+    folder: Option<PathBuf>,
+    #[arg(long)]
+    keyword: Option<String>,
+    #[arg(long)]
+    collection: Option<String>,
+    #[arg(long, value_parser = parse_kind)]
+    kind: Option<MediaKind>,
+    #[arg(long, value_enum, default_value_t = Sort::Time)]
+    sort: Sort,
+    #[arg(long)]
+    limit: Option<u32>,
+    #[arg(long)]
+    offset: Option<u32>,
+    /// Include photos whose files are all missing.
+    #[arg(long)]
+    missing: bool,
+    #[arg(long)]
+    json: bool,
+    /// Print only photo ids (for piping into other commands).
+    #[arg(long, short = 'q')]
+    ids: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Sort {
+    Time,
+    TimeDesc,
+    Name,
+    Rating,
+    Imported,
+}
+
+fn parse_kind(s: &str) -> Result<MediaKind, String> {
+    s.parse()
+        .map_err(|e: safelight_core::ParseError| e.to_string())
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_env("SAFELIGHT_LOG"))
+        .with_writer(std::io::stderr)
+        .init();
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn default_catalog() -> Result<PathBuf> {
+    let dirs = directories::ProjectDirs::from("", "", "Safelight").context("no home directory")?;
+    Ok(dirs.data_dir().join("catalog.sqlite"))
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let catalog_path = match cli.catalog {
+        Some(p) => p,
+        None => default_catalog()?,
+    };
+    let mut cat = Catalog::open(&catalog_path)
+        .with_context(|| format!("opening {}", catalog_path.display()))?;
+
+    match cli.command {
+        Command::Add { path, no_scan } => {
+            let root = cat.add_root(&path)?;
+            println!("root {}: {}", root.id, root.path.display());
+            if !no_scan {
+                scan(&mut cat, &root.path, false)?;
+            }
+        }
+        Command::Scan { paths, force } => {
+            let paths = if paths.is_empty() {
+                cat.roots()?.into_iter().map(|r| r.path).collect()
+            } else {
+                paths
+            };
+            if paths.is_empty() {
+                bail!("no roots yet; add one with `safelight add <folder>`");
+            }
+            for p in paths {
+                if let Err(e) = scan(&mut cat, &p, force) {
+                    eprintln!("{}: {e:#}", p.display());
+                }
+            }
+        }
+        Command::Roots => {
+            for r in cat.roots()? {
+                println!(
+                    "{:>3}  {}  {} photos, {} files{}{}  last scan: {}",
+                    r.id,
+                    r.path.display(),
+                    r.photo_count,
+                    r.file_count,
+                    if r.missing_count > 0 {
+                        format!(", {} missing", r.missing_count)
+                    } else {
+                        String::new()
+                    },
+                    if r.available { "" } else { "  [OFFLINE]" },
+                    r.last_scan_at.as_deref().unwrap_or("never"),
+                );
+            }
+        }
+        Command::RemoveRoot { path } => {
+            let root = cat
+                .roots()?
+                .into_iter()
+                .find(|r| r.path == path || path.canonicalize().is_ok_and(|p| p == r.path))
+                .ok_or_else(|| anyhow!("{} is not a root", path.display()))?;
+            let removed = cat.remove_root(root.id)?;
+            println!(
+                "removed root {} ({removed} photos forgotten)",
+                root.path.display()
+            );
+        }
+        Command::Ls(args) => list(&cat, args)?,
+        Command::Show { target, json } => {
+            let id = resolve(&cat, &target)?;
+            let d = cat.photo(id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&d)?);
+            } else {
+                print_detail(&cat, &d);
+            }
+        }
+        Command::Preview { target, size, open } => {
+            let id = resolve(&cat, &target)?;
+            let path = cat
+                .best_preview(id, size)
+                .ok_or_else(|| anyhow!("photo {id} has no preview"))?;
+            println!("{}", path.display());
+            if open {
+                std::process::Command::new("open").arg(&path).status()?;
+            }
+        }
+        Command::Rate { rating, targets } => {
+            let ids = resolve_all(&cat, &targets)?;
+            report_changed(cat.set_rating(&ids, rating)?, "rated");
+        }
+        Command::Flag { flag, targets } => {
+            let ids = resolve_all(&cat, &targets)?;
+            report_changed(cat.set_flag(&ids, flag)?, "flagged");
+        }
+        Command::Label { label, targets } => {
+            let label = if label.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(label.parse::<ColorLabel>()?)
+            };
+            let ids = resolve_all(&cat, &targets)?;
+            report_changed(cat.set_color_label(&ids, label)?, "labeled");
+        }
+        Command::Caption { caption, targets } => {
+            let ids = resolve_all(&cat, &targets)?;
+            let caption = Some(caption.as_str()).filter(|c| !c.is_empty());
+            report_changed(cat.set_caption(&ids, caption)?, "captioned");
+        }
+        Command::Keyword(cmd) => match cmd {
+            KeywordCmd::Ls => {
+                for k in cat.keywords()? {
+                    println!("{:>6}  {}", k.photo_count, k.path);
+                }
+            }
+            KeywordCmd::Add { keyword, targets } => {
+                let ids = resolve_all(&cat, &targets)?;
+                let k = cat.ensure_keyword(&keyword)?;
+                report_changed(cat.tag(&ids, k)?, "tagged");
+            }
+            KeywordCmd::Rm { keyword, targets } => {
+                let ids = resolve_all(&cat, &targets)?;
+                let mut n = 0;
+                for k in cat.keyword_ids_matching(&keyword)? {
+                    n += cat.untag(&ids, k)?;
+                }
+                report_changed(n, "untagged");
+            }
+        },
+        Command::Collection(cmd) => match cmd {
+            CollectionCmd::Ls => {
+                for c in cat.collections()? {
+                    let depth = c.path.matches('/').count();
+                    let count = if c.kind == CollectionKind::Group {
+                        String::new()
+                    } else {
+                        c.photo_count.to_string()
+                    };
+                    println!(
+                        "{:>4} {:>6}  {}{}{}",
+                        c.id,
+                        count,
+                        "  ".repeat(depth),
+                        c.name,
+                        if c.kind == CollectionKind::Group {
+                            "/"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            CollectionCmd::New { path, group } => {
+                let kind = if group {
+                    CollectionKind::Group
+                } else {
+                    CollectionKind::Manual
+                };
+                let id = cat.ensure_collection(&path, kind)?;
+                println!("collection {id}: {}", cat.collection_path(id)?);
+            }
+            CollectionCmd::Add {
+                collection,
+                targets,
+            } => {
+                let ids = resolve_all(&cat, &targets)?;
+                let c = match cat.find_collection(&collection)? {
+                    Some(c) => c,
+                    None => cat.ensure_collection(&collection, CollectionKind::Manual)?,
+                };
+                report_changed(cat.add_to_collection(c, &ids)?, "added");
+            }
+            CollectionCmd::Rm {
+                collection,
+                targets,
+            } => {
+                let ids = resolve_all(&cat, &targets)?;
+                let c = cat
+                    .find_collection(&collection)?
+                    .ok_or_else(|| anyhow!("no collection {collection:?}"))?;
+                report_changed(cat.remove_from_collection(c, &ids)?, "removed");
+            }
+            CollectionCmd::Delete { collection } => {
+                let c = cat
+                    .find_collection(&collection)?
+                    .ok_or_else(|| anyhow!("no collection {collection:?}"))?;
+                let path = cat.collection_path(c)?;
+                cat.delete_collection(c)?;
+                println!("deleted {path}");
+            }
+        },
+        Command::Dupes => {
+            for (id, files) in cat.duplicates()? {
+                println!("{id}");
+                for f in files {
+                    println!(
+                        "    {}{}",
+                        f.path,
+                        if f.missing { "  [missing]" } else { "" }
+                    );
+                }
+            }
+        }
+        Command::Stats => {
+            let s = cat.stats()?;
+            println!("catalog   {}", cat.path().display());
+            println!(
+                "photos    {} ({} files, {}, {} missing)",
+                s.photos,
+                s.files,
+                human_bytes(s.total_bytes),
+                s.missing_files
+            );
+            println!(
+                "copies    {} photos exist in more than one place",
+                s.photos_with_copies
+            );
+            println!("picks     {}   rated {}", s.picks, s.rated);
+            println!("keywords  {}   collections {}", s.keywords, s.collections);
+            if let (Some(a), Some(b)) = (s.earliest_capture, s.latest_capture) {
+                println!(
+                    "captured  {} → {}",
+                    &a[..10.min(a.len())],
+                    &b[..10.min(b.len())]
+                );
+            }
+        }
+        Command::ImportLightroom {
+            lrcat,
+            dry_run,
+            json,
+        } => {
+            let r = cat.import_lightroom(&lrcat, &LightroomImportOptions { dry_run })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                let verb = if dry_run { "would import" } else { "imported" };
+                println!(
+                    "Lightroom photos  {} ({} virtual copies skipped)",
+                    r.lightroom_photos, r.virtual_copies_skipped
+                );
+                println!(
+                    "matched           {} by path, {} by name+time, {} not in Safelight",
+                    r.matched_by_path, r.matched_by_name_and_time, r.unmatched
+                );
+                println!(
+                    "{verb}     {} ratings, {} flags, {} labels, {} captions",
+                    r.ratings, r.flags, r.color_labels, r.captions
+                );
+                println!(
+                    "{verb}     {} keywords ({} tags), {} collections ({} photos)",
+                    r.keywords, r.keyword_links, r.collections, r.collection_links
+                );
+                if !r.smart_collections_skipped.is_empty() {
+                    println!(
+                        "skipped smart collections: {}",
+                        r.smart_collections_skipped.join(", ")
+                    );
+                }
+                if !r.unknown_color_labels.is_empty() {
+                    println!(
+                        "unrecognized color labels: {}",
+                        r.unknown_color_labels.join(", ")
+                    );
+                }
+                if !r.unmatched_examples.is_empty() {
+                    println!("unmatched, e.g.:");
+                    for e in &r.unmatched_examples {
+                        println!("    {e}");
+                    }
+                }
+            }
+        }
+        Command::Maintain => println!("integrity: {}", cat.maintain()?),
+    }
+    Ok(())
+}
+
+fn scan(cat: &mut Catalog, path: &Path, force: bool) -> Result<()> {
+    let bar = ProgressBar::new_spinner();
+    bar.set_message(format!("discovering {}", path.display()));
+    bar.enable_steady_tick(std::time::Duration::from_millis(100));
+    let opts = ScanOptions {
+        force,
+        ..Default::default()
+    };
+    let report = cat.scan(path, &opts, &mut |event| match event {
+        ScanEvent::Discovered { files, to_process } => {
+            bar.set_length(to_process);
+            bar.set_style(
+                ProgressStyle::with_template("{bar:40} {pos}/{len} {per_sec} eta {eta} {wide_msg}")
+                    .expect("valid template"),
+            );
+            bar.set_message(format!("({files} files found)"));
+        }
+        ScanEvent::Processed { path } => {
+            bar.inc(1);
+            if let Some(name) = path.file_name() {
+                bar.set_message(name.to_string_lossy().into_owned());
+            }
+        }
+    })?;
+    bar.finish_and_clear();
+    let secs = report.elapsed_ms as f64 / 1000.0;
+    println!(
+        "{}: {} files in {secs:.1}s, {} read ({}/s)",
+        report.root.display(),
+        report.files_seen,
+        human_bytes(report.bytes_read),
+        human_bytes((report.bytes_read as f64 / secs.max(0.001)) as u64),
+    );
+    println!(
+        "  {} new, {} updated, {} moved, {} duplicates, {} unchanged, {} recovered, {} now missing",
+        report.added,
+        report.updated,
+        report.moved,
+        report.duplicates,
+        report.unchanged,
+        report.recovered,
+        report.missing
+    );
+    if !report.warnings.is_empty() {
+        println!(
+            "  {} warnings (SAFELIGHT_LOG=warn for details)",
+            report.warnings.len()
+        );
+        for (p, w) in &report.warnings {
+            tracing::warn!("{}: {w}", p.display());
+        }
+    }
+    for (p, e) in &report.failed {
+        println!("  FAILED {}: {e}", p.display());
+    }
+    Ok(())
+}
+
+fn date_bound(s: &str, end_of_day: bool) -> Result<NaiveDateTime> {
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Ok(dt);
+    }
+    let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .with_context(|| format!("bad date {s:?} (want YYYY-MM-DD)"))?;
+    let t = if end_of_day {
+        NaiveTime::from_hms_milli_opt(23, 59, 59, 999)
+    } else {
+        NaiveTime::from_hms_opt(0, 0, 0)
+    };
+    Ok(d.and_time(t.expect("valid time")))
+}
+
+fn list(cat: &Catalog, a: ListArgs) -> Result<()> {
+    let (from, to) = match a.on {
+        Some(d) => (
+            Some(date_bound(&d.to_string(), false)?),
+            Some(date_bound(&d.to_string(), true)?),
+        ),
+        None => (
+            a.from
+                .as_deref()
+                .map(|s| date_bound(s, false))
+                .transpose()?,
+            a.to.as_deref().map(|s| date_bound(s, true)).transpose()?,
+        ),
+    };
+    let collection = match &a.collection {
+        Some(c) => Some(
+            cat.find_collection(c)?
+                .ok_or_else(|| anyhow!("no collection {c:?}"))?,
+        ),
+        None => None,
+    };
+    let filter = PhotoFilter {
+        captured_from: from,
+        captured_to: to,
+        rating: a.rating,
+        flag: a.flag,
+        color_label: a.label,
+        camera: a.camera,
+        lens: a.lens,
+        folder: a.folder.map(|f| f.to_string_lossy().into_owned()),
+        keyword: a.keyword,
+        collection,
+        kind: a.kind,
+        text: Some(a.text.join(" ")).filter(|t| !t.trim().is_empty()),
+        include_missing: a.missing,
+        sort: match a.sort {
+            Sort::Time => SortOrder::CaptureTime,
+            Sort::TimeDesc => SortOrder::CaptureTimeDesc,
+            Sort::Name => SortOrder::FileName,
+            Sort::Rating => SortOrder::Rating,
+            Sort::Imported => SortOrder::ImportOrder,
+        },
+        limit: a.limit,
+        offset: a.offset,
+    };
+    let photos = cat.query(&filter)?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&photos)?);
+    } else if a.ids {
+        for p in &photos {
+            println!("{}", p.id);
+        }
+    } else {
+        for p in &photos {
+            println!("{}", summary_line(p));
+        }
+        let total = cat.count(&PhotoFilter {
+            limit: None,
+            offset: None,
+            ..filter
+        })?;
+        if total as usize > photos.len() {
+            eprintln!("{} of {total} photos", photos.len());
+        } else {
+            eprintln!("{total} photos");
+        }
+    }
+    Ok(())
+}
+
+fn stars(n: u8) -> String {
+    format!("{:<5}", "★".repeat(n as usize))
+}
+
+fn summary_line(p: &PhotoSummary) -> String {
+    let flag = match p.flag {
+        Flag::Pick => "P",
+        Flag::Reject => "X",
+        Flag::None => " ",
+    };
+    let label = p.color_label.map(|l| &l.as_str()[..1]).unwrap_or(" ");
+    let time = p
+        .capture_time
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| " ".repeat(19));
+    let copies = if p.file_count > 1 {
+        format!(" (+{} copies)", p.file_count - 1)
+    } else {
+        String::new()
+    };
+    let missing = if p.missing { " [missing]" } else { "" };
+    format!(
+        "{:>6}  {time}  {} {flag} {label}  {:<16}  {}{copies}{missing}",
+        p.id,
+        stars(p.rating),
+        p.camera_model.as_deref().unwrap_or("-"),
+        p.path
+    )
+}
+
+fn print_detail(cat: &Catalog, d: &safelight_core::PhotoDetail) {
+    let m = &d.metadata;
+    let s = &d.summary;
+    println!("{}  {}", s.id, s.file_name);
+    let row = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            println!("  {k:<10} {v}");
+        }
+    };
+    row(
+        "captured",
+        m.capture_time.map(|t| {
+            format!(
+                "{}{}",
+                t.format("%A, %B %-d %Y, %-I:%M:%S %p"),
+                m.capture_offset
+                    .as_deref()
+                    .map(|o| format!(" ({o})"))
+                    .unwrap_or_default()
+            )
+        }),
+    );
+    row(
+        "camera",
+        Some(
+            format!(
+                "{} {}",
+                m.camera_make.as_deref().unwrap_or(""),
+                m.camera_model.as_deref().unwrap_or("")
+            )
+            .trim()
+            .to_owned(),
+        )
+        .filter(|s| !s.is_empty()),
+    );
+    row("lens", m.lens.clone());
+    let exposure = [
+        m.focal_length_mm.map(|f| format!("{f:.0}mm")),
+        m.aperture.map(|a| format!("f/{a:.1}")),
+        m.exposure_time.map(format_exposure_time),
+        m.iso.map(|i| format!("ISO {i}")),
+        m.exposure_bias
+            .filter(|b| b.abs() > 0.01)
+            .map(|b| format!("{b:+.1} EV")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ");
+    row("exposure", Some(exposure).filter(|e| !e.is_empty()));
+    row(
+        "size",
+        s.width.zip(s.height).map(|(w, h)| {
+            format!(
+                "{w} × {h} ({:.1} MP), {}",
+                (w * h) as f64 / 1e6,
+                s.kind.as_str()
+            )
+        }),
+    );
+    row(
+        "gps",
+        m.gps_lat
+            .zip(m.gps_lon)
+            .map(|(a, b)| format!("{a:.5}, {b:.5}")),
+    );
+    row(
+        "rating",
+        Some(format!(
+            "{}  flag: {}  label: {}",
+            stars(s.rating).trim_end(),
+            s.flag,
+            s.color_label.map(|l| l.as_str()).unwrap_or("none")
+        )),
+    );
+    row("title", d.title.clone());
+    row("caption", d.caption.clone());
+    row(
+        "keywords",
+        Some(d.keywords.join(", ")).filter(|k| !k.is_empty()),
+    );
+    row(
+        "in",
+        Some(d.collections.join(", ")).filter(|k| !k.is_empty()),
+    );
+    for f in &d.files {
+        row(
+            "file",
+            Some(format!(
+                "{}  ({}){}",
+                f.path,
+                human_bytes(f.size),
+                if f.missing { "  [MISSING]" } else { "" }
+            )),
+        );
+    }
+    row(
+        "preview",
+        cat.best_preview(s.id, 2048)
+            .map(|p| p.display().to_string()),
+    );
+    row("imported", Some(d.imported_at.clone()));
+}
+
+/// A photo id, a range `10-20`, a comma list, or a file path.
+fn resolve_all(cat: &Catalog, targets: &[String]) -> Result<Vec<PhotoId>> {
+    let mut ids = Vec::new();
+    for t in targets {
+        for part in t.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some((a, b)) = part
+                .split_once('-')
+                .filter(|(a, b)| a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok())
+            {
+                let (a, b): (i64, i64) = (a.parse()?, b.parse()?);
+                ids.extend(a.min(b)..=a.max(b));
+            } else {
+                ids.push(resolve(cat, part)?);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn resolve(cat: &Catalog, target: &str) -> Result<PhotoId> {
+    if let Ok(id) = target.parse::<PhotoId>() {
+        return Ok(id);
+    }
+    let path = Path::new(target);
+    cat.photo_id_for_path(path)?
+        .ok_or_else(|| anyhow!("{target} is not a photo id or a cataloged file"))
+}
+
+fn report_changed(n: u64, verb: &str) {
+    println!("{verb} {n} photo{}", if n == 1 { "" } else { "s" });
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}

@@ -1,0 +1,810 @@
+//! Scanning a root: discover files, read each new/changed one exactly once (hash +
+//! metadata + preview from the same buffer), and reconcile with the catalog.
+//!
+//! Reconciliation rules for a file at a path the catalog hasn't seen:
+//! - same hash as a cataloged file whose old path is gone → it **moved**; update the path,
+//!   keep everything attached to the photo.
+//! - same hash as a cataloged file that still exists → a **duplicate**; add the path as a
+//!   second file of the same photo.
+//! - otherwise → a **new** photo.
+//!
+//! Files that vanished are flagged `missing`, never deleted, because a network share
+//! that's half-mounted looks exactly like a lot of deleted files.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
+
+use rayon::prelude::*;
+use rusqlite::{Connection, OptionalExtension, params};
+use safelight_core::{MediaKind, PhotoMetadata};
+use walkdir::{DirEntry, WalkDir};
+
+use crate::{Catalog, CatalogError, Result, fts, join_file_path, now, path_to_str, preview_path};
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    /// Long-edge sizes of the JPEG previews to generate (grid thumbnail, loupe).
+    pub preview_edges: Vec<u32>,
+    pub jpeg_quality: u8,
+    /// Re-read every file even if size and mtime are unchanged.
+    pub force: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            preview_edges: vec![512, 2048],
+            jpeg_quality: 82,
+            force: false,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct ScanReport {
+    pub root: PathBuf,
+    pub files_seen: u64,
+    pub unchanged: u64,
+    pub added: u64,
+    pub updated: u64,
+    pub moved: u64,
+    pub duplicates: u64,
+    /// Previously missing files that are back at their old path.
+    pub recovered: u64,
+    /// Files newly flagged missing by this scan.
+    pub missing: u64,
+    pub bytes_read: u64,
+    pub warnings: Vec<(PathBuf, String)>,
+    pub failed: Vec<(PathBuf, String)>,
+    pub elapsed_ms: u64,
+}
+
+pub enum ScanEvent<'a> {
+    /// Discovery finished; `to_process` files need reading.
+    Discovered {
+        files: u64,
+        to_process: u64,
+    },
+    Processed {
+        path: &'a Path,
+    },
+}
+
+/// Directories that are never photo libraries.
+const IGNORED_DIRS: &[&str] = &[
+    "@eaDir",
+    "#recycle",
+    "#snapshot",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+];
+const IGNORED_DIR_SUFFIXES: &[&str] = &[".lrdata", ".lrcat-data", ".photoslibrary", ".previews"];
+
+struct Found {
+    rel_dir: String,
+    name: String,
+    abs: PathBuf,
+    size: u64,
+    mtime_ns: i64,
+    kind: MediaKind,
+}
+
+struct Existing {
+    file_id: i64,
+    photo_id: i64,
+    size: u64,
+    mtime_ns: i64,
+    hash: Vec<u8>,
+    missing: bool,
+}
+
+enum Job {
+    New(Found),
+    Changed(Found, Existing),
+}
+
+impl Job {
+    fn found(&self) -> &Found {
+        match self {
+            Job::New(f) | Job::Changed(f, _) => f,
+        }
+    }
+}
+
+/// What a worker learned about a file.
+enum Outcome {
+    /// Content identical to what the catalog has (only mtime changed, or a known hash).
+    KnownContent { hash: [u8; 32] },
+    Probed {
+        hash: [u8; 32],
+        metadata: Box<PhotoMetadata>,
+        previews: Vec<(u32, Vec<u8>)>,
+        preview_edge: Option<u32>,
+    },
+}
+
+struct Processed {
+    job: Job,
+    result: std::result::Result<(Outcome, Vec<String>), String>,
+}
+
+impl Catalog {
+    /// Scan the root at (or containing) `path`. Adds the root first if `path` isn't
+    /// inside one.
+    pub fn scan(
+        &mut self,
+        path: &Path,
+        opts: &ScanOptions,
+        progress: &mut dyn FnMut(ScanEvent),
+    ) -> Result<ScanReport> {
+        let root = match self.root_for_path(path)? {
+            Some(r) => r,
+            None => self.add_root(path)?,
+        };
+        if !root.path.is_dir() {
+            return Err(CatalogError::RootUnavailable(root.path));
+        }
+        let started = Instant::now();
+        let mut report = ScanReport {
+            root: root.path.clone(),
+            ..Default::default()
+        };
+
+        let found = discover(&root.path, &mut report);
+        let existing = load_existing(&self.conn, root.id)?;
+        let seen: HashSet<(String, String)> = found
+            .iter()
+            .map(|f| (f.rel_dir.clone(), f.name.clone()))
+            .collect();
+        report.files_seen = found.len() as u64;
+
+        let mut jobs = Vec::new();
+        let mut recovered = Vec::new();
+        let mut existing = existing;
+        for f in found {
+            match existing.remove(&(f.rel_dir.clone(), f.name.clone())) {
+                Some(e) if !opts.force && e.size == f.size && e.mtime_ns == f.mtime_ns => {
+                    report.unchanged += 1;
+                    if e.missing {
+                        recovered.push(e.file_id);
+                    }
+                }
+                Some(e) => jobs.push(Job::Changed(f, e)),
+                None => jobs.push(Job::New(f)),
+            }
+        }
+        progress(ScanEvent::Discovered {
+            files: report.files_seen,
+            to_process: jobs.len() as u64,
+        });
+
+        if !recovered.is_empty() {
+            let tx = self.conn.transaction()?;
+            for id in &recovered {
+                tx.execute("UPDATE files SET missing = 0 WHERE id = ?1", [id])?;
+            }
+            tx.commit()?;
+            report.recovered = recovered.len() as u64;
+        }
+
+        // Hashes already in the catalog: a worker that finds one of these skips decoding,
+        // because the writer will attach the file to the existing photo.
+        let known_hashes: HashSet<[u8; 32]> = {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT hash FROM files")?;
+            stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?
+                .filter_map(|h| h.ok().and_then(|h| h.try_into().ok()))
+                .collect()
+        };
+
+        let cancel = AtomicBool::new(false);
+        let (sender, receiver) = crossbeam_channel::bounded::<Processed>(16);
+        let previews_dir = self.previews_dir.clone();
+        let root_id = root.id;
+        let conn = &mut self.conn;
+        let write_result: Result<()> = std::thread::scope(|s| {
+            let known = &known_hashes;
+            let cancel = &cancel;
+            s.spawn(move || {
+                jobs.into_par_iter().for_each_with(sender, |tx, job| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let result = process(&job, known, opts);
+                    let _ = tx.send(Processed { job, result });
+                });
+            });
+
+            let outcome = write_all(
+                conn,
+                root_id,
+                &previews_dir,
+                receiver,
+                &mut report,
+                progress,
+            );
+            if outcome.is_err() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            outcome
+        });
+        write_result?;
+
+        report.missing = mark_missing(&mut self.conn, root.id, &seen)?;
+        self.conn.execute(
+            "UPDATE roots SET last_scan_at = ?1 WHERE id = ?2",
+            params![now(), root.id],
+        )?;
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+}
+
+fn is_ignored(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return true;
+    };
+    if name.starts_with('.') {
+        return true;
+    }
+    entry.file_type().is_dir()
+        && (IGNORED_DIRS.contains(&name) || IGNORED_DIR_SUFFIXES.iter().any(|s| name.ends_with(s)))
+}
+
+fn discover(root: &Path, report: &mut ScanReport) -> Vec<Found> {
+    let mut out = Vec::new();
+    for entry in WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| !is_ignored(e))
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                let path = e
+                    .path()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| root.to_path_buf());
+                // Usually an OS-protected folder (e.g. macOS's Photo Booth Library).
+                report.warnings.push((path, format!("skipped unreadable folder: {e}")));
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(kind) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(MediaKind::from_extension)
+        else {
+            continue;
+        };
+        let (Some(name), Some(rel_dir)) = (
+            path.file_name().and_then(|n| n.to_str()),
+            path.parent()
+                .and_then(|p| p.strip_prefix(root).ok())
+                .and_then(|p| p.to_str()),
+        ) else {
+            report.warnings.push((
+                path.to_path_buf(),
+                "skipped: path is not valid UTF-8".into(),
+            ));
+            continue;
+        };
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                report.failed.push((path.to_path_buf(), e.to_string()));
+                continue;
+            }
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        out.push(Found {
+            rel_dir: rel_dir.replace(std::path::MAIN_SEPARATOR, "/"),
+            name: name.to_owned(),
+            abs: path.to_path_buf(),
+            size: meta.len(),
+            mtime_ns,
+            kind,
+        });
+    }
+    out
+}
+
+fn load_existing(conn: &Connection, root_id: i64) -> Result<HashMap<(String, String), Existing>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.rel_path, f.name, f.id, f.photo_id, f.size, f.mtime_ns, f.hash, f.missing
+         FROM files f JOIN folders d ON d.id = f.folder_id WHERE d.root_id = ?1",
+    )?;
+    let rows = stmt.query_map([root_id], |r| {
+        Ok((
+            (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+            Existing {
+                file_id: r.get(2)?,
+                photo_id: r.get(3)?,
+                size: r.get(4)?,
+                mtime_ns: r.get(5)?,
+                hash: r.get(6)?,
+                missing: r.get(7)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Worker side: read once, hash, and (only if the content is new) decode + render previews.
+fn process(
+    job: &Job,
+    known: &HashSet<[u8; 32]>,
+    opts: &ScanOptions,
+) -> std::result::Result<(Outcome, Vec<String>), String> {
+    let found = job.found();
+    let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
+    let hash = *blake3::hash(&data).as_bytes();
+
+    let unchanged = match job {
+        Job::Changed(_, e) => e.hash == hash,
+        Job::New(_) => known.contains(&hash),
+    };
+    if unchanged {
+        return Ok((Outcome::KnownContent { hash }, Vec::new()));
+    }
+
+    let probe = safelight_decode::probe(&found.abs, found.kind, data).map_err(|e| e.to_string())?;
+    let mut warnings = probe.warnings;
+    let (previews, preview_edge) = match &probe.preview {
+        Some(img) => match safelight_decode::render_jpegs(
+            img,
+            probe.metadata.orientation,
+            &opts.preview_edges,
+            opts.jpeg_quality,
+        ) {
+            Ok(p) => {
+                let long = img.width().max(img.height());
+                let edge = opts.preview_edges.iter().max().map(|&e| e.min(long));
+                (p, edge)
+            }
+            Err(e) => {
+                warnings.push(format!("preview render: {e}"));
+                (Vec::new(), None)
+            }
+        },
+        None => (Vec::new(), None),
+    };
+    Ok((
+        Outcome::Probed {
+            hash,
+            metadata: Box::new(probe.metadata),
+            previews,
+            preview_edge,
+        },
+        warnings,
+    ))
+}
+
+/// Writer side: apply worker results to the database in batched transactions.
+fn write_all(
+    conn: &mut Connection,
+    root_id: i64,
+    previews_dir: &Path,
+    receiver: crossbeam_channel::Receiver<Processed>,
+    report: &mut ScanReport,
+    progress: &mut dyn FnMut(ScanEvent),
+) -> Result<()> {
+    const BATCH: usize = 100;
+    let mut folders: HashMap<String, i64> = HashMap::new();
+    let mut tx = conn.transaction()?;
+    let mut pending = 0;
+    for Processed { job, result } in receiver {
+        let path = job.found().abs.clone();
+        match result {
+            Err(e) => report.failed.push((path.clone(), e)),
+            Ok((outcome, warnings)) => {
+                report.bytes_read += job.found().size;
+                for w in warnings {
+                    report.warnings.push((path.clone(), w));
+                }
+                apply(
+                    &tx,
+                    root_id,
+                    previews_dir,
+                    &mut folders,
+                    job,
+                    outcome,
+                    report,
+                )?;
+            }
+        }
+        progress(ScanEvent::Processed { path: &path });
+        pending += 1;
+        if pending >= BATCH {
+            tx.commit()?;
+            tx = conn.transaction()?;
+            pending = 0;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply(
+    tx: &Connection,
+    root_id: i64,
+    previews_dir: &Path,
+    folders: &mut HashMap<String, i64>,
+    job: Job,
+    outcome: Outcome,
+    report: &mut ScanReport,
+) -> Result<()> {
+    match (job, outcome) {
+        (Job::Changed(f, e), Outcome::KnownContent { .. }) => {
+            // Touched but identical.
+            tx.execute(
+                "UPDATE files SET size = ?1, mtime_ns = ?2, missing = 0 WHERE id = ?3",
+                params![f.size, f.mtime_ns, e.file_id],
+            )?;
+            report.unchanged += 1;
+        }
+        (
+            Job::Changed(f, e),
+            Outcome::Probed {
+                hash,
+                metadata,
+                previews,
+                preview_edge,
+            },
+        ) => {
+            tx.execute(
+                "UPDATE files SET size = ?1, mtime_ns = ?2, hash = ?3, missing = 0 WHERE id = ?4",
+                params![f.size, f.mtime_ns, &hash[..], e.file_id],
+            )?;
+            update_photo_metadata(tx, e.photo_id, &metadata, preview_edge)?;
+            write_previews(previews_dir, e.photo_id, &previews)?;
+            fts::refresh(tx, e.photo_id)?;
+            report.updated += 1;
+        }
+        (Job::New(f), outcome) => {
+            let hash = match &outcome {
+                Outcome::KnownContent { hash } | Outcome::Probed { hash, .. } => *hash,
+            };
+            let folder_id = ensure_folder(tx, folders, root_id, &f.rel_dir)?;
+
+            if let Some((file_id, photo_id, gone)) = find_by_hash(tx, &hash)? {
+                if gone {
+                    tx.execute(
+                        "UPDATE files SET folder_id = ?1, name = ?2, size = ?3, mtime_ns = ?4, missing = 0 WHERE id = ?5",
+                        params![folder_id, f.name, f.size, f.mtime_ns, file_id],
+                    )?;
+                    report.moved += 1;
+                } else {
+                    insert_file(tx, photo_id, folder_id, &f, &hash)?;
+                    report.duplicates += 1;
+                }
+                fts::refresh(tx, photo_id)?;
+                return Ok(());
+            }
+
+            let Outcome::Probed {
+                metadata,
+                previews,
+                preview_edge,
+                ..
+            } = outcome
+            else {
+                // Hash was known when the worker looked, but the file row is gone now
+                // (e.g. removed mid-scan). Rare; the next scan will pick it up.
+                report.warnings.push((
+                    f.abs.clone(),
+                    "content changed during scan; rescan to import".into(),
+                ));
+                return Ok(());
+            };
+            let photo_id = insert_photo(tx, f.kind, &metadata, preview_edge)?;
+            insert_file(tx, photo_id, folder_id, &f, &hash)?;
+            write_previews(previews_dir, photo_id, &previews)?;
+            fts::refresh(tx, photo_id)?;
+            report.added += 1;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_folder(
+    tx: &Connection,
+    cache: &mut HashMap<String, i64>,
+    root_id: i64,
+    rel: &str,
+) -> Result<i64> {
+    if let Some(&id) = cache.get(rel) {
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO folders (root_id, rel_path) VALUES (?1, ?2)",
+        params![root_id, rel],
+    )?;
+    let id = tx.query_row(
+        "SELECT id FROM folders WHERE root_id = ?1 AND rel_path = ?2",
+        params![root_id, rel],
+        |r| r.get(0),
+    )?;
+    cache.insert(rel.to_owned(), id);
+    Ok(id)
+}
+
+/// A cataloged file with this content: `(file_id, photo_id, its_path_is_gone)`.
+/// Prefers a file whose path no longer exists (so moves are detected as moves).
+fn find_by_hash(tx: &Connection, hash: &[u8; 32]) -> Result<Option<(i64, i64, bool)>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT f.id, f.photo_id, r.path, d.rel_path, f.name, f.missing
+         FROM files f JOIN folders d ON d.id = f.folder_id JOIN roots r ON r.id = d.root_id
+         WHERE f.hash = ?1 ORDER BY f.missing DESC, f.id",
+    )?;
+    let rows = stmt.query_map([&hash[..]], |r| {
+        let path = join_file_path(
+            &r.get::<_, String>(2)?,
+            &r.get::<_, String>(3)?,
+            &r.get::<_, String>(4)?,
+        );
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            path,
+            r.get::<_, bool>(5)?,
+        ))
+    })?;
+    let mut first_present = None;
+    for row in rows {
+        let (file_id, photo_id, path, missing) = row?;
+        if missing || !path.exists() {
+            return Ok(Some((file_id, photo_id, true)));
+        }
+        first_present.get_or_insert((file_id, photo_id, false));
+    }
+    Ok(first_present)
+}
+
+fn insert_file(
+    tx: &Connection,
+    photo_id: i64,
+    folder_id: i64,
+    f: &Found,
+    hash: &[u8; 32],
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO files (photo_id, folder_id, name, size, mtime_ns, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![photo_id, folder_id, f.name, f.size, f.mtime_ns, &hash[..]],
+    )?;
+    Ok(())
+}
+
+fn insert_photo(
+    tx: &Connection,
+    kind: MediaKind,
+    m: &PhotoMetadata,
+    preview_edge: Option<u32>,
+) -> Result<i64> {
+    let ts = now();
+    tx.execute(
+        "INSERT INTO photos (kind, rating, imported_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+        params![kind.as_str(), m.rating.unwrap_or(0), ts],
+    )?;
+    let id = tx.last_insert_rowid();
+    update_photo_metadata(tx, id, m, preview_edge)?;
+    Ok(id)
+}
+
+/// Overwrite technical metadata; never touches user data (rating, flag, keywords, ...).
+fn update_photo_metadata(
+    tx: &Connection,
+    id: i64,
+    m: &PhotoMetadata,
+    preview_edge: Option<u32>,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE photos SET width = ?2, height = ?3, orientation = ?4, capture_time = ?5, capture_offset = ?6,
+             camera_make = ?7, camera_model = ?8, camera_serial = ?9, lens = ?10, focal_length = ?11,
+             aperture = ?12, exposure_time = ?13, iso = ?14, exposure_bias = ?15, gps_lat = ?16,
+             gps_lon = ?17, artist = ?18, copyright = ?19, preview_edge = ?20, updated_at = ?21
+         WHERE id = ?1",
+        params![
+            id,
+            m.width,
+            m.height,
+            m.orientation,
+            m.capture_time,
+            m.capture_offset,
+            m.camera_make,
+            m.camera_model,
+            m.camera_serial,
+            m.lens,
+            m.focal_length_mm,
+            m.aperture,
+            m.exposure_time,
+            m.iso,
+            m.exposure_bias,
+            m.gps_lat,
+            m.gps_lon,
+            m.artist,
+            m.copyright,
+            preview_edge,
+            now(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_previews(dir: &Path, photo_id: i64, previews: &[(u32, Vec<u8>)]) -> Result<()> {
+    for (edge, bytes) in previews {
+        let path = preview_path(dir, photo_id, *edge);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("jpg.tmp");
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+    }
+    Ok(())
+}
+
+fn mark_missing(
+    conn: &mut Connection,
+    root_id: i64,
+    seen: &HashSet<(String, String)>,
+) -> Result<u64> {
+    let tx = conn.transaction()?;
+    let gone: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT f.id, d.rel_path, f.name FROM files f JOIN folders d ON d.id = f.folder_id
+             WHERE d.root_id = ?1 AND NOT f.missing",
+        )?;
+        stmt.query_map([root_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .filter(|(_, d, n)| !seen.contains(&(d.clone(), n.clone())))
+        .map(|(id, _, _)| id)
+        .collect()
+    };
+    for id in &gone {
+        tx.execute("UPDATE files SET missing = 1 WHERE id = ?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(gone.len() as u64)
+}
+
+/// Look up the photo for an absolute file path, if cataloged.
+pub(crate) fn photo_for_path(conn: &Connection, path: &Path) -> Result<Option<i64>> {
+    let path_str = path_to_str(path)?;
+    let mut stmt = conn.prepare_cached("SELECT id, path FROM roots")?;
+    let roots: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (root_id, root) in roots {
+        let Some(rest) = path_str.strip_prefix(&root) else {
+            continue;
+        };
+        let rest = rest.trim_start_matches('/');
+        let (rel_dir, name) = rest.rsplit_once('/').unwrap_or(("", rest));
+        let found = conn
+            .query_row(
+                "SELECT f.photo_id FROM files f JOIN folders d ON d.id = f.folder_id
+                 WHERE d.root_id = ?1 AND d.rel_path = ?2 AND f.name = ?3",
+                params![root_id, rel_dir, name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::write_jpeg;
+
+    fn scan(cat: &mut Catalog, root: &Path) -> ScanReport {
+        cat.scan(root, &ScanOptions::default(), &mut |_| {})
+            .unwrap()
+    }
+
+    #[test]
+    fn add_rescan_move_duplicate_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("lib");
+        write_jpeg(&lib.join("2025/a.jpg"), 1);
+        write_jpeg(&lib.join("2025/b.jpg"), 2);
+        write_jpeg(&lib.join(".hidden/c.jpg"), 3);
+        fs::write(lib.join("2025/notes.txt"), "not a photo").unwrap();
+        let mut cat = Catalog::open(tmp.path().join("cat.sqlite")).unwrap();
+
+        let r = scan(&mut cat, &lib);
+        assert_eq!((r.files_seen, r.added), (2, 2), "{r:?}");
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        let a_id = photo_for_path(&cat.conn, &lib.canonicalize().unwrap().join("2025/a.jpg"))
+            .unwrap()
+            .unwrap();
+        assert!(cat.preview_path(a_id, 512).exists());
+        assert!(cat.best_preview(a_id, 256).is_some());
+
+        // Nothing changed: nothing re-read.
+        let r = scan(&mut cat, &lib);
+        assert_eq!((r.unchanged, r.added, r.bytes_read), (2, 0, 0));
+
+        // Rate it, then move it: the rating must follow.
+        cat.set_rating(&[a_id], 4).unwrap();
+        fs::create_dir_all(lib.join("sorted")).unwrap();
+        fs::rename(lib.join("2025/a.jpg"), lib.join("sorted/a-renamed.jpg")).unwrap();
+        let r = scan(&mut cat, &lib);
+        assert_eq!((r.moved, r.added, r.missing), (1, 0, 0), "{r:?}");
+        let moved = photo_for_path(
+            &cat.conn,
+            &lib.canonicalize().unwrap().join("sorted/a-renamed.jpg"),
+        )
+        .unwrap();
+        assert_eq!(moved, Some(a_id));
+        assert_eq!(cat.photo(a_id).unwrap().summary.rating, 4);
+
+        // Copy it: same photo, two files.
+        fs::copy(lib.join("sorted/a-renamed.jpg"), lib.join("2025/copy.jpg")).unwrap();
+        let r = scan(&mut cat, &lib);
+        assert_eq!((r.duplicates, r.added), (1, 0), "{r:?}");
+        assert_eq!(cat.photo(a_id).unwrap().files.len(), 2);
+
+        // Delete one: flagged missing, photo kept.
+        fs::remove_file(lib.join("2025/b.jpg")).unwrap();
+        let r = scan(&mut cat, &lib);
+        assert_eq!(r.missing, 1);
+        assert_eq!(cat.stats().unwrap().photos, 2);
+
+        // Modify content in place: re-read, same photo id, metadata refreshed.
+        write_jpeg(&lib.join("2025/copy.jpg"), 9);
+        let r = scan(&mut cat, &lib);
+        assert_eq!(r.updated, 1, "{r:?}");
+    }
+
+    #[test]
+    fn unmounted_root_is_an_error_not_a_mass_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("share");
+        write_jpeg(&lib.join("x.jpg"), 1);
+        let mut cat = Catalog::open(tmp.path().join("cat.sqlite")).unwrap();
+        scan(&mut cat, &lib);
+        let canonical = lib.canonicalize().unwrap();
+        fs::rename(&lib, tmp.path().join("share-offline")).unwrap();
+        let err = cat
+            .scan(&canonical, &ScanOptions::default(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::RootUnavailable(_)), "{err}");
+        assert_eq!(cat.stats().unwrap().missing_files, 0);
+    }
+
+    #[test]
+    fn nested_roots_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        let mut cat = Catalog::open(tmp.path().join("cat.sqlite")).unwrap();
+        cat.add_root(tmp.path().join("a")).unwrap();
+        assert!(cat.add_root(tmp.path().join("a/b")).is_err());
+        assert!(cat.add_root(tmp.path()).is_err());
+    }
+}
