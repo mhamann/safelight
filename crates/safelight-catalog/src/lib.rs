@@ -16,14 +16,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub mod auth;
 mod edit;
+mod export;
 mod fts;
 mod lightroom;
 mod query;
 mod scan;
 
+pub use export::{ExportFormat, ExportOptions, Exported};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
 pub use safelight_core as core;
-pub use scan::{ScanEvent, ScanOptions, ScanReport};
+pub use scan::{RawPreviews, RebuildReport, ScanEvent, ScanOptions, ScanReport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {

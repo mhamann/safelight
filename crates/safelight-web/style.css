@@ -213,3 +213,10 @@ button.primary {
 button.primary:disabled { opacity: 0.6; cursor: default; }
 .signout { color: var(--muted); font-size: 12px; }
 .signout:hover { color: var(--text); }
+
+.export-row { display: flex; gap: 6px; padding: 0 16px; flex-wrap: wrap; }
+.export-btn {
+  color: var(--text); text-decoration: none; font-size: 12px; padding: 4px 9px; border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--line);
+}
+.export-btn:hover { border-color: var(--accent); }

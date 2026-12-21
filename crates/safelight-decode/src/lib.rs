@@ -8,6 +8,8 @@
 //! Callers pass the file's bytes in memory: the catalog reads each file exactly once and
 //! uses the same buffer for hashing and decoding, which matters on network storage.
 
+pub mod exif_out;
+
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -229,6 +231,21 @@ pub fn render_jpegs(
         out[i] = Some((edge, buf));
     }
     Ok(out.into_iter().flatten().collect())
+}
+
+/// Downscale so the long edge is at most `edge` (Lanczos3); smaller images pass through.
+pub fn resize_to_fit(img: DynamicImage, edge: u32) -> Result<DynamicImage> {
+    fit_within(&mut Resizer::new(), img, edge)
+}
+
+/// Rotate/flip per an EXIF orientation value (1–8).
+pub fn apply_orientation(img: DynamicImage, exif_orientation: Option<u16>) -> DynamicImage {
+    orient(img, exif_orientation)
+}
+
+#[cfg(test)]
+pub(crate) fn metadata_from_exif_for_tests(exif: &exif::Exif) -> PhotoMetadata {
+    metadata_from_exif(exif)
 }
 
 fn fit_within(resizer: &mut Resizer, img: DynamicImage, edge: u32) -> Result<DynamicImage> {

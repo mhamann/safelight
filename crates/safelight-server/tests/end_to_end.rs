@@ -164,6 +164,47 @@ async fn browse_edit_and_live_sync() {
         404
     );
 
+    // Export downloads a finished image; requires sign-in.
+    let dl = http(
+        addr,
+        "GET",
+        &format!("/export/{id}?size=48"),
+        &with_cookie,
+        "",
+    )
+    .await;
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.header("content-type").as_deref(), Some("image/jpeg"));
+    assert!(
+        dl.header("content-disposition")
+            .unwrap()
+            .contains("attachment; filename=\"a.jpg\"")
+    );
+    assert_eq!(
+        http(addr, "GET", &format!("/export/{id}"), &[], "")
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        http(addr, "GET", "/export/999999", &with_cookie, "")
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        http(
+            addr,
+            "GET",
+            &format!("/export/{id}?format=gif"),
+            &with_cookie,
+            ""
+        )
+        .await
+        .status,
+        400
+    );
+
     // Background rescan reports progress and completion to everyone.
     write_jpeg(&lib.join("2026/c.jpg"), 3);
     send(&mut a, 9, Request::Rescan).await;

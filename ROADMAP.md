@@ -87,14 +87,35 @@ Remaining for Stage 2:
 - [ ] Phone layout (the panels currently just hide under 900 px).
 - [ ] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`).
 
-## Stage 3: Raw pipeline & working proxies
+## Stage 3: Raw pipeline ✅ (core done)
 
-- `safelight-pipeline`: rawler decode → demosaic → camera matrix → linear wide-gamut working space.
-- Generate cached working proxies (≈2560 px, half-float, compressed) — Safelight's "smart previews".
-- **Replaces embedded previews for display.** Lightroom-converted DNGs only embed a
-  1024 px preview, so sharp full-screen previews for most of this library depend on this stage.
-- Native full-res export (JPEG, TIFF; optional DNG via rawler's writer — matches the
-  current Lightroom "convert to DNG on import" workflow, but stays opt-in).
+Done:
+- `safelight-pipeline`: `color` + `develop` are pure math (compile to WASM, no I/O) and
+  are the reference the Stage 4 GPU shaders must match; `raw` (native) decodes via
+  rawler: black/white scaling, demosaic (half-size superpixel for previews, PPG at full
+  resolution, X-Trans bilinear, linear DNGs), default crop, DNG `BaselineExposure`.
+- Default look: camera-space white balance → clip (blown highlights stay neutral) →
+  dcraw-style camera matrix into linear Rec.2020 → exposure → saturation (all linear
+  steps fused into one 3×3) → linear sRGB → highlight shoulder that reaches white
+  exactly at sensor saturation → sRGB → mild S-curve (one LUT).
+- Previews: raws whose embedded JPEG is smaller than 2048 px are developed by Safelight
+  (`--previews when-small`, default; `always`; `embedded`), downscaled in linear light
+  before developing. `safelight previews` rebuilds them. Full library (1,014 raws):
+  45 s first import on an M2 Max, dominated by raw decompression.
+- Export: `safelight export` and `GET /export/{id}` (inspector buttons): full-res JPEG
+  with EXIF (capture time, camera, lens, exposure, GPS), resized JPEG, 16-bit TIFF.
+  18 MP in 0.4 s, 45 MP in 0.9 s. At most two concurrent server exports (memory).
+
+Remaining for Stage 3:
+- [ ] Working proxies for GPU editing (≈2560 px scene-linear). Storage format is the open
+      question: half-float is ~26 MB/photo raw; candidates are JPEG XL (lossy, high bit
+      depth; decoder `jxl-oxide` runs in WASM) or 12-bit log + zstd. Decide with Stage 4.
+- [ ] Optional DNG conversion on import (rawler's DNG writer), matching the current
+      Lightroom "Copy as DNG" workflow.
+- [ ] Better full-res demosaic (RCD or AMaZE) and highlight reconstruction.
+- [ ] Embed an sRGB ICC profile in exports; EXIF in TIFF exports.
+- [ ] Previews still reflect "as shot": Lightroom crops/edits arrive with develop-settings
+      import (Stage 5).
 
 ## Stage 4: Develop v1 (global, GPU)
 
@@ -122,5 +143,9 @@ Remaining for Stage 2:
   report dimensions. Reading `DefaultCropSize` from the raw IFD instead made import ~6×
   faster (28 s → 4.3 s for the test library). Other decoders honor `dummy`.
 - Rotating previews *after* downscaling (not before) saves ~200 ms per rotated 45 MP image.
+- DNG `BaselineExposure` lives in the root IFD; rawler's `RawImage::dng_tags` only holds
+  raw-IFD tags, so read it via `decoder.ifd(WellKnownIFD::Root)`.
+- Developing at half size and then downscaling wasted ~25% of import CPU; shrinking the
+  scene-linear image first (exact area average) took a full import from 59 s to 45 s.
 - Embedded DNG previews reflect Lightroom's develop settings at the time the DNG was last
   updated, so today's thumbnails already look "edited".

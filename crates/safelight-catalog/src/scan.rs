@@ -32,6 +32,37 @@ pub struct ScanOptions {
     pub jpeg_quality: u8,
     /// Re-read every file even if size and mtime are unchanged.
     pub force: bool,
+    /// Where raw files' previews come from.
+    pub raw_previews: RawPreviews,
+}
+
+/// Source of previews for raw files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum RawPreviews {
+    /// The JPEG the camera or converter embedded. Fastest, and reflects edits made in
+    /// other software when they updated it (e.g. Lightroom's DNG previews), but often
+    /// small (Lightroom-converted DNGs embed only 1024 px).
+    Embedded,
+    /// Develop with Safelight when the embedded preview is smaller than the largest
+    /// preview size; otherwise use the embedded one.
+    #[default]
+    WhenSmall,
+    /// Always develop with Safelight (consistent look across cameras).
+    Always,
+}
+
+impl std::str::FromStr for RawPreviews {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "embedded" => Ok(Self::Embedded),
+            "when-small" | "auto" => Ok(Self::WhenSmall),
+            "always" | "develop" => Ok(Self::Always),
+            _ => Err(format!(
+                "unknown preview source {s:?} (embedded, when-small, always)"
+            )),
+        }
+    }
 }
 
 impl Default for ScanOptions {
@@ -40,6 +71,7 @@ impl Default for ScanOptions {
             preview_edges: vec![512, 2048],
             jpeg_quality: 82,
             force: false,
+            raw_previews: RawPreviews::default(),
         }
     }
 }
@@ -365,36 +397,160 @@ fn process(
         return Ok((Outcome::KnownContent { hash }, Vec::new()));
     }
 
-    let probe = safelight_decode::probe(&found.abs, found.kind, data).map_err(|e| e.to_string())?;
-    let mut warnings = probe.warnings;
-    let (previews, preview_edge) = match &probe.preview {
-        Some(img) => match safelight_decode::render_jpegs(
-            img,
-            probe.metadata.orientation,
-            &opts.preview_edges,
-            opts.jpeg_quality,
-        ) {
-            Ok(p) => {
-                let long = img.width().max(img.height());
-                let edge = opts.preview_edges.iter().max().map(|&e| e.min(long));
-                (p, edge)
-            }
-            Err(e) => {
-                warnings.push(format!("preview render: {e}"));
-                (Vec::new(), None)
-            }
-        },
-        None => (Vec::new(), None),
-    };
+    let made = make_previews(&found.abs, found.kind, data, opts)?;
     Ok((
         Outcome::Probed {
             hash,
-            metadata: Box::new(probe.metadata),
-            previews,
-            preview_edge,
+            metadata: Box::new(made.metadata),
+            previews: made.previews,
+            preview_edge: made.preview_edge,
         },
-        warnings,
+        made.warnings,
     ))
+}
+
+pub(crate) struct MadePreviews {
+    pub metadata: PhotoMetadata,
+    pub previews: Vec<(u32, Vec<u8>)>,
+    pub preview_edge: Option<u32>,
+    pub warnings: Vec<String>,
+}
+
+/// Read metadata and produce preview JPEGs for one file already in memory, developing
+/// raw files with Safelight's pipeline when the policy calls for it.
+pub(crate) fn make_previews(
+    path: &Path,
+    kind: MediaKind,
+    data: Arc<Vec<u8>>,
+    opts: &ScanOptions,
+) -> std::result::Result<MadePreviews, String> {
+    let probe = safelight_decode::probe(path, kind, data.clone()).map_err(|e| e.to_string())?;
+    let mut warnings = probe.warnings;
+    let mut preview = probe.preview;
+    let want = opts.preview_edges.iter().copied().max().unwrap_or(0);
+    let develop = kind.is_raw()
+        && match opts.raw_previews {
+            RawPreviews::Embedded => false,
+            RawPreviews::Always => true,
+            RawPreviews::WhenSmall => preview
+                .as_ref()
+                .is_none_or(|p| p.width().max(p.height()) < want),
+        };
+    if develop {
+        match safelight_pipeline::raw::decode(data, safelight_pipeline::raw::Demosaicing::HalfSize)
+        {
+            Ok(scene) => {
+                // Shrink in linear light first: develop only the pixels we'll keep.
+                let scene = scene.downscale(want as usize);
+                let rgb = safelight_pipeline::render_srgb8(
+                    &scene,
+                    &safelight_pipeline::DevelopSettings::default(),
+                );
+                preview = Some(image::DynamicImage::ImageRgb8(rgb));
+            }
+            // Keep the embedded preview (if any) rather than failing the import.
+            Err(e) => warnings.push(format!("raw develop: {e}")),
+        }
+    }
+    let (previews, preview_edge) = match &preview {
+        Some(img) => {
+            match safelight_decode::render_jpegs(
+                img,
+                probe.metadata.orientation,
+                &opts.preview_edges,
+                opts.jpeg_quality,
+            ) {
+                Ok(p) => {
+                    let long = img.width().max(img.height());
+                    (p, Some(want.min(long)))
+                }
+                Err(e) => {
+                    warnings.push(format!("preview render: {e}"));
+                    (Vec::new(), None)
+                }
+            }
+        }
+        None => (Vec::new(), None),
+    };
+    Ok(MadePreviews {
+        metadata: probe.metadata,
+        previews,
+        preview_edge,
+        warnings,
+    })
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct RebuildReport {
+    pub rebuilt: u64,
+    pub skipped_missing: u64,
+    pub failed: Vec<(PathBuf, String)>,
+    pub elapsed_ms: u64,
+}
+
+impl Catalog {
+    /// Regenerate previews (e.g. after changing the raw preview policy or improving the
+    /// pipeline) for `ids`, or for every photo.
+    pub fn rebuild_previews(
+        &mut self,
+        ids: Option<&[i64]>,
+        opts: &ScanOptions,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<RebuildReport> {
+        let started = Instant::now();
+        let filter = safelight_core::PhotoFilter {
+            ids: ids.map(<[i64]>::to_vec),
+            ..Default::default()
+        };
+        let targets: Vec<(i64, PathBuf, MediaKind)> = self
+            .query(&filter)?
+            .into_iter()
+            .map(|p| (p.id, PathBuf::from(p.path), p.kind))
+            .collect();
+        let total = targets.len();
+        let mut report = RebuildReport::default();
+        let (sender, receiver) = crossbeam_channel::bounded(16);
+        let previews_dir = self.previews_dir.clone();
+        let conn = &mut self.conn;
+        let result: Result<()> = std::thread::scope(|s| {
+            s.spawn(move || {
+                targets
+                    .into_par_iter()
+                    .for_each_with(sender, |tx, (id, path, kind)| {
+                        let made = fs::read(&path)
+                            .map_err(|e| format!("read: {e}"))
+                            .and_then(|data| make_previews(&path, kind, Arc::new(data), opts));
+                        let _ = tx.send((id, path, made));
+                    });
+            });
+            let mut done = 0;
+            for (id, path, made) in receiver {
+                done += 1;
+                match made {
+                    Ok(m) if !m.previews.is_empty() => {
+                        write_previews(&previews_dir, id, &m.previews)?;
+                        bump_preview_rev(conn, id, &m.previews)?;
+                        conn.execute(
+                            "UPDATE photos SET preview_edge = ?2 WHERE id = ?1",
+                            params![id, m.preview_edge],
+                        )?;
+                        report.rebuilt += 1;
+                    }
+                    Ok(m) => report.failed.push((path, m.warnings.join("; "))),
+                    Err(e) if !path.exists() => {
+                        let _ = e;
+                        report.skipped_missing += 1;
+                    }
+                    Err(e) => report.failed.push((path, e)),
+                }
+                progress(done, total);
+            }
+            Ok(())
+        });
+        result?;
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
 }
 
 /// Writer side: apply worker results to the database in batched transactions.

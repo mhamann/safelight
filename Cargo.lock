@@ -2841,10 +2841,12 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "image",
+ "kamadak-exif",
  "rayon",
  "rusqlite",
  "safelight-core",
  "safelight-decode",
+ "safelight-pipeline",
  "serde",
  "serde_json",
  "tempfile",
@@ -2865,6 +2867,7 @@ dependencies = [
  "rpassword",
  "safelight-catalog",
  "safelight-core",
+ "safelight-pipeline",
  "safelight-server",
  "serde_json",
  "tokio",
@@ -2892,6 +2895,17 @@ dependencies = [
  "kamadak-exif",
  "rawler",
  "safelight-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "safelight-pipeline"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rawler",
+ "rayon",
+ "serde",
  "thiserror 2.0.21",
 ]
 

@@ -1,0 +1,187 @@
+//! Exporting finished images: raw files are developed at full resolution with
+//! Safelight's pipeline; other formats are re-encoded. JPEG exports carry EXIF (capture
+//! time, camera, exposure, GPS) so photo apps file them correctly.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use image::DynamicImage;
+use image::codecs::jpeg::JpegEncoder;
+use safelight_core::PhotoId;
+use safelight_pipeline::raw::{self, Demosaicing};
+use safelight_pipeline::{DevelopSettings, render_srgb8, render_srgb16};
+
+use crate::{Catalog, CatalogError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ExportFormat {
+    #[default]
+    Jpeg,
+    /// 16-bit TIFF, for further editing elsewhere.
+    Tiff16,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::Tiff16 => "tif",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            ExportFormat::Jpeg => "image/jpeg",
+            ExportFormat::Tiff16 => "image/tiff",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    /// Limit the long edge; `None` = full resolution.
+    pub max_edge: Option<u32>,
+    pub jpeg_quality: u8,
+    pub develop: DevelopSettings,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            format: ExportFormat::Jpeg,
+            max_edge: None,
+            jpeg_quality: 92,
+            develop: DevelopSettings::default(),
+        }
+    }
+}
+
+pub struct Exported {
+    /// Suggested file name, e.g. `IMG_6121.jpg`.
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Catalog {
+    pub fn export_photo(&self, id: PhotoId, opts: &ExportOptions) -> Result<Exported> {
+        let detail = self.photo(id)?;
+        let file =
+            detail.files.iter().find(|f| !f.missing).ok_or_else(|| {
+                CatalogError::NotFound(format!("photo {id}: every copy is missing"))
+            })?;
+        let data = Arc::new(std::fs::read(&file.path)?);
+        let kind = detail.summary.kind;
+        let meta = &detail.metadata;
+        let invalid = |e: String| CatalogError::Invalid(format!("{}: {e}", file.path));
+
+        let mut img = if kind.is_raw() {
+            // Half-size demosaic is sharper than full + downscale for small exports, and
+            // much faster; use it whenever it still covers the requested size.
+            let long = meta.width.unwrap_or(0).max(meta.height.unwrap_or(0));
+            let half_is_enough = opts.max_edge.is_some_and(|e| long > 0 && e <= long / 2);
+            let mode = if half_is_enough {
+                Demosaicing::HalfSize
+            } else {
+                Demosaicing::Full
+            };
+            let scene = raw::decode(data, mode).map_err(|e| invalid(e.to_string()))?;
+            match opts.format {
+                ExportFormat::Jpeg => DynamicImage::ImageRgb8(render_srgb8(&scene, &opts.develop)),
+                ExportFormat::Tiff16 => {
+                    DynamicImage::ImageRgb16(render_srgb16(&scene, &opts.develop))
+                }
+            }
+        } else {
+            image::load_from_memory(&data).map_err(|e| invalid(e.to_string()))?
+        };
+        img = safelight_decode::apply_orientation(img, meta.orientation);
+        if let Some(edge) = opts.max_edge {
+            img = safelight_decode::resize_to_fit(img, edge).map_err(|e| invalid(e.to_string()))?;
+        }
+
+        let (width, height) = (img.width(), img.height());
+        let bytes = match opts.format {
+            ExportFormat::Jpeg => {
+                let mut jpeg = Vec::with_capacity(4 << 20);
+                JpegEncoder::new_with_quality(&mut jpeg, opts.jpeg_quality.clamp(1, 100))
+                    .encode_image(&img.to_rgb8())
+                    .map_err(|e| invalid(e.to_string()))?;
+                let software = concat!("Safelight ", env!("CARGO_PKG_VERSION"));
+                match safelight_decode::exif_out::exif_block(meta, software) {
+                    Some(exif) => safelight_decode::exif_out::jpeg_with_exif(jpeg, &exif),
+                    None => jpeg,
+                }
+            }
+            ExportFormat::Tiff16 => {
+                let img = DynamicImage::ImageRgb16(img.to_rgb16());
+                let mut out = Cursor::new(Vec::new());
+                img.write_to(&mut out, image::ImageFormat::Tiff)
+                    .map_err(|e| invalid(e.to_string()))?;
+                out.into_inner()
+            }
+        };
+        let stem = std::path::Path::new(&detail.summary.file_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("photo-{id}"));
+        Ok(Exported {
+            file_name: format!("{stem}.{}", opts.format.extension()),
+            bytes,
+            width,
+            height,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::write_jpeg;
+
+    #[test]
+    fn exports_resized_jpeg_and_16bit_tiff() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_jpeg(&tmp.path().join("lib/a.jpg"), 3);
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&tmp.path().join("lib"), &Default::default(), &mut |_| {})
+            .unwrap();
+        let id = cat.query(&Default::default()).unwrap()[0].id;
+
+        let jpg = cat
+            .export_photo(
+                id,
+                &ExportOptions {
+                    max_edge: Some(48),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(jpg.file_name, "a.jpg");
+        assert_eq!((jpg.width, jpg.height), (48, 32));
+        assert!(image::load_from_memory(&jpg.bytes).is_ok());
+        let exif = exif::Reader::new()
+            .read_from_container(&mut Cursor::new(&jpg.bytes))
+            .unwrap();
+        assert!(
+            exif.get_field(exif::Tag::Software, exif::In::PRIMARY)
+                .is_some()
+        );
+
+        let tif = cat
+            .export_photo(
+                id,
+                &ExportOptions {
+                    format: ExportFormat::Tiff16,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(tif.file_name, "a.tif");
+        let back = image::load_from_memory(&tif.bytes).unwrap();
+        assert_eq!((back.width(), back.height()), (96, 64));
+        assert!(matches!(back, DynamicImage::ImageRgb16(_)));
+    }
+}

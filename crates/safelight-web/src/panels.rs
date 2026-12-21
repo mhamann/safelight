@@ -307,6 +307,13 @@ pub fn Inspector(app: App) -> impl IntoView {
                         {d.collections.iter().map(|c| view! { <span class="chip">{c.clone()}</span> }).collect_view()}
                     </div>
 
+                    <h3>"Export"</h3>
+                    <div class="export-row">
+                        <a class="export-btn" href=format!("/export/{}", s.id) download>"Full-size JPEG"</a>
+                        <a class="export-btn" href=format!("/export/{}?size=2048", s.id) download>"2048 px"</a>
+                        <a class="export-btn" href=format!("/export/{}?format=tiff", s.id) download title="16-bit TIFF">"TIFF"</a>
+                    </div>
+
                     <h3>"Files"</h3>
                     <ul class="files">
                         {d.files.iter().map(|f| view! {

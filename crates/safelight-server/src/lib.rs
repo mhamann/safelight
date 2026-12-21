@@ -59,6 +59,8 @@ pub struct AppState {
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
     pub(crate) auth: Auth,
+    /// Full-resolution develops take ~1 GB for a 45 MP raw; cap how many run at once.
+    exports: tokio::sync::Semaphore,
 }
 
 type CatResult<T> = safelight_catalog::Result<T>;
@@ -85,6 +87,7 @@ impl AppState {
             events,
             scanning: AtomicBool::new(false),
             auth: Auth::new(secure_cookies),
+            exports: tokio::sync::Semaphore::new(2),
         }))
     }
 
@@ -467,6 +470,64 @@ async fn preview(
     StatusCode::NOT_FOUND.into_response()
 }
 
+/// `GET /export/{id}?size=2048&format=jpeg|tiff`: develop and download a finished image.
+async fn export(
+    _user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<PhotoId>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HttpResponse {
+    let format = match query.get("format").map(String::as_str) {
+        None | Some("jpeg") | Some("jpg") => safelight_catalog::ExportFormat::Jpeg,
+        Some("tiff") | Some("tif") => safelight_catalog::ExportFormat::Tiff16,
+        Some(other) => {
+            return (StatusCode::BAD_REQUEST, format!("unknown format {other:?}")).into_response();
+        }
+    };
+    let max_edge = query
+        .get("size")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|s| *s > 0);
+    let opts = safelight_catalog::ExportOptions {
+        format,
+        max_edge,
+        ..Default::default()
+    };
+    let Ok(_permit) = state.exports.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match state.read(move |c| c.export_photo(id, &opts)).await {
+        Ok(out) => {
+            // Quote-safe ASCII file name for Content-Disposition.
+            let name: String = out
+                .file_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            (
+                [
+                    (header::CONTENT_TYPE, format.mime().to_owned()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{name}\""),
+                    ),
+                    (header::CACHE_CONTROL, "no-store".to_owned()),
+                ],
+                out.bytes,
+            )
+                .into_response()
+        }
+        Err(e) if e.starts_with("not found") => (StatusCode::NOT_FOUND, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
 const NO_WEB_UI: &str = "<!doctype html><meta charset=utf-8><title>Safelight</title>\
 <body style='font:16px system-ui;margin:3em'><h1>Safelight server is running</h1>\
 <p>The web app isn't built yet. Run <code>trunk build --release</code> in \
@@ -477,6 +538,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
     let api = Router::new()
         .route("/ws", get(ws_handler))
         .route("/preview/{id}/{edge}", get(preview))
+        .route("/export/{id}", get(export))
         .route("/health", get(|| async { "ok" }))
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))

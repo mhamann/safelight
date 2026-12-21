@@ -4,7 +4,7 @@ A self-hosted photo library and raw editor, written in Rust. Point it at your ph
 folders (local disk or network share); it catalogs them in seconds and never modifies
 your originals.
 
-**Status:** Stage 2 (catalog engine, CLI, server, web app). See [ROADMAP.md](ROADMAP.md).
+**Status:** Stage 3 (catalog, CLI, server, web app, raw pipeline + export). See [ROADMAP.md](ROADMAP.md).
 
 ## Quick start
 
@@ -21,6 +21,8 @@ safelight keyword add "People/Charlotte" 59
 safelight collection add "Cards/Christmas 2025" 59
 safelight import-lightroom ~/Pictures/Lightroom/"Lightroom Catalog.lrcat" --dry-run
 safelight scan                           # pick up new, moved, changed, missing files
+safelight export 59 -o ~/Desktop         # full-res JPEG with EXIF (--size 2048, --tiff)
+safelight previews --source always       # re-develop every raw preview
 ```
 
 ## Web app

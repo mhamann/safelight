@@ -8,7 +8,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
-use safelight_catalog::{Catalog, LightroomImportOptions, ScanEvent, ScanOptions};
+use safelight_catalog::{
+    Catalog, ExportFormat, ExportOptions, LightroomImportOptions, RawPreviews, ScanEvent,
+    ScanOptions,
+};
 use safelight_core::{
     CollectionKind, ColorLabel, Flag, MediaKind, PhotoFilter, PhotoId, PhotoSummary, RatingFilter,
     SortOrder, format_exposure_time,
@@ -37,6 +40,10 @@ enum Command {
         /// Register without scanning.
         #[arg(long)]
         no_scan: bool,
+        /// Raw previews: `when-small` (develop if the embedded JPEG is small), `always`,
+        /// or `embedded` (keep the camera's/Lightroom's embedded preview).
+        #[arg(long, default_value = "when-small")]
+        previews: RawPreviews,
     },
     /// Rescan roots for new, changed, moved and missing photos (all roots by default).
     Scan {
@@ -44,6 +51,35 @@ enum Command {
         /// Re-read every file even if it looks unchanged.
         #[arg(long)]
         force: bool,
+        /// Raw previews for new/changed files: `when-small`, `always`, or `embedded`.
+        #[arg(long, default_value = "when-small")]
+        previews: RawPreviews,
+    },
+    /// Regenerate previews (all photos, or the given ones).
+    Previews {
+        targets: Vec<String>,
+        /// Raw previews: `when-small`, `always` (Safelight's look everywhere), or `embedded`.
+        #[arg(long, default_value = "when-small")]
+        source: RawPreviews,
+    },
+    /// Export finished images (raw files are developed at full resolution).
+    Export {
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Output folder (created if needed). Existing files are never overwritten.
+        #[arg(long, short = 'o', default_value = ".")]
+        to: PathBuf,
+        /// Limit the long edge in pixels (default: full resolution).
+        #[arg(long)]
+        size: Option<u32>,
+        #[arg(long, default_value_t = 92)]
+        quality: u8,
+        /// Write 16-bit TIFF instead of JPEG.
+        #[arg(long)]
+        tiff: bool,
+        /// Exposure adjustment in EV.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        exposure: f32,
     },
     /// List library roots.
     Roots,
@@ -310,14 +346,94 @@ fn run(cli: Cli) -> Result<()> {
         .with_context(|| format!("opening {}", catalog_path.display()))?;
 
     match cli.command {
-        Command::Add { path, no_scan } => {
+        Command::Add {
+            path,
+            no_scan,
+            previews,
+        } => {
             let root = cat.add_root(&path)?;
             println!("root {}: {}", root.id, root.path.display());
             if !no_scan {
-                scan(&mut cat, &root.path, false)?;
+                scan(&mut cat, &root.path, false, previews)?;
             }
         }
-        Command::Scan { paths, force } => {
+        Command::Previews { targets, source } => {
+            let ids = if targets.is_empty() {
+                None
+            } else {
+                Some(resolve_all(&cat, &targets)?)
+            };
+            let bar = ProgressBar::new(0);
+            bar.set_style(
+                ProgressStyle::with_template("{bar:40} {pos}/{len} {per_sec} eta {eta}")
+                    .expect("template"),
+            );
+            let opts = ScanOptions {
+                raw_previews: source,
+                ..Default::default()
+            };
+            let report = cat.rebuild_previews(ids.as_deref(), &opts, &mut |done, total| {
+                bar.set_length(total as u64);
+                bar.set_position(done as u64);
+            })?;
+            bar.finish_and_clear();
+            println!(
+                "rebuilt {} previews in {:.1}s ({} missing files skipped)",
+                report.rebuilt,
+                report.elapsed_ms as f64 / 1000.0,
+                report.skipped_missing
+            );
+            for (p, e) in &report.failed {
+                println!("  FAILED {}: {e}", p.display());
+            }
+        }
+        Command::Export {
+            targets,
+            to,
+            size,
+            quality,
+            tiff,
+            exposure,
+        } => {
+            let ids = resolve_all(&cat, &targets)?;
+            std::fs::create_dir_all(&to)?;
+            let opts = ExportOptions {
+                format: if tiff {
+                    ExportFormat::Tiff16
+                } else {
+                    ExportFormat::Jpeg
+                },
+                max_edge: size,
+                jpeg_quality: quality,
+                develop: safelight_pipeline::DevelopSettings {
+                    exposure,
+                    ..Default::default()
+                },
+            };
+            for id in ids {
+                let started = std::time::Instant::now();
+                match cat.export_photo(id, &opts) {
+                    Ok(out) => {
+                        let path = unique_path(&to, &out.file_name);
+                        std::fs::write(&path, &out.bytes)?;
+                        println!(
+                            "{}  {}×{}  {}  ({:.1}s)",
+                            path.display(),
+                            out.width,
+                            out.height,
+                            human_bytes(out.bytes.len() as u64),
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    Err(e) => eprintln!("photo {id}: {e}"),
+                }
+            }
+        }
+        Command::Scan {
+            paths,
+            force,
+            previews,
+        } => {
             let paths = if paths.is_empty() {
                 cat.roots()?.into_iter().map(|r| r.path).collect()
             } else {
@@ -327,7 +443,7 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("no roots yet; add one with `safelight add <folder>`");
             }
             for p in paths {
-                if let Err(e) = scan(&mut cat, &p, force) {
+                if let Err(e) = scan(&mut cat, &p, force, previews) {
                     eprintln!("{}: {e:#}", p.display());
                 }
             }
@@ -620,12 +736,26 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn scan(cat: &mut Catalog, path: &Path, force: bool) -> Result<()> {
+/// `dir/name`, or `dir/stem-2.ext`, `-3`... if taken. Never overwrites.
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    (2..)
+        .map(|n| dir.join(format!("{stem}-{n}.{ext}")))
+        .find(|p| !p.exists())
+        .expect("some suffix is free")
+}
+
+fn scan(cat: &mut Catalog, path: &Path, force: bool, previews: RawPreviews) -> Result<()> {
     let bar = ProgressBar::new_spinner();
     bar.set_message(format!("discovering {}", path.display()));
     bar.enable_steady_tick(std::time::Duration::from_millis(100));
     let opts = ScanOptions {
         force,
+        raw_previews: previews,
         ..Default::default()
     };
     let report = cat.scan(path, &opts, &mut |event| match event {

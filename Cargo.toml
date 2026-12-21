@@ -6,6 +6,7 @@ default-members = [
     "crates/safelight-core",
     "crates/safelight-protocol",
     "crates/safelight-decode",
+    "crates/safelight-pipeline",
     "crates/safelight-catalog",
     "crates/safelight-server",
     "crates/safelight-cli",
