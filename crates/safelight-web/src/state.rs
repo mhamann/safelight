@@ -51,6 +51,7 @@ pub struct App {
     pub loading: RwSignal<bool>,
     /// Photo to focus once it appears in the grid (from a deep link).
     pub pending_focus: RwSignal<Option<PhotoId>>,
+    pub import_open: RwSignal<bool>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -75,6 +76,7 @@ impl App {
             scan_status: RwSignal::new(None),
             loading: RwSignal::new(false),
             pending_focus: RwSignal::new(None),
+            import_open: RwSignal::new(false),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }
@@ -305,6 +307,37 @@ impl App {
                 let name = crate::util::base_name(&root).to_owned();
                 self.scan_status
                     .set(Some(format!("Scanning {name}: {done} / {total}")));
+            }
+            Event::ImportProgress { done, total } => {
+                self.scan_status
+                    .set(Some(format!("Importing: {done} / {total}")));
+            }
+            Event::ImportFinished {
+                imported,
+                converted,
+                already_in_library,
+                failed,
+                error,
+            } => {
+                let text = match error {
+                    Some(e) => format!("Import failed: {e}"),
+                    None => {
+                        let mut t = format!("Imported {imported}");
+                        if converted > 0 {
+                            t.push_str(&format!(" ({converted} as DNG)"));
+                        }
+                        if already_in_library > 0 {
+                            t.push_str(&format!(", {already_in_library} already in library"));
+                        }
+                        if failed > 0 {
+                            t.push_str(&format!(", {failed} failed"));
+                        }
+                        t
+                    }
+                };
+                self.scan_status.set(Some(text));
+                let app = *self;
+                crate::util::set_timeout(8000, move || app.scan_status.set(None));
             }
             Event::ScanFinished {
                 added,

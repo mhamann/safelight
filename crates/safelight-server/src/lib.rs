@@ -8,6 +8,7 @@
 //! All catalog work runs on Tokio's blocking pool.
 
 pub mod auth;
+mod import;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -282,6 +283,11 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                     total: c.count(&PhotoFilter::default())?,
                     picks: stats.picks,
                     rejects,
+                    roots: c
+                        .roots()?
+                        .into_iter()
+                        .map(|r| r.path.display().to_string())
+                        .collect(),
                     folders: c.folders()?,
                     collections: c.collections()?,
                     keywords: c.keywords()?,
@@ -349,6 +355,17 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 .await
         }
         Request::Rescan => state.start_rescan(),
+        Request::Browse { path } => state.browse(path).await,
+        Request::Import {
+            source,
+            destination,
+            convert_to_dng,
+            dry_run,
+        } => {
+            state
+                .import(source, destination, convert_to_dng, dry_run)
+                .await
+        }
     }
 }
 

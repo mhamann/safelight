@@ -38,6 +38,77 @@ fn exposure_rational(seconds: f32) -> Value {
 /// A TIFF-structured EXIF block (what goes after `Exif\0\0` in a JPEG APP1 segment).
 /// Orientation is always 1: exports are written already rotated.
 pub fn exif_block(m: &PhotoMetadata, software: &str) -> Option<Vec<u8>> {
+    let fields = metadata_fields(m, software);
+    let mut writer = Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let mut out = Cursor::new(Vec::new());
+    writer.write(&mut out, false).ok()?;
+    Some(out.into_inner())
+}
+
+/// A complete uncompressed 16-bit RGB TIFF with EXIF metadata and (optionally) an ICC
+/// profile. `rgb` is row-major interleaved RGB, `width * height * 3` samples.
+pub fn tiff_rgb16(
+    width: u32,
+    height: u32,
+    rgb: &[u16],
+    m: &PhotoMetadata,
+    software: &str,
+    icc: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if rgb.len() != width as usize * height as usize * 3 {
+        return None;
+    }
+    let row_bytes = width as usize * 6;
+    // ~1 MB strips: big enough to be efficient, small enough for readers that load strips whole.
+    let rows_per_strip = ((1 << 20) / row_bytes.max(1)).clamp(1, height as usize);
+    let mut bytes = Vec::with_capacity(rgb.len() * 2);
+    for v in rgb {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let strips: Vec<&[u8]> = bytes.chunks(rows_per_strip * row_bytes).collect();
+
+    let short = |tag, v: Vec<u16>| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value: Value::Short(v),
+    };
+    let long = |tag, v: u32| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value: Value::Long(vec![v]),
+    };
+    let mut fields = vec![
+        long(Tag::ImageWidth, width),
+        long(Tag::ImageLength, height),
+        short(Tag::BitsPerSample, vec![16, 16, 16]),
+        short(Tag::Compression, vec![1]),
+        short(Tag::PhotometricInterpretation, vec![2]),
+        short(Tag::SamplesPerPixel, vec![3]),
+        short(Tag::PlanarConfiguration, vec![1]),
+        long(Tag::RowsPerStrip, rows_per_strip as u32),
+    ];
+    if let Some(icc) = icc {
+        fields.push(Field {
+            tag: Tag(exif::Context::Tiff, 34675), // InterColorProfile
+            ifd_num: In::PRIMARY,
+            value: Value::Undefined(icc.to_vec(), 0),
+        });
+    }
+    fields.extend(metadata_fields(m, software));
+    let mut writer = Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    writer.set_strips(&strips, In::PRIMARY);
+    let mut out = Cursor::new(Vec::new());
+    writer.write(&mut out, true).ok()?;
+    Some(out.into_inner())
+}
+
+fn metadata_fields(m: &PhotoMetadata, software: &str) -> Vec<Field> {
     let mut fields = vec![
         Field {
             tag: Tag::Orientation,
@@ -148,14 +219,7 @@ pub fn exif_block(m: &PhotoMetadata, software: &str) -> Option<Vec<u8>> {
             value: dms(lon),
         });
     }
-
-    let mut writer = Writer::new();
-    for f in &fields {
-        writer.push_field(f);
-    }
-    let mut out = Cursor::new(Vec::new());
-    writer.write(&mut out, false).ok()?;
-    Some(out.into_inner())
+    fields
 }
 
 /// Insert an EXIF block into a baseline JPEG as an APP1 segment right after SOI.

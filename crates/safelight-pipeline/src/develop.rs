@@ -138,6 +138,19 @@ pub struct DevelopSettings {
     pub contrast: f32,
     /// 1 = unchanged.
     pub saturation: f32,
+    #[serde(default)]
+    pub highlights: Highlights,
+}
+
+/// What to do with pixels where white balance pushed a channel past sensor clipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Highlights {
+    /// Clip every channel at sensor white: blown areas go neutral, detail is lost.
+    Clip,
+    /// dcraw's "blend": keep the brightness of the unclipped data and limit color to
+    /// what the clipped data supports. Recovers detail where only some channels blew.
+    #[default]
+    Blend,
 }
 
 impl Default for DevelopSettings {
@@ -148,6 +161,7 @@ impl Default for DevelopSettings {
             exposure: 0.0,
             contrast: 0.45,
             saturation: 1.12,
+            highlights: Highlights::Blend,
         }
     }
 }
@@ -207,6 +221,7 @@ fn lut_lookup(lut: &[f32], x: f32) -> f32 {
 /// Per-image constants derived from settings + camera color.
 struct Prepared {
     wb: [f32; 3],
+    highlights: Highlights,
     /// Everything linear after the clip, folded into one matrix:
     /// working→sRGB · saturation · gain · camera→working.
     cam_to_out: Mat3,
@@ -253,10 +268,17 @@ fn prepare(color: &CameraColor, s: &DevelopSettings) -> Prepared {
     let gain = 2f32.powf(s.exposure + color.baseline_exposure);
     let in_working = color::mul(&saturation_matrix(s.saturation.max(0.0)), &cam_to_working)
         .map(|r| r.map(|v| v * gain));
+    // With blend, a fully blown pixel becomes neutral at the mean of the multipliers
+    // (not 1), so that's where the shoulder should reach white.
+    let white = match s.highlights {
+        Highlights::Clip => gain,
+        Highlights::Blend => gain * (wb[0] + wb[1] + wb[2]) / 3.0,
+    };
     Prepared {
         wb,
+        highlights: s.highlights,
         cam_to_out: color::mul(&working_to_out, &in_working),
-        white: gain,
+        white,
         lut: build_lut(s.contrast),
     }
 }
@@ -265,14 +287,53 @@ impl Prepared {
     /// One pixel, camera RGB → encoded output RGB in 0..1.
     #[inline]
     fn pixel(&self, cam: [f32; 3]) -> [f32; 3] {
-        let balanced = [
-            (cam[0] * self.wb[0]).min(1.0),
-            (cam[1] * self.wb[1]).min(1.0),
-            (cam[2] * self.wb[2]).min(1.0),
+        let unclipped = [
+            cam[0] * self.wb[0],
+            cam[1] * self.wb[1],
+            cam[2] * self.wb[2],
         ];
+        let clipped = unclipped.map(|v| v.min(1.0));
+        let balanced = if self.highlights == Highlights::Blend && unclipped.iter().any(|v| *v > 1.0)
+        {
+            blend_highlight(unclipped, clipped)
+        } else {
+            clipped
+        };
         color::apply(&self.cam_to_out, balanced)
             .map(|c| lut_lookup(&self.lut, shoulder(c, self.white)))
     }
+}
+
+const SQRT3: f32 = 1.732_050_8;
+
+/// dcraw `-H 2`: in an opponent space (L = R+G+B, two chroma axes), take lightness from
+/// the unclipped pixel and scale its chroma down to the clipped pixel's chroma.
+/// Continuous at the clip threshold; a fully blown pixel becomes neutral.
+#[inline]
+fn blend_highlight(unclipped: [f32; 3], clipped: [f32; 3]) -> [f32; 3] {
+    let opp = |c: [f32; 3]| {
+        [
+            c[0] + c[1] + c[2],
+            SQRT3 * (c[0] - c[1]),
+            2.0 * c[2] - c[0] - c[1],
+        ]
+    };
+    let (u, c) = (opp(unclipped), opp(clipped));
+    let chroma_u = u[1] * u[1] + u[2] * u[2];
+    let ratio = if chroma_u > 1e-12 {
+        ((c[1] * c[1] + c[2] * c[2]) / chroma_u).sqrt()
+    } else {
+        0.0
+    };
+    let (l, a, b) = (u[0], u[1] * ratio, u[2] * ratio);
+    let blue = (l + b) / 3.0;
+    let red_plus_green = l - blue;
+    let red_minus_green = a / SQRT3;
+    [
+        (red_plus_green + red_minus_green) / 2.0,
+        (red_plus_green - red_minus_green) / 2.0,
+        blue,
+    ]
 }
 
 fn render<P, F>(img: &SceneImage, settings: &DevelopSettings, to_subpixel: F) -> Vec<P>
@@ -481,6 +542,56 @@ mod tests {
         for i in 0..3 {
             assert!((out[i] - fused[i]).abs() < 1e-5, "{out:?} vs {fused:?}");
         }
+    }
+
+    #[test]
+    fn blend_keeps_gradation_where_clip_flattens() {
+        // Red pushed past clipping by its white-balance multiplier while green/blue are
+        // fine (e.g. a bright warm highlight). Clip flattens it; blend keeps a gradient.
+        let wb = [2.0, 1.0, 1.6];
+        let luma = |mode: Highlights, r: f32| {
+            let s = DevelopSettings {
+                highlights: mode,
+                saturation: 1.0,
+                ..Default::default()
+            };
+            let p = render_srgb16(&flat([r, 0.4, 0.3], wb), &s)
+                .get_pixel(0, 0)
+                .0;
+            p.iter().map(|v| *v as f32).sum::<f32>()
+        };
+        let reds = [0.55, 0.65, 0.75, 0.85, 0.95];
+        let clip: Vec<f32> = reds.iter().map(|r| luma(Highlights::Clip, *r)).collect();
+        let blend: Vec<f32> = reds.iter().map(|r| luma(Highlights::Blend, *r)).collect();
+        assert!(
+            clip.windows(2).all(|w| (w[1] - w[0]).abs() < 1.0),
+            "clip should be flat: {clip:?}"
+        );
+        assert!(
+            blend.windows(2).all(|w| w[1] > w[0] + 50.0),
+            "blend should keep gradation: {blend:?}"
+        );
+    }
+
+    #[test]
+    fn blend_is_identity_below_clipping_and_continuous_at_it() {
+        for c in [[0.2, 0.5, 0.9], [0.999, 0.3, 0.1]] {
+            let b = blend_highlight(c, c);
+            assert!(
+                b.iter().zip(c).all(|(x, y)| (x - y).abs() < 1e-5),
+                "{b:?} vs {c:?}"
+            );
+        }
+        let just_over = [1.0005, 0.4, 0.3];
+        let b = blend_highlight(just_over, just_over.map(|v: f32| v.min(1.0)));
+        for (x, y) in b.iter().zip(just_over) {
+            assert!((x - y).abs() < 2e-3, "{b:?}");
+        }
+        let blown = blend_highlight([2.0, 1.0, 1.6], [1.0, 1.0, 1.0]);
+        assert!(
+            blown.iter().all(|v| (v - 4.6 / 3.0).abs() < 1e-5),
+            "fully blown → neutral at mean: {blown:?}"
+        );
     }
 
     #[test]

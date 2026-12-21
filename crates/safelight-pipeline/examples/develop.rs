@@ -8,12 +8,21 @@ use std::time::Instant;
 use image::DynamicImage;
 use image::metadata::Orientation;
 use safelight_pipeline::raw::{self, Demosaicing};
-use safelight_pipeline::{DevelopSettings, render_srgb8};
+use safelight_pipeline::{DevelopSettings, Highlights, render_srgb8};
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let full = args.iter().any(|a| a == "--full");
-    args.retain(|a| a != "--full");
+    let clip = args.iter().any(|a| a == "--clip");
+    args.retain(|a| a != "--full" && a != "--clip");
+    let settings = DevelopSettings {
+        highlights: if clip {
+            Highlights::Clip
+        } else {
+            Highlights::Blend
+        },
+        ..Default::default()
+    };
     let out_dir = Path::new(&args[0]).to_path_buf();
     std::fs::create_dir_all(&out_dir).unwrap();
     let mode = if full {
@@ -37,7 +46,7 @@ fn main() {
         };
         let decode = t.elapsed();
         let t = Instant::now();
-        let rgb = render_srgb8(&scene, &DevelopSettings::default());
+        let rgb = render_srgb8(&scene, &settings);
         let render = t.elapsed();
         let mut img = DynamicImage::ImageRgb8(rgb);
         if let Some(o) = Orientation::from_exif(scene.orientation as u8) {
@@ -45,8 +54,9 @@ fn main() {
         }
         let small = img.resize(1600, 1600, image::imageops::FilterType::Triangle);
         let out = out_dir.join(format!(
-            "{}-safelight.jpg",
-            path.file_stem().unwrap().to_string_lossy()
+            "{}-{}.jpg",
+            path.file_stem().unwrap().to_string_lossy(),
+            if clip { "clip" } else { "blend" }
         ));
         small.to_rgb8().save(&out).unwrap();
         println!(

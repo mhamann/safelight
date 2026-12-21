@@ -11,5 +11,5 @@ pub mod icc;
 pub mod raw;
 
 pub use develop::{
-    CameraColor, DevelopSettings, SceneImage, WhiteBalance, render_srgb8, render_srgb16,
+    CameraColor, DevelopSettings, Highlights, SceneImage, WhiteBalance, render_srgb8, render_srgb16,
 };

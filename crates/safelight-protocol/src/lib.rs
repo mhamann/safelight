@@ -14,7 +14,7 @@ use safelight_core::{
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -83,6 +83,20 @@ pub enum Request {
     },
     /// Rescan every root in the background; progress arrives as events.
     Rescan,
+    /// List a folder on the server (or, with `None`, the starting points: mounted
+    /// volumes with memory cards first, then library roots and home).
+    Browse {
+        path: Option<String>,
+    },
+    /// Import from `source` into `destination` (`YYYY/YYYY-MM-DD/` below it). A dry
+    /// run answers with an [`ImportPlan`]; a real import runs in the background and
+    /// reports through events.
+    Import {
+        source: String,
+        destination: String,
+        convert_to_dng: bool,
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,6 +123,41 @@ pub enum Response {
         count: u64,
     },
     ScanStarted,
+    Directory(DirListing),
+    ImportPlan(ImportPlan),
+    ImportStarted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirListing {
+    /// The folder listed; `None` for the starting-points view.
+    pub path: Option<String>,
+    pub parent: Option<String>,
+    /// Subfolders (or starting points).
+    pub entries: Vec<DirEntry>,
+    /// Photos directly in this folder (not counting subfolders).
+    pub photo_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: String,
+    /// A mounted volume with a `DCIM` folder: a camera card.
+    pub is_card: bool,
+    /// A Safelight library root.
+    pub is_library: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportPlan {
+    pub found: u64,
+    pub to_import: u64,
+    pub to_convert: u64,
+    pub already_in_library: u64,
+    /// A sample of `(source, destination)` pairs.
+    pub sample: Vec<(String, String)>,
+    pub failed: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +165,8 @@ pub struct Sidebar {
     pub total: u64,
     pub picks: u64,
     pub rejects: u64,
+    /// Library root folders (import destinations).
+    pub roots: Vec<String>,
     pub folders: Vec<FolderInfo>,
     pub collections: Vec<CollectionInfo>,
     pub keywords: Vec<KeywordInfo>,
@@ -139,6 +190,17 @@ pub enum Event {
         moved: u64,
         missing: u64,
         failed: u64,
+    },
+    ImportProgress {
+        done: u64,
+        total: u64,
+    },
+    ImportFinished {
+        imported: u64,
+        converted: u64,
+        already_in_library: u64,
+        failed: u64,
+        error: Option<String>,
     },
 }
 

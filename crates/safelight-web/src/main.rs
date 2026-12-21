@@ -3,6 +3,7 @@
 mod api;
 mod auth;
 mod grid;
+mod import_dialog;
 mod loupe;
 mod panels;
 mod state;
@@ -234,6 +235,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                 </footer>
             </main>
             <Inspector app=app />
+            <Show when=move || app.import_open.get()>
+                <import_dialog::ImportDialog app=app />
+            </Show>
         </div>
     }
 }

@@ -100,7 +100,10 @@ pub fn Sidebar(app: App) -> impl IntoView {
                 }
             }}
             <div class="sidebar-footer">
-                <button on:click=move |_| api::fire(Request::Rescan)>"Rescan folders"</button>
+                <div class="footer-buttons">
+                    <button on:click=move |_| app.import_open.set(true)>"Import…"</button>
+                    <button on:click=move |_| api::fire(Request::Rescan)>"Rescan"</button>
+                </div>
                 <div class="scan-status">{move || app.scan_status.get()}</div>
             </div>
         </aside>

@@ -2,7 +2,6 @@
 //! Safelight's pipeline; other formats are re-encoded. JPEG exports carry EXIF (capture
 //! time, camera, exposure, GPS) so photo apps file them correctly.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use image::DynamicImage;
@@ -121,11 +120,18 @@ impl Catalog {
                 }
             }
             ExportFormat::Tiff16 => {
-                let img = DynamicImage::ImageRgb16(img.to_rgb16());
-                let mut out = Cursor::new(Vec::new());
-                img.write_to(&mut out, image::ImageFormat::Tiff)
-                    .map_err(|e| invalid(e.to_string()))?;
-                out.into_inner()
+                let rgb = img.to_rgb16();
+                let software = concat!("Safelight ", env!("CARGO_PKG_VERSION"));
+                let icc = safelight_pipeline::icc::srgb();
+                safelight_decode::exif_out::tiff_rgb16(
+                    width,
+                    height,
+                    rgb.as_raw(),
+                    meta,
+                    software,
+                    Some(&icc),
+                )
+                .ok_or_else(|| invalid("TIFF encoding failed".into()))?
             }
         };
         let stem = std::path::Path::new(&detail.summary.file_name)
@@ -143,6 +149,8 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
     use crate::test_util::write_jpeg;
 
@@ -188,5 +196,17 @@ mod tests {
         let back = image::load_from_memory(&tif.bytes).unwrap();
         assert_eq!((back.width(), back.height()), (96, 64));
         assert!(matches!(back, DynamicImage::ImageRgb16(_)));
+        let exif = exif::Reader::new()
+            .read_from_container(&mut Cursor::new(&tif.bytes))
+            .unwrap();
+        assert!(
+            exif.get_field(exif::Tag::Software, exif::In::PRIMARY)
+                .is_some()
+        );
+        assert!(
+            exif.get_field(exif::Tag(exif::Context::Tiff, 34675), exif::In::PRIMARY)
+                .is_some(),
+            "ICC"
+        );
     }
 }

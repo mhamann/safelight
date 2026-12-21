@@ -107,19 +107,40 @@ Done:
   18 MP in 0.4 s, 45 MP in 0.9 s. At most two concurrent server exports (memory).
 
 Remaining for Stage 3:
-- [ ] Working proxies for GPU editing (≈2560 px scene-linear). Storage format is the open
-      question: half-float is ~26 MB/photo raw; candidates are JPEG XL (lossy, high bit
-      depth; decoder `jxl-oxide` runs in WASM) or 12-bit log + zstd. Decide with Stage 4.
+- [x] Proxy format experiment (`examples/proxy_lab.rs`): 2560 px scene-linear camera RGB,
+      developed with a harsh edit (+2.5 EV, contrast 0.9, saturation 1.3) vs full precision:
+
+      | format | size | mean err | >2 levels | notes |
+      |---|---|---|---|---|
+      | f16 + zstd | ~21 MB | 0.02 | 0% | lossless in practice; too big to ship per photo |
+      | log12 + zstd | ~18 MB | 0.08 | ~0% | barely smaller |
+      | **log10: JPEG (top 8 bits) + zstd residual** | **~8 MB** | **0.3** | **0.2–1.3%** | browser decodes the JPEG natively |
+      | log8 JPEG (Lightroom smart-preview style) | ~1 MB | 4–6 | 44–53% | blotchy chroma + banding when pushed |
+
+      **Recommendation for Stage 4:** log10 split proxies, generated on demand when a photo
+      is opened in Develop and kept in a size-capped LRU cache (not for every photo: ~8 MB
+      each). For slow remote links, render edits on the server instead (same pipeline,
+      native) and stream JPEGs. Revisit JPEG XL (high bit depth, ~2–3 MB) if a pure-Rust
+      encoder appears; today it needs libjxl (C++).
 - [x] Card import: `safelight import <card> --to <library> [--dng] [--dry-run]` copies (or
       converts proprietary raws to lossless DNG) into `YYYY/YYYY-MM-DD/`, verifies every
       write by re-hashing before the final rename, never overwrites (suffixes instead),
       skips anything already imported (source hashes remembered across DNG conversion),
       then catalogs. Converted DNGs open in Apple's raw engine and are ~7% smaller.
-- [ ] Import from the web UI (needs a server-side folder picker / card detection).
-- [ ] Better full-res demosaic (RCD or AMaZE) and highlight reconstruction.
+- [x] Import from the web UI: Import dialog with a server folder browser, camera cards
+      detected automatically (any mounted volume with `DCIM`), destination limited to
+      existing libraries, DNG option, dry-run preview, background import with progress
+      events. Verified end to end in headless Chrome with real CR3s.
+- [x] Highlight reconstruction: dcraw "blend" (lightness from unclipped data, chroma
+      limited to clipped), default on; shoulder ends at a fully blown pixel's level.
+      Recovers gradation where only some channels clip (sky/cloud edges, warm highlights).
+- [x] Demosaic evaluated at 100% against Apple's raw engine on R5 detail (brick, window
+      mullions, steeple): PPG resolves the same detail with no zipper/maze/false color.
+      The visible gap is sharpening, not demosaic → default capture sharpening in Stage 5.
+      RCD/AMaZE only if artifacts show up on other cameras.
 - [x] sRGB ICC v2 profile (generated in code, ~2.6 KB) embedded in JPEG exports; a
       ColorSync conversion to Apple's sRGB changes 0 pixels.
-- [ ] EXIF and ICC in TIFF exports.
+- [x] EXIF and ICC in 16-bit TIFF exports (read correctly by macOS ImageIO and Pillow).
 - [ ] Previews still reflect "as shot": Lightroom crops/edits arrive with develop-settings
       import (Stage 5).
 

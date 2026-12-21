@@ -21,3 +21,8 @@ parallel = ["dep:rayon"]
 [lints]
 workspace = true
 
+[dev-dependencies]
+half = "2.7.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+zstd = "0.14.5"
+
