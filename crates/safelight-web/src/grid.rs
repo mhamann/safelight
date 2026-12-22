@@ -7,7 +7,7 @@ use safelight_core::{Flag, GridItem};
 use safelight_protocol::{GRID_EDGE, preview_url};
 
 use crate::state::{App, View};
-use crate::util::stars;
+use crate::util::{stars, visible_span};
 
 /// Rows rendered above and below the viewport.
 const OVERSCAN_ROWS: usize = 3;
@@ -60,8 +60,7 @@ pub fn Grid(app: App) -> impl IntoView {
         let cell = size as f64;
         let top = (scroll_top.get() - PADDING).max(0.0);
         let height = viewport.get().1;
-        let first_row = ((top / cell).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-        let last_row = ((top + height) / cell).ceil() as usize + OVERSCAN_ROWS;
+        let (first_row, last_row) = visible_span(top, height, cell, OVERSCAN_ROWS);
         app.items.with(|items| {
             let start = (first_row * cols).min(items.len());
             let end = (last_row * cols).min(items.len());
@@ -134,28 +133,33 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
     let left = PADDING + (index % cols) as f64 * size as f64;
     let top = PADDING + (index / cols) as f64 * size as f64;
     let src = preview_url(id, GRID_EDGE, item.preview_rev);
+    let rejected = item.flag == Flag::Reject;
 
-    let on_click = move |ev: web_sys::MouseEvent| {
-        if ev.meta_key() || ev.ctrl_key() {
-            app.selection.update(|s| {
-                if !s.remove(&id) {
-                    s.insert(id);
-                }
-            });
-            app.focus.set(Some(index));
-        } else if ev.shift_key() {
-            let anchor = app.focus.get_untracked().unwrap_or(index);
-            let (a, b) = (anchor.min(index), anchor.max(index));
-            let ids = app
-                .items
-                .with_untracked(|v| v[a..=b].iter().map(|i| i.id).collect());
-            app.selection.set(ids);
-        } else {
-            app.selection.update(|s| s.clear());
-            app.focus.set(Some(index));
-        }
-    };
+    view! {
+        <div
+            class="thumb"
+            class:focused=move || app.focus.get() == Some(index)
+            class:selected=move || app.selection.with(|s| s.contains(&id))
+            class:rejected=rejected
+            style:left=format!("{left}px")
+            style:top=format!("{top}px")
+            style:width=format!("{size}px")
+            style:height=format!("{size}px")
+            on:click=move |ev| app.click_photo(index, &ev)
+            on:dblclick=move |_| {
+                app.focus.set(Some(index));
+                app.view.set(View::Loupe);
+            }
+        >
+            <img src=src decoding="async" draggable="false" alt="" />
+            <ThumbMeta item=item />
+        </div>
+    }
+}
 
+/// The badges over a thumbnail: flag, rating, edited, color label.
+#[component]
+pub fn ThumbMeta(item: GridItem) -> impl IntoView {
     let flag = match item.flag {
         Flag::Pick => Some(view! { <span class="badge pick" title="Pick">"⚑"</span> }.into_any()),
         Flag::Reject => {
@@ -172,24 +176,5 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
         .edited
         .then(|| view! { <span class="badge edited" title="Edited">"◐"</span> });
 
-    view! {
-        <div
-            class="thumb"
-            class:focused=move || app.focus.get() == Some(index)
-            class:selected=move || app.selection.with(|s| s.contains(&id))
-            class:rejected=item.flag == Flag::Reject
-            style:left=format!("{left}px")
-            style:top=format!("{top}px")
-            style:width=format!("{size}px")
-            style:height=format!("{size}px")
-            on:click=on_click
-            on:dblclick=move |_| {
-                app.focus.set(Some(index));
-                app.view.set(View::Loupe);
-            }
-        >
-            <img src=src decoding="async" draggable="false" alt="" />
-            <div class="thumb-meta">{flag} {rating} {edited} {label}</div>
-        </div>
-    }
+    view! { <div class="thumb-meta">{flag} {rating} {edited} {label}</div> }
 }

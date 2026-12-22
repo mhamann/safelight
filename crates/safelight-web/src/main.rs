@@ -4,6 +4,7 @@ mod api;
 mod auth;
 mod develop_panels;
 mod develop_view;
+mod filmstrip;
 mod gpu;
 mod grid;
 mod histogram_view;
@@ -222,6 +223,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                         View::Develop => view! { <develop_view::DevelopView app=app /> }.into_any(),
                     }}
                 </div>
+                <Show when=move || app.view.get() != View::Grid>
+                    <filmstrip::Filmstrip app=app />
+                </Show>
                 <footer class="statusbar">
                     <span class=move || format!("conn {:?}", app.connection.get()).to_lowercase()>
                         {move || match app.connection.get() {
@@ -240,7 +244,7 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     <button class="signout" title="Sign out" on:click=sign_out>
                         {username.clone()} " · Sign out"
                     </button>
-                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E/D views · \\ before/after"</span>
+                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E/D views · F6 filmstrip · \\ before/after"</span>
                 </footer>
             </main>
             <Show when=move || app.view.get() != View::Develop>
@@ -319,6 +323,10 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
         "Home" => app.focus_index(0),
         "End" => app.focus_index(app.items.with_untracked(Vec::len).saturating_sub(1)),
         "KeyG" => app.view.set(View::Grid),
+        "F6" => {
+            app.filmstrip.update(|o| *o = !*o);
+            filmstrip::remember_open(app.filmstrip.get_untracked());
+        }
         "KeyE" | "Enter" => app.view.set(View::Loupe),
         "KeyD" => app.view.set(View::Develop),
         "KeyZ" if app.view.get_untracked() == View::Develop => {

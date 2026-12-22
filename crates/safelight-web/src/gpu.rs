@@ -88,6 +88,17 @@ pub async fn fetch_proxy(id: PhotoId) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
+/// Download a photo's proxy into the browser's HTTP cache without decoding it, so
+/// opening the photo later only revalidates it (and the server has built it by then).
+pub fn prefetch_proxy(id: PhotoId) {
+    if !webgpu_exposed() {
+        return;
+    }
+    leptos::task::spawn_local(async move {
+        let _ = fetch_proxy(id).await;
+    });
+}
+
 /// A decoded proxy, ready to upload.
 pub struct Decoded {
     pub id: PhotoId,

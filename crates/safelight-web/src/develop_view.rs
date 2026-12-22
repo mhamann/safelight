@@ -59,7 +59,8 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 
-fn gpu_preferred() -> bool {
+/// Whether the user wants GPU rendering (on unless turned off).
+pub(crate) fn gpu_preferred() -> bool {
     storage()
         .and_then(|s| s.get_item(RENDERER_KEY).ok()?)
         .is_none_or(|v| v != "server")
@@ -173,6 +174,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
     let last_label = RwSignal::new(String::from("Edit"));
     let settle_ticket = RwSignal::new(0u32);
     let save_ticket = RwSignal::new(0u32);
+    let pending_save = StoredValue::new(None::<PhotoId>);
     let photo = Memo::new(move |_| {
         let index = app.focus.get()?;
         app.items.with(|items| items.get(index).map(|i| i.id))
@@ -204,7 +206,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
     });
     let sync_status = RwSignal::new(None::<String>);
     let histogram_again = StoredValue::new_local(Rc::new(Cell::new(false)));
-    let gpu_ready_for = move |id: PhotoId| gpu_state.with_untracked(|g| *g == Gpu::Ready(id));
+    let gpu_ready_for = move |id: PhotoId| {
+        gpu_state
+            .try_with_untracked(|g| *g == Gpu::Ready(id))
+            .unwrap_or(false)
+    };
 
     let current_settings = move || {
         if app.before.get_untracked() {
@@ -290,7 +296,9 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     now_ms() - started
                 ));
             }
-            if photo.get_untracked() != Some(id) || gpu_state.get_untracked() != Gpu::Loading(id) {
+            if photo.try_get_untracked().flatten() != Some(id)
+                || gpu_state.try_get_untracked() != Some(Gpu::Loading(id))
+            {
                 return; // moved on (or turned off) meanwhile
             }
             match proxy {
@@ -309,10 +317,47 @@ pub fn DevelopView(app: App) -> impl IntoView {
         });
     };
 
+    // Save the waiting edit now. It's sent after the sliders rest, or right away when
+    // the focus moves to another photo or Develop closes, so a quick edit just before
+    // switching isn't lost.
+    let save_now = move || {
+        let Some(id) = pending_save.try_update_value(Option::take).flatten() else {
+            return;
+        };
+        // Undo/redo manage the stacks themselves.
+        let was_restoring = restoring.get_value();
+        restoring.set_value(false);
+        let current = settings.get_untracked();
+        let previous = saved.get_untracked();
+        if current == previous {
+            return;
+        }
+        if !was_restoring {
+            undo_stack.update_value(|u| u.push(previous));
+            redo_stack.update_value(Vec::clear);
+        }
+        saved.set(current.clone());
+        let req = Request::SetDevelop {
+            ids: vec![id],
+            settings: current,
+            label: Some(last_label.get_untracked()),
+        };
+        leptos::task::spawn_local(async move {
+            if api::request(req).await.is_ok() {
+                load_history(id, history, photo);
+            }
+        });
+    };
+
     // Load the edit whenever the focused photo changes (or someone pastes onto it).
     Effect::new(move |_| {
         let Some(id) = photo.get() else { return };
         app.develop_reload.track();
+        // `settings` still holds the previous photo's edit: send it before it's replaced.
+        // (A reload of the same photo means a paste landed on it, which wins.)
+        if pending_save.get_value().is_some_and(|p| p != id) {
+            save_now();
+        }
         info.set(None);
         leptos::task::spawn_local(async move {
             if let Ok(Response::Develop(d)) = api::request(Request::GetDevelop { id }).await
@@ -358,42 +403,22 @@ pub fn DevelopView(app: App) -> impl IntoView {
             let ticket = settle_ticket.get_untracked().wrapping_add(1);
             settle_ticket.set(ticket);
             crate::util::set_timeout(SETTLE_MS, move || {
-                if settle_ticket.get_untracked() == ticket && !gpu_ready_for(d.id) {
+                if settle_ticket.try_get_untracked() == Some(ticket) && !gpu_ready_for(d.id) {
                     render(d.id, FULL_WIDTH);
                 }
             });
         }
+        pending_save.set_value(Some(d.id));
         let ticket = save_ticket.get_untracked().wrapping_add(1);
         save_ticket.set(ticket);
         crate::util::set_timeout(SAVE_MS, move || {
-            if save_ticket.get_untracked() != ticket {
-                return;
+            if save_ticket.try_get_untracked() == Some(ticket) {
+                save_now();
             }
-            // Undo/redo manage the stacks themselves.
-            let was_restoring = restoring.get_value();
-            restoring.set_value(false);
-            let current = settings.get_untracked();
-            let previous = saved.get_untracked();
-            if current == previous {
-                return;
-            }
-            if !was_restoring {
-                undo_stack.update_value(|u| u.push(previous));
-                redo_stack.update_value(Vec::clear);
-            }
-            saved.set(current.clone());
-            let req = Request::SetDevelop {
-                ids: vec![d.id],
-                settings: current,
-                label: Some(last_label.get_untracked()),
-            };
-            leptos::task::spawn_local(async move {
-                if api::request(req).await.is_ok() {
-                    load_history(d.id, history, photo);
-                }
-            });
         });
     });
+    // Leaving Develop with an edit still waiting: save it now.
+    on_cleanup(save_now);
 
     // Falling back from the GPU mid-edit: the server image may be stale, so refresh it.
     Effect::new(move |prev: Option<bool>| {

@@ -41,3 +41,59 @@ pub fn base_name(path: &str) -> &str {
         .next()
         .unwrap_or(path)
 }
+
+/// The cells of a virtualized list worth rendering: those overlapping the viewport
+/// (`offset`..`offset + extent`, in pixels along the scroll axis, after any leading
+/// padding) plus `overscan` on each side. Returns a half-open range of cell indices,
+/// not clamped to the list length.
+pub fn visible_span(offset: f64, extent: f64, cell: f64, overscan: usize) -> (usize, usize) {
+    if cell <= 0.0 {
+        return (0, 0);
+    }
+    let offset = offset.max(0.0);
+    let first = ((offset / cell).floor() as usize).saturating_sub(overscan);
+    let last = ((offset + extent.max(0.0)) / cell).ceil() as usize + overscan;
+    (first, last)
+}
+
+/// Where to scroll so a cell at `start..start + size` stays in view. `None` while it's
+/// comfortably inside; once it's within `margin` of an edge (or outside), center it, so
+/// stepping through cells one at a time scrolls in occasional jumps, not every step.
+pub fn keep_in_view(start: f64, size: f64, scroll: f64, extent: f64, margin: f64) -> Option<f64> {
+    let margin = margin.min((extent - size).max(0.0) / 2.0);
+    if start >= scroll + margin && start + size <= scroll + extent - margin {
+        return None;
+    }
+    Some((start + size / 2.0 - extent / 2.0).max(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_span_covers_the_viewport_plus_overscan() {
+        assert_eq!(visible_span(0.0, 300.0, 100.0, 2), (0, 5));
+        assert_eq!(visible_span(250.0, 300.0, 100.0, 2), (0, 8));
+        assert_eq!(visible_span(1000.0, 300.0, 100.0, 1), (9, 14));
+        assert_eq!(visible_span(-50.0, 300.0, 100.0, 0), (0, 3));
+        assert_eq!(visible_span(0.0, 300.0, 0.0, 2), (0, 0));
+        // 100k cells cost the same as 100: only the window around the viewport.
+        let (a, b) = visible_span(9_000_000.0, 1500.0, 92.0, 6);
+        assert!(b - a < 40, "{a}..{b}");
+    }
+
+    #[test]
+    fn keep_in_view_recenters_only_near_the_edges() {
+        // Viewport 0..1000, cells 100 wide, margin 100.
+        assert_eq!(keep_in_view(500.0, 100.0, 0.0, 1000.0, 100.0), None);
+        assert_eq!(keep_in_view(100.0, 100.0, 0.0, 1000.0, 100.0), None);
+        assert_eq!(keep_in_view(850.0, 100.0, 0.0, 1000.0, 100.0), Some(400.0));
+        assert_eq!(keep_in_view(5000.0, 100.0, 0.0, 1000.0, 100.0), Some(4550.0));
+        assert_eq!(keep_in_view(50.0, 100.0, 0.0, 1000.0, 100.0), Some(0.0));
+        assert_eq!(keep_in_view(300.0, 100.0, 1000.0, 1000.0, 100.0), Some(0.0));
+        // A viewport narrower than the margins shrinks them.
+        assert_eq!(keep_in_view(25.0, 100.0, 0.0, 150.0, 100.0), None);
+        assert_eq!(keep_in_view(0.0, 100.0, 0.0, 150.0, 100.0), Some(0.0));
+    }
+}

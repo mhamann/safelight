@@ -55,6 +55,11 @@ panel has a live histogram, presets, sync to the selection, snapshots and histor
 are cached next to the catalog (`catalog.proxies/`, 4 GB by default;
 `safelight serve --proxy-cache-mb N`).
 
+Loupe and Develop have a filmstrip of the current scope along the bottom: click to
+switch photos, ⌘-click to add photos to the selection (for Sync), wheel to scroll, `F6`
+to hide it. Develop preloads the photos on either side, so stepping through a shoot
+with ←/→ stays quick.
+
 ## Layout
 
 | Crate | Purpose |

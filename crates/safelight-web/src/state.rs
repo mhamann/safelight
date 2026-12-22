@@ -71,6 +71,8 @@ pub struct App {
     pub presets: RwSignal<Option<Vec<safelight_protocol::PresetInfo>>>,
     /// Undo/redo requests for the Develop view (counter, so repeats register).
     pub develop_command: RwSignal<(u32, DevelopCommand)>,
+    /// Filmstrip shown under Loupe and Develop (F6; remembered in localStorage).
+    pub filmstrip: RwSignal<bool>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -101,6 +103,7 @@ impl App {
             develop_reload: RwSignal::new(0),
             presets: RwSignal::new(None),
             develop_command: RwSignal::new((0, DevelopCommand::Undo)),
+            filmstrip: RwSignal::new(crate::filmstrip::remembered_open()),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }
@@ -203,6 +206,49 @@ impl App {
         let current = self.focus.get_untracked().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, n as isize - 1) as usize;
         self.focus.set(Some(next));
+    }
+
+    /// A click on the photo at `index` in the grid or filmstrip: plain focuses it (and
+    /// clears the selection), ⌘/Ctrl toggles it in the selection, ⇧ selects the range
+    /// from the focused photo.
+    ///
+    /// In Loupe and Develop (the filmstrip), ⌘-click leaves the focused photo where it
+    /// is and keeps it selected, as in Lightroom: you're adding photos to sync or rate
+    /// alongside the one you're looking at, not switching to them.
+    pub fn click_photo(&self, index: usize, ev: &web_sys::MouseEvent) {
+        let Some(id) = self.items.with_untracked(|v| v.get(index).map(|i| i.id)) else {
+            return;
+        };
+        if ev.meta_key() || ev.ctrl_key() {
+            let in_grid = self.view.get_untracked() == View::Grid;
+            let focused = self.focused_item().map(|i| i.id);
+            self.selection.update(|s| {
+                if !in_grid
+                    && s.is_empty()
+                    && let Some(f) = focused
+                {
+                    s.insert(f);
+                }
+                if Some(id) == focused && !in_grid {
+                    s.insert(id); // the photo on screen stays selected
+                } else if !s.remove(&id) {
+                    s.insert(id);
+                }
+            });
+            if in_grid || focused.is_none() {
+                self.focus.set(Some(index));
+            }
+        } else if ev.shift_key() {
+            let anchor = self.focus.get_untracked().unwrap_or(index);
+            let (a, b) = (anchor.min(index), anchor.max(index));
+            let ids = self
+                .items
+                .with_untracked(|v| v[a..=b.min(v.len() - 1)].iter().map(|i| i.id).collect());
+            self.selection.set(ids);
+        } else {
+            self.selection.update(|s| s.clear());
+            self.focus.set(Some(index));
+        }
     }
 
     pub fn focus_index(&self, index: usize) {

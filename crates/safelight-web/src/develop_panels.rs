@@ -78,9 +78,9 @@ fn store_history(
         entries,
         snapshots,
     } = response
-        && current.get_untracked() == Some(id)
+        && current.try_get_untracked().flatten() == Some(id)
     {
-        out.set(Some(PhotoHistory {
+        out.try_set(Some(PhotoHistory {
             id,
             entries,
             snapshots,

@@ -82,7 +82,7 @@ Remaining for Stage 2:
       and password changes revoke open WebSockets; `Secure` cookies behind HTTPS proxies.
 - [ ] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor).
 - [ ] Embed the built web app in the server binary (single-file deploy).
-- [ ] Filmstrip: planned in Stage 4, Slice D. Compare/survey views (side-by-side culling) build on it.
+- [x] Filmstrip (Stage 4, Slice D). Compare/survey views (side-by-side culling) build on it.
 - [ ] Page grid results for very large libraries (>100k) instead of one response.
 - [ ] Phone layout (the panels currently just hide under 900 px).
 - [ ] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`).
@@ -222,50 +222,32 @@ Remaining for Stage 3:
       pixel, so edits stay live while zoomed. 18 MP DNG: first zoom 0.5 s, pan
       ~0.27 s, re-render after a slider move ~0.13 s.
 
-### Slice D: filmstrip (next)
+### Slice D: filmstrip ✅
 
-A strip of thumbnails along the bottom of Loupe and Develop for moving through the
-photos in the current scope without going back to the grid.
-
-- **Scope:** exactly what the grid shows (`app.items`: the selected folder,
-  collection, search, rating filter and sort order), in the same order. A label at the
-  start reads e.g. "2026-05-03 · 18 / 110".
-- **Layout:** a new bottom row (~100 px) in the main column under the image (and under
-  the Develop panel, like Lightroom), above the status bar. It can be collapsed and the
-  state is remembered; the toggle key is TBD (Lightroom uses F6). The Develop canvas and
-  zoom view shrink to fit and don't overlap it.
-- **Rendering:** horizontal virtualization: fixed cell width, and only cells near the
-  viewport (plus overscan) exist in the DOM, so 100k photos cost the same as 100.
-  Factor the visible-range math out of `grid.rs` so both views share it. Thumbnails use
-  the existing 512 px previews (`preview_url(id, GRID_EDGE, rev)`), which are already
-  cached as immutable, so the strip adds no server work. Badges (flag, rating, color
-  label, edited) come from a meta component shared with the grid.
-- **Interaction:**
-  - Click focuses a photo, so Loupe and Develop follow it.
-  - ⌘-click and ⇧-click change the selection exactly as in the grid, so Sync, Paste
-    and ratings apply to it.
-  - The mouse wheel scrolls the strip horizontally.
-  - The existing ←/→ keys move focus, and the strip auto-scrolls to keep the focused
-    cell in view (re-centering only when it nears an edge, so it doesn't jitter).
-  - Live updates (`PhotosChanged`: new ratings, edits, preview revisions) patch cells in
-    place, as in the grid.
-- **Fast stepping in Develop:** after focus settles on a photo, prefetch its neighbors:
-  `GetDevelop` warms the server's scene cache, and the proxy worker fetches the next
-  photo's proxy into the HTTP cache. Arrowing through a shoot then reaches the GPU in
-  ~0.2 s instead of ~0.6 s.
-- **Bug to fix first:** an edit made less than 700 ms before switching photos is dropped
-  today, because the pending save is cancelled rather than sent. That's rare with the
-  grid but routine with a filmstrip. Flush the pending save, with the old photo's id and
-  settings, when focus changes.
-- **Done when:** a headless-Chrome check confirms each of these.
-  - With 1,215 photos, fewer than 60 strip cells are in the DOM.
-  - Clicking navigates Loupe and Develop.
-  - Arrow keys keep the focused cell visible.
-  - ⌘-click changes the "Sync to N…" count.
-  - An edit made right before switching photos is saved.
-  - Scrolling stays at 60 fps.
-- **Later, on the same strip:** compare and survey views (two or more selected photos side
-  by side for culling), and dragging photos onto collections.
+- [x] Strip of thumbnails under Loupe and Develop (spanning the Develop panel too),
+      showing exactly the grid's scope and order, labelled with the source, search and
+      rating filter, plus "position / total · N selected". `F6` or the ▾ button
+      collapses it; remembered in localStorage.
+- [x] Virtualized horizontally with the grid's visible-range math (`util::visible_span`):
+      25 cells in the DOM for 1,215 photos. Thumbnails are the grid's cached previews;
+      badges come from the shared `ThumbMeta`. A `ResizeObserver` keeps the window
+      right as panels come and go.
+- [x] Click focuses; ⇧-click selects a range; ⌘-click toggles selection. Outside the
+      grid, ⌘-click keeps the photo on screen focused and selected (as in Lightroom),
+      so "Sync to N…" counts the added photos. Vertical wheel scrolls sideways; ←/→,
+      Home/End keep the focused cell in view, re-centering only near an edge (40
+      steps → 10 scrolls).
+- [x] Develop prefetches both neighbors 350 ms after the focus rests (`GetDevelop`
+      warms the scene cache; the proxy lands in the HTTP cache): the next photo is on
+      the GPU in ~0.21 s.
+- [x] Fixed: an edit made less than 700 ms before switching photos, or before leaving
+      Develop, was dropped. The pending save is now sent at once on focus change and
+      on unmount; late timers and async callbacks use `try_` accessors so they can't
+      panic after Develop closes.
+- [x] Headless-Chrome acceptance: all of the above, plus wheel scrolling at a steady
+      16.7 ms/frame with no long tasks.
+- Later, on the same strip: compare and survey views (side-by-side culling), dragging
+      photos onto collections.
 
 ### Then
 
