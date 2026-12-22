@@ -243,6 +243,8 @@ pub struct DevelopSettings {
     /// Correct the lens's distortion and vignetting (from its installed profile;
     /// applied to the sensor image before develop).
     pub lens_correction: bool,
+    /// Mid-tone local contrast, −100…100 (uses the local tone guide).
+    pub clarity: f32,
     /// Point curves (after the tone controls).
     pub curves: Curves,
     /// Color mixer: hue, saturation and luminance per color band.
@@ -285,6 +287,7 @@ impl Default for DevelopSettings {
             detail: Detail::default(),
             profile: ProfileChoice::Safelight,
             lens_correction: false,
+            clarity: 0.0,
             curves: Curves::default(),
             hsl: Hsl::default(),
         }
@@ -318,7 +321,7 @@ pub struct SettingGroups {
     /// Contrast, highlights, shadows, whites, blacks (and the process version, which
     /// says what highlights and shadows mean).
     pub tone: bool,
-    /// Vibrance, saturation (and the color profile).
+    /// Vibrance, saturation, clarity (and the color profile).
     pub presence: bool,
     pub highlight_mode: bool,
     /// Crop and straighten.
@@ -398,6 +401,7 @@ impl SettingGroups {
         if self.presence {
             out.vibrance = from.vibrance;
             out.saturation = from.saturation;
+            out.clarity = from.clarity;
             out.profile = from.profile;
         }
         if self.highlight_mode {
@@ -597,12 +601,19 @@ pub struct LocalTone {
     /// EV added at full shadow / highlight weight.
     pub shadows: f32,
     pub highlights: f32,
-    /// [`RenderPlan::local_gain_exact`] tabulated over base log luminance
-    /// `GAIN_LO..=gain_hi` (the gain depends on nothing else), so the CPU renderer
-    /// skips a `pow` and two `exp2`s per pixel. The GPU computes it exactly.
-    pub table: Vec<f32>,
+    /// Clarity: EV added per EV of local detail (pixel vs base), at mid-tones.
+    pub clarity: f32,
+    /// Per base log luminance `GAIN_LO..=gain_hi`: the shadows/highlights gain and
+    /// the clarity weight (both depend on the base only), so the CPU renderer skips
+    /// a `pow` and two `exp2`s per pixel. The GPU computes them exactly.
+    pub table: Vec<[f32; 2]>,
     pub gain_hi: f32,
 }
+
+/// Clarity ±100 adds or removes this much EV per EV of local detail.
+const CLARITY_SCALE: f32 = 0.8;
+/// Local detail counted by clarity is clamped to ±this many EV (speculars, edges).
+const CLARITY_DETAIL_MAX: f32 = 2.0;
 
 /// Darkest base (log₂ luminance) in the gain table: every darker neighborhood gets
 /// the full shadow weight anyway.
@@ -680,25 +691,49 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         hsl: s.hsl.plan(),
         profile,
         prophoto_to_working,
-        local: (s.local_tone() && (s.shadows != 0.0 || s.highlights != 0.0)).then(|| {
-            let shadows = s.shadows / 100.0 * SHADOWS_EV;
-            let highlights = s.highlights / 100.0 * HIGHLIGHTS_EV;
-            // Above white the shoulder is flat, so the gain is too.
-            let gain_hi = white.max(1.0).log2() + 0.25;
-            let step = (gain_hi - GAIN_LO) / (GAIN_TABLE - 1) as f32;
-            let table = (0..GAIN_TABLE)
-                .map(|i| gain_at(GAIN_LO + i as f32 * step, white, shadows, highlights))
-                .collect();
-            LocalTone {
-                luma: local::guide_luma(color),
-                log_gain: s.exposure + color.baseline_exposure,
-                shadows,
-                highlights,
-                table,
-                gain_hi,
-            }
-        }),
+        local: {
+            // Highlights/shadows are local in process version 2; clarity always is.
+            let (shadows, highlights) = if s.local_tone() {
+                (
+                    s.shadows / 100.0 * SHADOWS_EV,
+                    s.highlights / 100.0 * HIGHLIGHTS_EV,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let clarity = s.clarity.clamp(-100.0, 100.0) / 100.0 * CLARITY_SCALE;
+            (shadows != 0.0 || highlights != 0.0 || clarity != 0.0).then(|| {
+                // Above white the shoulder is flat, so the table is too.
+                let gain_hi = white.max(1.0).log2() + 0.25;
+                let step = (gain_hi - GAIN_LO) / (GAIN_TABLE - 1) as f32;
+                let table = (0..GAIN_TABLE)
+                    .map(|i| {
+                        let base = GAIN_LO + i as f32 * step;
+                        [
+                            gain_at(base, white, shadows, highlights),
+                            midtone_at(base, white),
+                        ]
+                    })
+                    .collect();
+                LocalTone {
+                    luma: local::guide_luma(color),
+                    log_gain: s.exposure + color.baseline_exposure,
+                    shadows,
+                    highlights,
+                    clarity,
+                    table,
+                    gain_hi,
+                }
+            })
+        },
     }
+}
+
+/// Clarity's weight for a neighborhood: 1 at mid-tones, 0 at black and white.
+#[inline]
+fn midtone_at(base: f32, white: f32) -> f32 {
+    let t = color::srgb_encode(shoulder(base.exp2(), white)).clamp(0.0, 1.0);
+    1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0)
 }
 
 /// Local gain for a neighborhood whose base log₂ luminance (after exposure) is `base`.
@@ -745,19 +780,32 @@ impl RenderPlan {
     /// layer, after exposure and the highlight shoulder, encoded like the output).
     #[inline]
     pub fn local_gain(&self, lt: &LocalTone, cam: [f32; 3], coeffs: [f32; 2]) -> f32 {
-        let base = coeffs[0] * local::log_luma(lt.luma, cam) + coeffs[1] + lt.log_gain;
+        let own = local::log_luma(lt.luma, cam);
+        let base0 = coeffs[0] * own + coeffs[1];
+        let base = base0 + lt.log_gain;
         let pos =
             ((base - GAIN_LO) / (lt.gain_hi - GAIN_LO)).clamp(0.0, 1.0) * (GAIN_TABLE - 1) as f32;
         let i = pos as usize;
         let j = (i + 1).min(GAIN_TABLE - 1);
-        lt.table[i] + (lt.table[j] - lt.table[i]) * (pos - i as f32)
+        let t = pos - i as f32;
+        let gain = lt.table[i][0] + (lt.table[j][0] - lt.table[i][0]) * t;
+        if lt.clarity == 0.0 {
+            return gain;
+        }
+        let mid = lt.table[i][1] + (lt.table[j][1] - lt.table[i][1]) * t;
+        let detail = (own - base0).clamp(-CLARITY_DETAIL_MAX, CLARITY_DETAIL_MAX);
+        gain * (lt.clarity * detail * mid).exp2()
     }
 
     /// [`RenderPlan::local_gain`] without the table: the definition (and what the GPU
     /// shader computes).
     pub fn local_gain_exact(&self, lt: &LocalTone, cam: [f32; 3], coeffs: [f32; 2]) -> f32 {
-        let base = coeffs[0] * local::log_luma(lt.luma, cam) + coeffs[1] + lt.log_gain;
+        let own = local::log_luma(lt.luma, cam);
+        let base0 = coeffs[0] * own + coeffs[1];
+        let base = base0 + lt.log_gain;
+        let detail = (own - base0).clamp(-CLARITY_DETAIL_MAX, CLARITY_DETAIL_MAX);
         gain_at(base, self.white, lt.shadows, lt.highlights)
+            * (lt.clarity * detail * midtone_at(base, self.white)).exp2()
     }
 
     #[inline]

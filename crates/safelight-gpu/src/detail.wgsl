@@ -7,6 +7,8 @@ struct Detail {
     a: vec4f,
     // luma sigma, luma range, chroma sigma, chroma range
     b: vec4f,
+    // texture sigma, texture amount
+    c: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> d: Detail;
@@ -49,6 +51,10 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     var luma_w = 0.0;
     var chroma = vec2f(0.0);
     var chroma_w = 0.0;
+    let texture_sigma = d.c.x;
+    let k_tx = inv(texture_sigma);
+    var tex = 0.0;
+    var tex_w = 0.0;
     let r = i32(d.a.w);
     for (var dy = -r; dy <= r; dy++) {
         for (var dx = -r; dx <= r; dx++) {
@@ -61,6 +67,11 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
                 let w = exp(-d2 * k_sh);
                 blur += w * yn;
                 blur_w += w;
+            }
+            if (texture_sigma > 0.0) {
+                let w = exp(-d2 * k_tx);
+                tex += w * yn;
+                tex_w += w;
             }
             if (luma_sigma > 0.0) {
                 let w = exp(-d2 * k_l - dy2 * k_lr);
@@ -86,6 +97,9 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             mask = clamp((abs(detail) - t) / t, 0.0, 1.0);
         }
         y_out += d.a.y * mask * detail;
+    }
+    if (texture_sigma > 0.0) {
+        y_out += d.c.y * (y - tex / tex_w);
     }
     if (chroma_sigma > 0.0) {
         cb = chroma.x / chroma_w;

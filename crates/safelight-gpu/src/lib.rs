@@ -63,7 +63,7 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
         Some(lt) => {
             v.extend_from_slice(&lt.luma);
             v.push(lt.log_gain);
-            v.extend_from_slice(&[lt.shadows, lt.highlights, 1.0, 0.0]);
+            v.extend_from_slice(&[lt.shadows, lt.highlights, 1.0, lt.clarity]);
         }
         None => v.extend_from_slice(&[0.0; 8]),
     }
@@ -176,7 +176,7 @@ pub struct Renderer {
     look_table: wgpu::Texture,
 }
 
-/// The detail pass's uniform block (2 × vec4f), laid out as `struct Detail`.
+/// The detail pass's uniform block (3 × vec4f), laid out as `struct Detail`.
 pub fn detail_bytes(p: &DetailPlan) -> Vec<u8> {
     [
         p.sharpen_sigma,
@@ -187,6 +187,10 @@ pub fn detail_bytes(p: &DetailPlan) -> Vec<u8> {
         p.luma_range,
         p.chroma_sigma,
         p.chroma_range,
+        p.texture_sigma,
+        p.texture_amount,
+        0.0,
+        0.0,
     ]
     .iter()
     .flat_map(|f| f.to_le_bytes())
@@ -376,7 +380,7 @@ impl Renderer {
         });
         let detail_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("detail plan"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

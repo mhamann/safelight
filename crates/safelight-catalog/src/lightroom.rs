@@ -560,7 +560,11 @@ mod tests {
         let r = cat.import_lightroom(&lrcat, &Default::default()).unwrap();
         // a.jpg gets Lightroom's edit; b.jpg's Lightroom record is all defaults anyway.
         assert_eq!((r.develop_edits, r.develop_kept), (1, 0));
-        assert_eq!(r.develop_unsupported.get("clarity"), Some(&1));
+        assert!(
+            r.develop_unsupported.is_empty(),
+            "{:?}",
+            r.develop_unsupported
+        );
         assert_eq!(
             (r.ratings, r.flags, r.color_labels, r.captions),
             (1, 2, 1, 1)
@@ -588,7 +592,10 @@ mod tests {
         assert_eq!(hits.len(), 1);
 
         let dev = cat.develop_settings(a).unwrap();
-        assert_eq!((dev.exposure, dev.highlights), (0.5, -30.0));
+        assert_eq!(
+            (dev.exposure, dev.highlights, dev.clarity),
+            (0.5, -30.0, 15.0)
+        );
         assert_eq!(cat.develop_settings(b).unwrap(), mine);
         assert_eq!(r.edited, vec![a]);
 

@@ -250,6 +250,7 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                     masking: 30.0,
                     noise: 50.0,
                     color_noise: 60.0,
+                    texture: 0.0,
                 },
                 ..d()
             },
@@ -284,6 +285,30 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                 exposure: 0.8,
                 highlights: -60.0,
                 vibrance: 40.0,
+                ..d()
+            },
+        ),
+        (
+            "clarity + texture",
+            DevelopSettings {
+                clarity: 60.0,
+                highlights: -30.0,
+                detail: safelight_pipeline::Detail {
+                    texture: 50.0,
+                    ..Default::default()
+                },
+                ..d()
+            },
+        ),
+        (
+            "negative clarity + texture",
+            DevelopSettings {
+                clarity: -70.0,
+                process: 1,
+                detail: safelight_pipeline::Detail {
+                    texture: -80.0,
+                    ..Default::default()
+                },
                 ..d()
             },
         ),

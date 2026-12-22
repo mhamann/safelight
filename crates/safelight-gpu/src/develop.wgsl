@@ -20,7 +20,7 @@ struct Plan {
     // Local highlights/shadows (process version 2). xyz: camera → guide luminance;
     // w: log2 of the exposure gain.
     local_luma: vec4f,
-    // x: shadows EV at full weight; y: highlights EV; z: 1 = on.
+    // x: shadows EV at full weight; y: highlights EV; z: 1 = on; w: clarity.
     local_amount: vec4f,
     // Pixel → guide coordinates: (x + 0.5) * xy + zw.
     guide_map: vec4f,
@@ -193,11 +193,16 @@ fn local_gain(cam: vec3f, pixel: vec2u) -> f32 {
     if (y > 0.0) {
         l = max(log2(y), -20.0);
     }
-    let base = ab.x * l + ab.y + plan.local_luma.w;
+    let base0 = ab.x * l + ab.y;
+    let base = base0 + plan.local_luma.w;
     let t = clamp(srgb_encode(shoulder(exp2(base), plan.wb_white.w)), 0.0, 1.0);
     let shadows = 1.0 - smoothstep_(0.05, 0.6, t);
     let highlights = smoothstep_(0.4, 0.95, t);
-    return exp2(plan.local_amount.x * shadows + plan.local_amount.y * highlights);
+    // Clarity: local detail (pixel vs neighborhood, EV), weighted to mid-tones.
+    let detail = clamp(l - base0, -2.0, 2.0);
+    let mid = 1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0);
+    return exp2(plan.local_amount.x * shadows + plan.local_amount.y * highlights
+        + plan.local_amount.w * detail * mid);
 }
 
 // ---- Camera profiles (`safelight_pipeline::dcp`) ----

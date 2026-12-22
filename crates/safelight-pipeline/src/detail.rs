@@ -31,6 +31,8 @@ pub struct Detail {
     pub noise: f32,
     /// Color noise reduction, 0–100.
     pub color_noise: f32,
+    /// Texture: fine-detail contrast, −100…100 (negative smooths skin and the like).
+    pub texture: f32,
 }
 
 impl Default for Detail {
@@ -41,12 +43,17 @@ impl Default for Detail {
             masking: 0.0,
             noise: 0.0,
             color_noise: 0.0,
+            texture: 0.0,
         }
     }
 }
 
 /// Kernels whose size falls below this (output pixels) do nothing visible: skipped.
 const MIN_SIGMA: f32 = 0.3;
+/// Texture works on detail this size (full-resolution pixels)...
+const TEXTURE_SIGMA: f32 = 2.5;
+/// ...and ±100 adds or removes this much of it.
+const TEXTURE_SCALE: f32 = 0.8;
 /// Largest neighborhood radius, output pixels (the GPU loop bound).
 pub const MAX_RADIUS: i32 = 6;
 
@@ -62,13 +69,15 @@ pub struct DetailPlan {
     pub luma_range: f32,
     pub chroma_sigma: f32,
     pub chroma_range: f32,
+    pub texture_sigma: f32,
+    pub texture_amount: f32,
     /// Neighborhood radius (output pixels).
     pub radius: i32,
 }
 
 impl Detail {
     pub fn is_identity(&self) -> bool {
-        self.sharpen <= 0.0 && self.noise <= 0.0 && self.color_noise <= 0.0
+        self.sharpen <= 0.0 && self.noise <= 0.0 && self.color_noise <= 0.0 && self.texture == 0.0
     }
 
     /// The pass for a render at `scale` × full resolution; `None` if it does nothing.
@@ -92,7 +101,15 @@ impl Detail {
             p.chroma_sigma = chroma_sigma * scale;
             p.chroma_range = 0.15;
         }
-        let widest = p.sharpen_sigma.max(p.luma_sigma).max(p.chroma_sigma);
+        if self.texture != 0.0 && TEXTURE_SIGMA * scale >= MIN_SIGMA {
+            p.texture_sigma = TEXTURE_SIGMA * scale;
+            p.texture_amount = self.texture.clamp(-100.0, 100.0) / 100.0 * TEXTURE_SCALE;
+        }
+        let widest = p
+            .sharpen_sigma
+            .max(p.luma_sigma)
+            .max(p.chroma_sigma)
+            .max(p.texture_sigma);
         if widest == 0.0 {
             return None;
         }
@@ -111,6 +128,8 @@ pub fn detail_pixel(p: &DetailPlan, at: impl Fn(i32, i32) -> [f32; 3]) -> [f32; 
     let y = LUMA[0] * c[0] + LUMA[1] * c[1] + LUMA[2] * c[2];
     let (cb, cr) = (c[2] - y, c[0] - y);
     let inv = |s: f32| if s > 0.0 { 1.0 / (2.0 * s * s) } else { 0.0 };
+    let k_tx = inv(p.texture_sigma);
+    let (mut tex, mut tex_w) = (0.0f32, 0.0f32);
     let (k_sh, k_l, k_lr, k_c, k_cr) = (
         inv(p.sharpen_sigma),
         inv(p.luma_sigma),
@@ -132,6 +151,11 @@ pub fn detail_pixel(p: &DetailPlan, at: impl Fn(i32, i32) -> [f32; 3]) -> [f32; 
                 let w = (-d2 * k_sh).exp();
                 blur += w * yn;
                 blur_w += w;
+            }
+            if p.texture_sigma > 0.0 {
+                let w = (-d2 * k_tx).exp();
+                tex += w * yn;
+                tex_w += w;
             }
             if p.luma_sigma > 0.0 {
                 let w = (-d2 * k_l - dy2 * k_lr).exp();
@@ -155,6 +179,9 @@ pub fn detail_pixel(p: &DetailPlan, at: impl Fn(i32, i32) -> [f32; 3]) -> [f32; 
             1.0
         };
         y_out += p.amount * mask * detail;
+    }
+    if p.texture_sigma > 0.0 {
+        y_out += p.texture_amount * (y - tex / tex_w);
     }
     let (cb, cr) = if p.chroma_sigma > 0.0 {
         (chroma[0] / chroma_w, chroma[1] / chroma_w)

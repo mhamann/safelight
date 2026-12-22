@@ -473,6 +473,21 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       edits now carry over. Left unmapped: clarity 20, texture 19, masks 5, spot
       removal 2, color grading 1, parametric curve 1. Protocol v12.
 
+### Slice B: clarity & texture ✅
+
+- [x] Clarity: mid-tone local contrast through the local tone path. Each pixel's
+      log-luminance deviation from the tone guide's edge-aware base, clamped to
+      ±2 EV and weighted to mid-tones (1 − (2t − 1)²), is scaled by up to ±0.8 EV per
+      EV. The CPU tabulates the weight next to the shadows/highlights gain; the GPU
+      computes it exactly. Works in both process versions.
+- [x] Texture: fine-detail contrast in the detail pass, a σ 2.5 px (full-res) band of
+      luma, ±0.8 of it (negative smooths). Stored with Detail, shown under Presence
+      like Lightroom.
+- [x] Lightroom `Clarity2012` / `Texture` import (catalog edits and presets). Golden
+      tests within 1 level for clarity, and within the detail pass's 2-level
+      allowance with texture.
+- Next: dehaze (dark-channel estimate at guide resolution).
+
 ## Later
 
 - MCP server (let Claude drive the library), PWA for phones, optional Tauri desktop shell.

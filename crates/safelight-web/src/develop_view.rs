@@ -989,6 +989,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Blacks", -100.0, 100.0, 1.0, |s| s.blacks, |s, v| s.blacks = v, signed)}
 
                 <h3>"Presence"</h3>
+                {slider("Texture", -100.0, 100.0, 1.0, |s| s.detail.texture, |s, v| s.detail.texture = v, signed)}
+                {slider("Clarity", -100.0, 100.0, 1.0, |s| s.clarity, |s, v| s.clarity = v, signed)}
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
 

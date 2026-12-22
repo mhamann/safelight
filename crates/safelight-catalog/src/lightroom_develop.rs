@@ -282,7 +282,9 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
         masking: if detail_changed { masking } else { 0.0 },
         noise: luma,
         color_noise: if color != 25.0 { color } else { 0.0 },
+        texture: num("Texture").unwrap_or(0.0),
     };
+    s.clarity = num("Clarity2012").unwrap_or(0.0);
 
     // Point curves: Lightroom's 0–255 points, applied in Safelight's display space.
     let points = |k: &str| match lua.get(k) {
@@ -318,9 +320,7 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
     }
 
     // What Lightroom has that Safelight doesn't map yet.
-    let checks: [(&'static str, bool); 11] = [
-        ("clarity", set("Clarity2012")),
-        ("texture", set("Texture")),
+    let checks: [(&'static str, bool); 9] = [
         ("dehaze", set("Dehaze")),
         (
             "parametric curve",
@@ -492,6 +492,7 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
             "Saturation",
             "CameraProfile",
             "ConvertToGrayscale",
+            "Clarity2012",
         ]),
         highlight_mode: false,
         crop: has("HasCrop"),
@@ -501,6 +502,7 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
             "SharpenEdgeMasking",
             "LuminanceSmoothing",
             "ColorNoiseReduction",
+            "Texture",
         ]),
         lens: has("LensProfileEnable"),
         curve: any(&[
@@ -634,7 +636,8 @@ Whites2012 = 6 }
         assert_eq!(m.settings.white_balance, WhiteBalance::AsShot);
         assert_eq!(m.settings.detail.sharpen, 70.0);
         assert_eq!(m.settings.detail.color_noise, 40.0);
-        assert_eq!(m.unsupported, vec!["clarity", "crop"]);
+        assert_eq!(m.unsupported, vec!["crop"]);
+        assert_eq!(m.settings.clarity, 20.0);
         // A JPEG's relative white balance has no equivalent.
         let jpeg =
             map_develop(r#"s = { WhiteBalance = "Custom", Temperature = 12, Tint = 3 }"#).unwrap();
@@ -665,7 +668,12 @@ Whites2012 = 6 }
         );
         assert!(p.groups.exposure && p.groups.tone && p.groups.presence);
         assert!(!p.groups.white_balance && !p.groups.detail && !p.groups.crop);
-        assert_eq!(p.mapped.unsupported, vec!["clarity"]);
+        assert!(
+            p.mapped.unsupported.is_empty(),
+            "{:?}",
+            p.mapped.unsupported
+        );
+        assert_eq!(p.mapped.settings.clarity, -30.0);
         assert_eq!(p.mapped.settings.curves.master.len(), 3);
     }
 }
