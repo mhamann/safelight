@@ -17,6 +17,7 @@ pub mod histogram;
 pub mod icc;
 pub mod lens;
 pub mod local;
+pub mod masks;
 pub mod proxy;
 #[cfg(feature = "raw")]
 pub mod raw;

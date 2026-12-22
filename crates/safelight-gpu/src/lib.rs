@@ -23,11 +23,12 @@ use safelight_pipeline::detail::DetailPlan;
 use safelight_pipeline::develop::{Highlights, LUT_SIZE, SHOULDER_START};
 use safelight_pipeline::histogram::Histogram;
 use safelight_pipeline::local::{GuideMap, ToneGuide};
+use safelight_pipeline::masks::MaskFrame;
 
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 31 * 16;
+const UNIFORM_LEN: usize = 66 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
@@ -37,9 +38,9 @@ pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (31 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (66 × vec4f).
 /// `map` places the source's pixels in its tone guide.
-pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
+pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
     for row in plan.cam_to_working.iter().chain(&plan.working_to_out) {
         v.extend_from_slice(row);
@@ -105,6 +106,40 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     v.push(amount);
     v.extend_from_slice(&luma);
     v.push(if plan.dehaze.is_some() { 1.0 } else { 0.0 });
+    v.extend_from_slice(&frame.m[0]);
+    v.push(frame.size[0]);
+    v.extend_from_slice(&frame.m[1]);
+    v.push(frame.size[1]);
+    let masks = plan.masks.as_ref().map_or(&[][..], |m| &m.masks[..]);
+    v.extend_from_slice(&[masks.len() as f32, 0.0, 0.0, 0.0]);
+    for i in 0..safelight_pipeline::masks::MAX_MASKS {
+        match masks.get(i) {
+            Some((mask, adj)) => {
+                use safelight_pipeline::masks::MaskShape;
+                let (kind, feather, angle, geo) = match mask.shape {
+                    MaskShape::Linear { start, end } => {
+                        (0.0, 0.0, 0.0, [start[0], start[1], end[0], end[1]])
+                    }
+                    MaskShape::Radial {
+                        center,
+                        radius,
+                        angle,
+                        feather,
+                    } => (
+                        1.0,
+                        feather,
+                        angle,
+                        [center[0], center[1], radius[0], radius[1]],
+                    ),
+                };
+                v.extend_from_slice(&[kind, if mask.invert { 1.0 } else { 0.0 }, feather, angle]);
+                v.extend_from_slice(&geo);
+                v.extend_from_slice(&adj[..4]);
+                v.extend_from_slice(&[adj[4], 0.0, 0.0, 0.0]);
+            }
+            None => v.extend_from_slice(&[0.0; 16]),
+        }
+    }
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -167,8 +202,10 @@ pub struct Renderer {
     /// A histogram readback is in flight (the readback buffer is mapped or pending).
     reading: Arc<AtomicBool>,
     source: Option<(wgpu::BindGroup, u32, u32)>,
-    /// Where the source's pixels fall in its tone guide.
+    /// Where the source's pixels fall in its tone guide...
     map: GuideMap,
+    /// ...and on the displayed photo (masks).
+    frame: MaskFrame,
     /// Sharpening/noise reduction: a second pass over the developed image, which
     /// goes to `intermediate` first when the pass is on.
     format: wgpu::TextureFormat,
@@ -429,6 +466,10 @@ impl Renderer {
                 offset: [0.0; 2],
                 atmosphere: [0.0; 3],
             },
+            frame: MaskFrame {
+                m: [[0.0; 3]; 2],
+                size: [1.0, 1.0],
+            },
         }
     }
 
@@ -490,6 +531,12 @@ impl Renderer {
             guide_size,
         );
         self.map = guide.map(width as usize, height as usize, rect);
+        // Proxies and tiles are already in display orientation.
+        let full = (
+            width as f32 / (rect[2] - rect[0]).max(1e-6),
+            height as f32 / (rect[3] - rect[1]).max(1e-6),
+        );
+        self.frame = MaskFrame::new(width as usize, height as usize, rect, 1, full);
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop"),
@@ -572,7 +619,11 @@ impl Renderer {
 
     /// Upload the edit to render. Cheap (192 bytes + a 16 KB curve): call per frame.
     pub fn set_plan(&self, queue: &wgpu::Queue, plan: &RenderPlan) {
-        queue.write_buffer(&self.uniforms, 0, &uniform_bytes(plan, &self.map));
+        queue.write_buffer(
+            &self.uniforms,
+            0,
+            &uniform_bytes(plan, &self.map, &self.frame),
+        );
         if let Some(p) = &plan.profile {
             for (table, texture) in [
                 (&p.hue_sat, &self.hue_sat_table),

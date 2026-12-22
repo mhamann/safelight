@@ -440,3 +440,15 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .curve-point { fill: #111; stroke: #fff; stroke-width: 1.5; }
 .band-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
 .dev-section > summary { cursor: pointer; }
+
+/* ---------- masks ---------- */
+.mask-layer { position: absolute; inset: 0; pointer-events: none; }
+.mask-layer.drawing { pointer-events: auto; cursor: crosshair; }
+.mask-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.mask-line { fill: none; stroke: #fff; stroke-width: 1.5; filter: drop-shadow(0 0 1px #000); }
+.mask-line.faint { stroke-dasharray: 4 4; opacity: 0.7; }
+.mask-axis { stroke: #fff8; stroke-width: 1; }
+.mask-handle { fill: #fff; stroke: #000; stroke-width: 1; pointer-events: auto; cursor: grab; }
+.mask-handle.end { fill: #111; stroke: #fff; }
+.mask-handle.pin { fill: var(--accent); }
+.dev-list li.current .dev-item { color: var(--accent); }

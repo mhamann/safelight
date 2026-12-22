@@ -251,6 +251,8 @@ pub struct DevelopSettings {
     pub curves: Curves,
     /// Color mixer: hue, saturation and luminance per color band.
     pub hsl: Hsl,
+    /// Local adjustments (linear and radial masks).
+    pub masks: Vec<crate::masks::Mask>,
 }
 
 /// Color profile: how camera colors become working-space colors.
@@ -293,6 +295,7 @@ impl Default for DevelopSettings {
             dehaze: 0.0,
             curves: Curves::default(),
             hsl: Hsl::default(),
+            masks: Vec::new(),
         }
     }
 }
@@ -337,6 +340,8 @@ pub struct SettingGroups {
     pub curve: bool,
     /// Color mixer.
     pub color_mixer: bool,
+    /// Masks (local adjustments).
+    pub masks: bool,
 }
 
 impl Default for SettingGroups {
@@ -353,6 +358,8 @@ impl Default for SettingGroups {
             lens: true,
             curve: true,
             color_mixer: true,
+            // Masks are drawn for one photo's composition.
+            masks: false,
         }
     }
 }
@@ -369,6 +376,7 @@ impl SettingGroups {
         lens: true,
         curve: true,
         color_mixer: true,
+        masks: true,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -381,7 +389,8 @@ impl SettingGroups {
             || self.detail
             || self.lens
             || self.curve
-            || self.color_mixer)
+            || self.color_mixer
+            || self.masks)
     }
 
     /// `onto` with this selection of groups taken from `from`.
@@ -425,6 +434,9 @@ impl SettingGroups {
         }
         if self.color_mixer {
             out.hsl = from.hsl;
+        }
+        if self.masks {
+            out.masks = from.masks.clone();
         }
         out
     }
@@ -580,6 +592,10 @@ pub struct RenderPlan {
     pub lut: Vec<[f32; 3]>,
     /// Color mixer per band: (hue shift °, saturation − 1, luminance EV).
     pub hsl: Option<[[f32; 3]; 8]>,
+    /// Local adjustments (evaluated per pixel through a [`crate::masks::MaskFrame`]).
+    pub masks: Option<crate::masks::MaskPlan>,
+    /// Working (Rec.2020) luminance weights.
+    pub luma: [f32; 3],
     /// Local highlights/shadows (process version 2 with either slider moved). Needs the
     /// image's [`ToneGuide`].
     pub local: Option<LocalTone>,
@@ -696,6 +712,8 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         white,
         lut: crate::adjust::apply_curves(&tone_lut(s, color.display_referred), &s.curves),
         hsl: s.hsl.plan(),
+        masks: crate::masks::MaskPlan::new(&s.masks),
+        luma: color::REC2020_TO_XYZ[1],
         profile,
         prophoto_to_working,
         dehaze: (s.dehaze != 0.0).then(|| {
@@ -791,13 +809,28 @@ impl RenderPlan {
     /// see [`RenderPlan::pixel_local`]).
     #[inline]
     pub fn pixel(&self, cam: [f32; 3]) -> [f32; 3] {
-        self.pixel_gain(cam, 1.0)
+        self.pixel_gain(cam, 1.0, None)
     }
 
     /// One pixel with local highlights/shadows: `coeffs` is the [`ToneGuide`] sampled
     /// at this pixel.
     #[inline]
     pub fn pixel_local(&self, cam: [f32; 3], coeffs: [f32; 4], atmosphere: [f32; 3]) -> [f32; 3] {
+        self.pixel_full(cam, Some((coeffs, atmosphere)), None)
+    }
+
+    /// One pixel with everything: the guide sample (local tone, dehaze) if any, and
+    /// its display position and the display's size (masks) if any.
+    #[inline]
+    pub fn pixel_full(
+        &self,
+        cam: [f32; 3],
+        guide: Option<([f32; 4], [f32; 3])>,
+        at: Option<([f32; 2], [f32; 2])>,
+    ) -> [f32; 3] {
+        let Some((coeffs, atmosphere)) = guide else {
+            return self.pixel_gain(cam, 1.0, at);
+        };
         let gain = match &self.local {
             Some(lt) => self.local_gain(lt, cam, [coeffs[0], coeffs[1]]),
             None => 1.0,
@@ -806,7 +839,7 @@ impl RenderPlan {
             Some((luma, amount)) => dehaze(cam, luma, amount, [coeffs[2], coeffs[3]], atmosphere),
             None => cam,
         };
-        self.pixel_gain(cam, gain)
+        self.pixel_gain(cam, gain, at)
     }
 
     /// Whether rendering needs the image's [`ToneGuide`].
@@ -847,7 +880,7 @@ impl RenderPlan {
     }
 
     #[inline]
-    fn pixel_gain(&self, cam: [f32; 3], gain: f32) -> [f32; 3] {
+    fn pixel_gain(&self, cam: [f32; 3], gain: f32, at: Option<([f32; 2], [f32; 2])>) -> [f32; 3] {
         let unclipped = [
             cam[0] * self.wb[0],
             cam[1] * self.wb[1],
@@ -867,6 +900,9 @@ impl RenderPlan {
         let mut working = apply_vibrance(working.map(|c| c * gain), self.vibrance);
         if let Some(hsl) = &self.hsl {
             working = crate::adjust::apply_hsl(hsl, working);
+        }
+        if let (Some(masks), Some((pos, size))) = (&self.masks, at) {
+            working = masks.apply(working, pos, size, self.luma);
         }
         let out = color::apply(&self.working_to_out, working);
         [0, 1, 2].map(|c| lut_lookup3(&self.lut, c, shoulder(out[c], self.white)))
@@ -947,16 +983,26 @@ where
         }
     };
     let map = guided.map(|g| (g.guide, g.guide.map(img.width, img.height, g.rect)));
+    // Masks: where each pixel sits on the displayed photo.
+    let frame = plan.masks.as_ref().map(|_| {
+        let rect = guided.map_or([0.0, 0.0, 1.0, 1.0], |g| g.rect);
+        let full = (
+            img.width as f32 / (rect[2] - rect[0]).max(1e-6),
+            img.height as f32 / (rect[3] - rect[1]).max(1e-6),
+        );
+        crate::masks::MaskFrame::new(img.width, img.height, rect, img.orientation, full)
+    });
     let width = img.width.max(1);
     let mut out = vec![P::default(); img.pixels.len() * 3];
     let work = |(row, (dst, src)): (usize, (&mut [P], &[[f32; 3]]))| {
         for (x, (d, s)) in dst.chunks_exact_mut(3).zip(src).enumerate() {
+            let at = frame.as_ref().map(|f| (f.at(x, row), f.size));
             let rgb = match &map {
                 Some((guide, m)) => {
                     let (gx, gy) = m.at(x, row);
-                    plan.pixel_local(*s, guide.sample(gx, gy), m.atmosphere)
+                    plan.pixel_full(*s, Some((guide.sample(gx, gy), m.atmosphere)), at)
                 }
-                None => plan.pixel(*s),
+                None => plan.pixel_full(*s, None, at),
             };
             d[0] = to_subpixel(rgb[0]);
             d[1] = to_subpixel(rgb[1]);
@@ -1434,6 +1480,7 @@ mod tests {
             lens: false,
             curve: false,
             color_mixer: false,
+            masks: false,
             ..Default::default()
         };
         assert!(none.is_empty());

@@ -1,0 +1,355 @@
+//! Local adjustments: linear-gradient and radial masks.
+//!
+//! A mask's geometry lives on the *displayed* photo (EXIF orientation applied,
+//! uncropped): points in fractions of its width/height, radii in fractions of its long
+//! edge. Rendering evaluates masks per pixel through a [`MaskFrame`], the affine map from
+//! a render's pixels to display coordinates in long-edge units (so circles stay round),
+//! which accounts for orientation and for renders of part of the photo (100% zoom
+//! tiles, server regions).
+//!
+//! Each mask carries its own adjustments, weighted by the mask (0–1) and summed over
+//! masks: exposure (EV), contrast, temperature, tint and saturation.
+
+use serde::{Deserialize, Serialize};
+
+/// Most masks per photo (the GPU's fixed uniform array).
+pub const MAX_MASKS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum MaskShape {
+    /// Full effect on the `start` side, fading to none at `end` (display fractions).
+    Linear { start: [f32; 2], end: [f32; 2] },
+    /// An ellipse: center (display fractions), radii (long-edge fractions), rotation
+    /// (degrees), and how much of the radius fades (0 = hard edge, 1 = all of it).
+    Radial {
+        center: [f32; 2],
+        radius: [f32; 2],
+        angle: f32,
+        feather: f32,
+    },
+}
+
+/// What a mask changes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalAdjust {
+    /// EV.
+    pub exposure: f32,
+    /// −100…100.
+    pub contrast: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    pub saturation: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    pub shape: MaskShape,
+    /// Affect the outside instead.
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub adjust: LocalAdjust,
+}
+
+/// Render pixel → display position in long-edge units: `p = m · (x + ½, y + ½, 1)`,
+/// plus the display's size in those units (for converting mask fractions).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaskFrame {
+    pub m: [[f32; 3]; 2],
+    /// Display width and height in long-edge units (one of them is 1).
+    pub size: [f32; 2],
+}
+
+/// Where a point of the stored image (fractions) appears on the displayed one, for
+/// EXIF orientation 1–8.
+pub fn orient_point(orientation: u16, x: f32, y: f32) -> (f32, f32) {
+    match orientation {
+        2 => (1.0 - x, y),
+        3 => (1.0 - x, 1.0 - y),
+        4 => (x, 1.0 - y),
+        5 => (y, x),
+        6 => (1.0 - y, x),
+        7 => (1.0 - y, 1.0 - x),
+        8 => (y, 1.0 - x),
+        _ => (x, y),
+    }
+}
+
+impl MaskFrame {
+    /// For a `width × height` render of `rect` (`[x0, y0, x1, y1]` fractions of the
+    /// stored image, unrotated) of a stored image `full_w × full_h` with EXIF
+    /// `orientation`.
+    pub fn new(
+        width: usize,
+        height: usize,
+        rect: [f32; 4],
+        orientation: u16,
+        full: (f32, f32),
+    ) -> MaskFrame {
+        let rotated = (5..=8).contains(&orientation);
+        let (dw, dh) = if rotated { (full.1, full.0) } else { full };
+        let long = dw.max(dh).max(1.0);
+        let size = [dw / long, dh / long];
+        // Stored fraction of pixel (x, y): affine in (x, y)...
+        let (sx, sy) = (
+            (rect[2] - rect[0]) / width.max(1) as f32,
+            (rect[3] - rect[1]) / height.max(1) as f32,
+        );
+        let stored = |x: f32, y: f32| (rect[0] + x * sx, rect[1] + y * sy);
+        // ...and orientation is affine too, so sample three points.
+        let at = |x: f32, y: f32| {
+            let (u, v) = stored(x, y);
+            let (dx, dy) = orient_point(orientation, u, v);
+            (dx * size[0], dy * size[1])
+        };
+        let (o, ex, ey) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0));
+        MaskFrame {
+            m: [[ex.0 - o.0, ey.0 - o.0, o.0], [ex.1 - o.1, ey.1 - o.1, o.1]],
+            size,
+        }
+    }
+
+    #[inline]
+    pub fn at(&self, x: usize, y: usize) -> [f32; 2] {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        [
+            self.m[0][0] * x + self.m[0][1] * y + self.m[0][2],
+            self.m[1][0] * x + self.m[1][1] * y + self.m[1][2],
+        ]
+    }
+}
+
+#[inline]
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl Mask {
+    /// The mask's strength (0–1) at display position `p` (long-edge units) on a
+    /// display of `size`.
+    #[inline]
+    pub fn weight(&self, p: [f32; 2], size: [f32; 2]) -> f32 {
+        let w = match self.shape {
+            MaskShape::Linear { start, end } => {
+                let (a, b) = (
+                    [start[0] * size[0], start[1] * size[1]],
+                    [end[0] * size[0], end[1] * size[1]],
+                );
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let len2 = d[0] * d[0] + d[1] * d[1];
+                if len2 <= 1e-12 {
+                    0.0
+                } else {
+                    let t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2;
+                    1.0 - smoothstep(t)
+                }
+            }
+            MaskShape::Radial {
+                center,
+                radius,
+                angle,
+                feather,
+            } => {
+                let c = [center[0] * size[0], center[1] * size[1]];
+                let (s, co) = angle.to_radians().sin_cos();
+                let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+                let (u, v) = (dx * co + dy * s, -dx * s + dy * co);
+                let r =
+                    ((u / radius[0].max(1e-4)).powi(2) + (v / radius[1].max(1e-4)).powi(2)).sqrt();
+                let f = feather.clamp(0.001, 1.0);
+                1.0 - smoothstep((r - (1.0 - f)) / f)
+            }
+        };
+        if self.invert { 1.0 - w } else { w }
+    }
+}
+
+/// Masks resolved for a render: per mask, what to evaluate and the adjustment in
+/// render-ready units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskPlan {
+    pub masks: Vec<(Mask, [f32; 5])>,
+}
+
+/// Temperature/tint ±100 move the working channels by this much (log₂).
+const WB_RANGE: f32 = 0.4;
+/// Contrast ±100: power around mid-gray of ±this.
+const CONTRAST_RANGE: f32 = 0.35;
+
+impl MaskPlan {
+    pub fn new(masks: &[Mask]) -> Option<MaskPlan> {
+        let masks: Vec<(Mask, [f32; 5])> = masks
+            .iter()
+            .take(MAX_MASKS)
+            .filter(|m| m.adjust != LocalAdjust::default())
+            .map(|m| {
+                let a = m.adjust;
+                (
+                    *m,
+                    [
+                        a.exposure,
+                        a.contrast / 100.0 * CONTRAST_RANGE,
+                        a.temperature / 100.0 * WB_RANGE,
+                        a.tint / 100.0 * WB_RANGE,
+                        a.saturation / 100.0,
+                    ],
+                )
+            })
+            .collect();
+        (!masks.is_empty()).then_some(MaskPlan { masks })
+    }
+
+    /// Apply to a linear working color (Rec.2020) at display position `p`.
+    #[inline]
+    pub fn apply(
+        &self,
+        working: [f32; 3],
+        p: [f32; 2],
+        size: [f32; 2],
+        luma: [f32; 3],
+    ) -> [f32; 3] {
+        let mut acc = [0.0f32; 5];
+        for (mask, adj) in &self.masks {
+            let w = mask.weight(p, size);
+            if w > 0.0 {
+                for k in 0..5 {
+                    acc[k] += w * adj[k];
+                }
+            }
+        }
+        if acc.iter().all(|v| *v == 0.0) {
+            return working;
+        }
+        let [exposure, contrast, temperature, tint, saturation] = acc;
+        // Exposure and white balance: per-channel gains.
+        let gain = [
+            (exposure + temperature).exp2(),
+            (exposure - tint).exp2(),
+            (exposure - temperature).exp2(),
+        ];
+        let mut c = [
+            working[0] * gain[0],
+            working[1] * gain[1],
+            working[2] * gain[2],
+        ];
+        let y = (luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2]).max(1e-6);
+        // Contrast: a power curve on luminance around mid-gray (hue kept).
+        if contrast != 0.0 {
+            let scale = (y / 0.18).powf(contrast);
+            c = c.map(|v| v * scale);
+        }
+        if saturation != 0.0 {
+            let y = luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2];
+            let k = (1.0 + saturation).max(0.0);
+            c = c.map(|v| y + k * (v - y));
+        }
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orientation_matches_the_pixel_rotation() {
+        // A 3 × 2 stored image; mark pixel (2, 0) and see where proxy::orient puts it.
+        for o in 1..=8u16 {
+            let (w, h) = (3usize, 2usize);
+            let mut px = vec![0u8; w * h];
+            px[2] = 1;
+            let (out, ow, oh) = crate::proxy::orient(&px, w, h, o);
+            let i = out.iter().position(|v| *v == 1).unwrap();
+            let (ex, ey) = ((i % ow) as f32 + 0.5, (i / ow) as f32 + 0.5);
+            let (dx, dy) = orient_point(o, 2.5 / 3.0, 0.5 / 2.0);
+            assert!(
+                (dx * ow as f32 - ex).abs() < 1e-4 && (dy * oh as f32 - ey).abs() < 1e-4,
+                "orientation {o}: ({dx}, {dy}) vs pixel ({ex}, {ey}) of {ow}×{oh}"
+            );
+        }
+    }
+
+    #[test]
+    fn frames_map_pixels_to_display_units() {
+        // 400 × 200 stored, rotated 90° for display (200 wide, 400 tall).
+        let f = MaskFrame::new(400, 200, [0.0, 0.0, 1.0, 1.0], 6, (400.0, 200.0));
+        assert_eq!(f.size, [0.5, 1.0]);
+        // Stored top-left pixel shows at the display's top-right.
+        let p = f.at(0, 0);
+        assert!(
+            (p[0] - 0.5 * (1.0 - 0.5 / 200.0)).abs() < 1e-5 && p[1] < 0.01,
+            "{p:?}"
+        );
+        // A tile of the right half, unrotated, 100 px wide.
+        let t = MaskFrame::new(100, 100, [0.5, 0.0, 1.0, 1.0], 1, (200.0, 100.0));
+        let q = t.at(0, 0);
+        assert!((q[0] - (0.5 + 0.5 / 200.0)).abs() < 1e-5, "{q:?}");
+    }
+
+    #[test]
+    fn shapes_weigh_as_drawn() {
+        let size = [1.0, 0.5];
+        let lin = Mask {
+            shape: MaskShape::Linear {
+                start: [0.0, 0.2],
+                end: [0.0, 0.6],
+            },
+            invert: false,
+            adjust: LocalAdjust::default(),
+        };
+        // Display y 0.1 (fraction) → 0.05 units: before start: full.
+        assert_eq!(lin.weight([0.5, 0.05], size), 1.0);
+        assert_eq!(lin.weight([0.5, 0.45], size), 0.0);
+        let mid = lin.weight([0.5, 0.2], size);
+        assert!((mid - 0.5).abs() < 1e-5);
+        let rad = Mask {
+            shape: MaskShape::Radial {
+                center: [0.5, 0.5],
+                radius: [0.2, 0.1],
+                angle: 0.0,
+                feather: 0.5,
+            },
+            invert: false,
+            adjust: LocalAdjust::default(),
+        };
+        assert_eq!(rad.weight([0.5, 0.25], size), 1.0, "center");
+        assert_eq!(rad.weight([0.75, 0.25], size), 0.0, "outside");
+        let inv = Mask {
+            invert: true,
+            ..rad
+        };
+        assert_eq!(inv.weight([0.75, 0.25], size), 1.0);
+    }
+
+    #[test]
+    fn adjustments_apply_where_masked() {
+        let luma = crate::color::REC2020_TO_XYZ[1];
+        let mask = Mask {
+            shape: MaskShape::Linear {
+                start: [0.0, 0.0],
+                end: [1.0, 0.0],
+            },
+            invert: false,
+            adjust: LocalAdjust {
+                exposure: 1.0,
+                saturation: -100.0,
+                ..Default::default()
+            },
+        };
+        let plan = MaskPlan::new(&[mask]).unwrap();
+        let c = [0.3, 0.2, 0.1];
+        let left = plan.apply(c, [0.0, 0.5], [1.0, 1.0], luma);
+        assert!((left[0] - left[2]).abs() < 1e-5, "desaturated: {left:?}");
+        let right = plan.apply(c, [1.0, 0.5], [1.0, 1.0], luma);
+        assert_eq!(right, c, "no effect past the end");
+        assert!(
+            MaskPlan::new(&[Mask {
+                adjust: LocalAdjust::default(),
+                ..mask
+            }])
+            .is_none()
+        );
+    }
+}

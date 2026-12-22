@@ -448,7 +448,7 @@ pub(crate) fn make_previews(
             rgb.width() as usize,
             rgb.height() as usize,
             rgb.as_raw(),
-            1,
+            probe.metadata.orientation.unwrap_or(1),
         )
         .downscale(develop_edge);
         preview = Some(image::DynamicImage::ImageRgb8(

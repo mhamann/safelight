@@ -12,6 +12,7 @@ mod grid;
 mod histogram_view;
 mod import_dialog;
 mod loupe;
+mod masks_view;
 mod panels;
 mod state;
 mod util;

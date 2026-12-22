@@ -502,6 +502,28 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
 - What Lightroom edits still can't carry over: masks, spot removal, color grading,
       parametric curves. Next: local masks.
 
+### Slice D: linear & radial masks ✅
+
+- [x] `pipeline::masks`: up to 8 masks per photo, each with exposure, contrast (a power
+      curve on luminance around mid-gray), temperature/tint (working-channel gains)
+      and saturation, weighted per pixel and summed. Linear masks go from full effect
+      at the start to none at the end (smoothstep). Radial masks are ellipses with
+      rotation, feather and invert. Geometry lives on the displayed, uncropped photo.
+      A `MaskFrame` (affine, pixel → display long-edge units) covers EXIF
+      orientation and partial renders (zoom tiles, server regions), so the same masks
+      land in the same place everywhere. Scenes now carry the display orientation
+      (JPEGs included) for that.
+- [x] GPU: frame and masks as uniforms (4 vec4 each), the same math. Golden within 1
+      level. Browser on a rotated, cropped photo: GPU vs server 0.6 levels.
+- [x] Develop: a Masks section ("+ Linear" / "+ Radial", then drag on the photo),
+      mask list, per-mask sliders (+ feather/angle for radial), invert, delete. An
+      overlay with Lightroom-style start/middle/end lines or ellipse and inner
+      feather ring, with draggable handles (endpoints, move pin, radii). It maps
+      through the crop framing, so it works with crops and straightening. The
+      "Masks" Sync group is off by default. Protocol v15.
+- Next: brush masks, mask overlay tint, Lightroom gradient/radial mask import, more
+      local adjustments (highlights/shadows, clarity, dehaze).
+
 ## Later
 
 - MCP server (let Claude drive the library), PWA for phones, optional Tauri desktop shell.

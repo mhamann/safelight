@@ -57,6 +57,18 @@ impl Framing {
         let (px, py) = crop.photo_at(fx as f32, fy as f32, w as f32, h as f32);
         (px as f64 / w, py as f64 / h)
     }
+
+    /// The inverse of [`Framing::photo_at`]: where a photo position (fractions) shows
+    /// in the box.
+    pub fn screen_at(&self, photo: (f64, f64), crop: &Crop, u: f64, v: f64) -> (f64, f64) {
+        let (w, h) = photo;
+        let (px, py) = (u * w, v * h);
+        let (s, c) = (crop.angle as f64).to_radians().sin_cos();
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let (dx, dy) = (px - cx, py - cy);
+        let (fx, fy) = (cx + c * dx - s * dy, cy + s * dx + c * dy);
+        (self.ox + fx * self.k, self.oy + fy * self.k)
+    }
 }
 
 pub fn edges(c: &Crop) -> [f64; 4] {

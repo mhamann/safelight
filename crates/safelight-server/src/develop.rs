@@ -204,7 +204,9 @@ impl AppState {
             .zip(detail.summary.height)
             .map(|(w, h)| w.max(h) as usize);
         let scenes = tokio::task::spawn_blocking(move || {
-            let full = decode_scene(&path, is_raw)?;
+            let mut full = decode_scene(&path, is_raw)?;
+            // The orientation renders are shown in (masks are drawn on that).
+            full.orientation = orientation.unwrap_or(full.orientation);
             let full_long = known_long.unwrap_or(full.width.max(full.height));
             let small = full.clone().downscale(SMALL_EDGE);
             let guide = ToneGuide::compute(&full);
@@ -265,10 +267,11 @@ impl AppState {
             None
         };
         let started = std::time::Instant::now();
-        let scene =
+        let mut scene =
             tokio::task::spawn_blocking(move || decode_at(&path, is_raw, Demosaicing::Full))
                 .await
                 .map_err(|e| e.to_string())??;
+        scene.orientation = orientation.unwrap_or(scene.orientation);
         tracing::debug!(
             "full-resolution decode of photo {id}: {}×{} in {:?}",
             scene.width,

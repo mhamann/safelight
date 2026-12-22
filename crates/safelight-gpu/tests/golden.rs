@@ -289,6 +289,42 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             },
         ),
         (
+            "masks",
+            DevelopSettings {
+                masks: vec![
+                    safelight_pipeline::masks::Mask {
+                        shape: safelight_pipeline::masks::MaskShape::Linear {
+                            start: [0.2, 0.0],
+                            end: [0.6, 0.5],
+                        },
+                        invert: false,
+                        adjust: safelight_pipeline::masks::LocalAdjust {
+                            exposure: -1.0,
+                            temperature: 40.0,
+                            saturation: 30.0,
+                            ..Default::default()
+                        },
+                    },
+                    safelight_pipeline::masks::Mask {
+                        shape: safelight_pipeline::masks::MaskShape::Radial {
+                            center: [0.6, 0.55],
+                            radius: [0.25, 0.15],
+                            angle: 30.0,
+                            feather: 0.6,
+                        },
+                        invert: true,
+                        adjust: safelight_pipeline::masks::LocalAdjust {
+                            exposure: -0.7,
+                            contrast: 40.0,
+                            tint: -30.0,
+                            ..Default::default()
+                        },
+                    },
+                ],
+                ..d()
+            },
+        ),
+        (
             "dehaze",
             DevelopSettings {
                 dehaze: 70.0,

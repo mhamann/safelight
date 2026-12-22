@@ -44,6 +44,15 @@ struct Plan {
     dehaze: vec4f,
     // ...xyz camera → guide luminance, w: 1 = on.
     dehaze_luma: vec4f,
+    // Masks (`masks::MaskFrame`): pixel → display position (long-edge units) rows,
+    // with the display's width / height in w.
+    frame0: vec4f,
+    frame1: vec4f,
+    // x: how many masks.
+    mask_count: vec4f,
+    // Per mask, 4 vec4s: [kind (0 linear, 1 radial), invert, feather, angle°],
+    // [geometry], [exposure, contrast, temperature, tint], [saturation, …].
+    masks: array<vec4f, 32>,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
@@ -317,6 +326,76 @@ fn to_working(balanced: vec3f) -> vec3f {
     return rows(plan.pp_work0, plan.pp_work1, plan.pp_work2, pp);
 }
 
+// `masks::Mask::weight`.
+fn mask_weight(i: u32, p: vec2f, size: vec2f) -> f32 {
+    let a = plan.masks[i * 4u];
+    let g = plan.masks[i * 4u + 1u];
+    var w = 0.0;
+    if (a.x < 0.5) {
+        let s = g.xy * size;
+        let e = g.zw * size;
+        let d = e - s;
+        let len2 = dot(d, d);
+        if (len2 > 1e-12) {
+            let t = clamp(dot(p - s, d) / len2, 0.0, 1.0);
+            w = 1.0 - t * t * (3.0 - 2.0 * t);
+        }
+    } else {
+        let c = g.xy * size;
+        let ang = radians(a.w);
+        let sn = sin(ang);
+        let co = cos(ang);
+        let dd = p - c;
+        let u = dd.x * co + dd.y * sn;
+        let v = -dd.x * sn + dd.y * co;
+        let uu = u / max(g.z, 1e-4);
+        let vv = v / max(g.w, 1e-4);
+        let r = sqrt(uu * uu + vv * vv);
+        let f = clamp(a.z, 0.001, 1.0);
+        let t = clamp((r - (1.0 - f)) / f, 0.0, 1.0);
+        w = 1.0 - t * t * (3.0 - 2.0 * t);
+    }
+    if (a.y > 0.5) {
+        w = 1.0 - w;
+    }
+    return w;
+}
+
+// `masks::MaskPlan::apply`.
+fn apply_masks(working: vec3f, pixel: vec2u) -> vec3f {
+    let q = vec3f(vec2f(pixel) + 0.5, 1.0);
+    let p = vec2f(dot(plan.frame0.xyz, q), dot(plan.frame1.xyz, q));
+    let size = vec2f(plan.frame0.w, plan.frame1.w);
+    var acc0 = vec4f(0.0);
+    var sat = 0.0;
+    let n = u32(plan.mask_count.x);
+    for (var i = 0u; i < n; i++) {
+        let w = mask_weight(i, p, size);
+        if (w > 0.0) {
+            acc0 += w * plan.masks[i * 4u + 2u];
+            sat += w * plan.masks[i * 4u + 3u].x;
+        }
+    }
+    if (all(acc0 == vec4f(0.0)) && sat == 0.0) {
+        return working;
+    }
+    let exposure = acc0.x;
+    let temperature = acc0.z;
+    let tint = acc0.w;
+    let gain = exp2(vec3f(exposure + temperature, exposure - tint, exposure - temperature));
+    var c = working * gain;
+    let y = max(dot(plan.luma_vibrance.xyz, c), 1e-6);
+    if (acc0.y != 0.0) {
+        c *= pow(y / 0.18, acc0.y);
+    }
+    if (sat != 0.0) {
+        let y2 = dot(plan.luma_vibrance.xyz, c);
+        let k = max(1.0 + sat, 0.0);
+        c = vec3f(y2) + k * (c - vec3f(y2));
+    }
+    return c;
+}
+
 // The whole pipeline for one pixel: camera RGB → encoded output 0..1.
 // `develop::dehaze`.
 fn dehaze(cam: vec3f, pixel: vec2u) -> vec3f {
@@ -352,6 +431,9 @@ fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
     );
     if (plan.profile_on.y > 0.5) {
         working = apply_hsl(working);
+    }
+    if (plan.mask_count.x > 0.5) {
+        working = apply_masks(working, pixel);
     }
     let out = rows(plan.out0, plan.out1, plan.out2, working);
     let white = plan.wb_white.w;

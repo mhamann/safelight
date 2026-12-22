@@ -1,0 +1,413 @@
+//! Masks in Develop: the list and adjustments in the panel, and an overlay on the
+//! photo for drawing and editing the selected mask.
+//!
+//! Geometry is stored on the displayed, uncropped photo (see
+//! `safelight_pipeline::masks`); the overlay maps it to the screen through the same
+//! [`Framing`] the image uses, so it follows crops and straightening.
+
+use leptos::prelude::*;
+use safelight_pipeline::masks::{LocalAdjust, MAX_MASKS, Mask, MaskShape};
+use safelight_pipeline::{Crop, DevelopSettings};
+
+use crate::crop_view::Framing;
+
+/// What the user is drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drawing {
+    Linear,
+    Radial,
+}
+
+/// Shared state of the masks UI.
+#[derive(Clone, Copy)]
+pub struct MaskUi {
+    pub selected: RwSignal<Option<usize>>,
+    pub drawing: RwSignal<Option<Drawing>>,
+}
+
+impl MaskUi {
+    pub fn new() -> Self {
+        Self {
+            selected: RwSignal::new(None),
+            drawing: RwSignal::new(None),
+        }
+    }
+
+    /// The overlay is taking clicks (so clicking the photo shouldn't zoom).
+    pub fn active(&self) -> bool {
+        self.selected.get_untracked().is_some() || self.drawing.get_untracked().is_some()
+    }
+}
+
+fn mask_name(m: &Mask, i: usize) -> String {
+    let kind = match m.shape {
+        MaskShape::Linear { .. } => "Linear",
+        MaskShape::Radial { .. } => "Radial",
+    };
+    format!("{} {}", kind, i + 1)
+}
+
+/// What a handle drag changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Handle {
+    /// Drawing a new mask from this anchor (display fractions).
+    New([f64; 2]),
+    LinearStart,
+    LinearEnd,
+    /// Moving the whole mask, from this grab point.
+    Move([f64; 2]),
+    RadialX,
+    RadialY,
+}
+
+#[component]
+pub fn MaskOverlay(
+    ui: MaskUi,
+    settings: RwSignal<DevelopSettings>,
+    last_label: RwSignal<String>,
+    framing: Signal<Framing>,
+    photo: Signal<(f64, f64)>,
+    crop: Signal<Crop>,
+) -> impl IntoView {
+    let root = NodeRef::<leptos::html::Div>::new();
+    // (handle, mask at drag start)
+    let drag = StoredValue::new(None::<(Handle, Option<Mask>)>);
+    let long = move || {
+        let (w, h) = photo.get_untracked();
+        w.max(h)
+    };
+    // Pointer → display fractions of the photo.
+    let to_photo = move |ev: &web_sys::PointerEvent| -> Option<[f64; 2]> {
+        let el = root.get_untracked()?;
+        let r = el.get_bounding_client_rect();
+        let (u, v) = framing.get_untracked().photo_at(
+            photo.get_untracked(),
+            &crop.get_untracked(),
+            ev.client_x() as f64 - r.left(),
+            ev.client_y() as f64 - r.top(),
+        );
+        Some([u, v])
+    };
+    let screen = move |u: f64, v: f64| framing.get().screen_at(photo.get(), &crop.get(), u, v);
+    let set_mask = move |i: usize, m: Mask| {
+        settings.update(|s| {
+            if let Some(slot) = s.masks.get_mut(i) {
+                *slot = m;
+            }
+        });
+    };
+
+    let on_down = move |ev: web_sys::PointerEvent| {
+        let Some(p) = to_photo(&ev) else { return };
+        let target = ev
+            .target()
+            .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
+            .and_then(|el| el.get_attribute("data-handle"));
+        let handle = match (ui.drawing.get_untracked(), target.as_deref()) {
+            (Some(kind), _) => {
+                // Start a new mask here.
+                let (u, v) = (p[0] as f32, p[1] as f32);
+                let shape = match kind {
+                    Drawing::Linear => MaskShape::Linear {
+                        start: [u, v],
+                        end: [u, v],
+                    },
+                    Drawing::Radial => MaskShape::Radial {
+                        center: [u, v],
+                        radius: [0.01, 0.01],
+                        angle: 0.0,
+                        feather: 0.5,
+                    },
+                };
+                let mut index = 0;
+                last_label.set("Add mask".into());
+                settings.update(|s| {
+                    s.masks.push(Mask {
+                        shape,
+                        invert: false,
+                        adjust: LocalAdjust {
+                            exposure: -0.5,
+                            ..Default::default()
+                        },
+                    });
+                    index = s.masks.len() - 1;
+                });
+                ui.selected.set(Some(index));
+                Handle::New(p)
+            }
+            (None, Some("start")) => Handle::LinearStart,
+            (None, Some("end")) => Handle::LinearEnd,
+            (None, Some("rx")) => Handle::RadialX,
+            (None, Some("ry")) => Handle::RadialY,
+            (None, Some("move")) => Handle::Move(p),
+            _ => return,
+        };
+        ev.prevent_default();
+        ev.stop_propagation();
+        if let Some(el) = root.get_untracked() {
+            let _ = el.set_pointer_capture(ev.pointer_id());
+        }
+        let mask = ui
+            .selected
+            .get_untracked()
+            .and_then(|i| settings.with_untracked(|s| s.masks.get(i).copied()));
+        drag.set_value(Some((handle, mask)));
+    };
+    let on_move = move |ev: web_sys::PointerEvent| {
+        let Some((handle, Some(start))) = drag.get_value() else {
+            return;
+        };
+        let Some(i) = ui.selected.get_untracked() else {
+            return;
+        };
+        let Some(p) = to_photo(&ev) else { return };
+        ev.stop_propagation();
+        let (pu, pv) = (p[0] as f32, p[1] as f32);
+        let (w, h) = photo.get_untracked();
+        let long = long() as f32;
+        let mut m = start;
+        match (handle, &mut m.shape) {
+            (Handle::New(_), MaskShape::Linear { end, .. })
+            | (Handle::LinearEnd, MaskShape::Linear { end, .. }) => {
+                *end = [pu, pv];
+            }
+            (Handle::LinearStart, MaskShape::Linear { start, .. }) => *start = [pu, pv],
+            (Handle::New(a), MaskShape::Radial { radius, .. }) => {
+                let (dx, dy) = ((pu - a[0] as f32) * w as f32, (pv - a[1] as f32) * h as f32);
+                let r = ((dx * dx + dy * dy).sqrt() / long).max(0.01);
+                *radius = [r, r];
+            }
+            (Handle::Move(a), shape) => {
+                let (du, dv) = (pu - a[0] as f32, pv - a[1] as f32);
+                match shape {
+                    MaskShape::Linear { start, end } => {
+                        *start = [start[0] + du, start[1] + dv];
+                        *end = [end[0] + du, end[1] + dv];
+                    }
+                    MaskShape::Radial { center, .. } => {
+                        *center = [center[0] + du, center[1] + dv];
+                    }
+                }
+            }
+            (
+                Handle::RadialX | Handle::RadialY,
+                MaskShape::Radial {
+                    center,
+                    radius,
+                    angle,
+                    ..
+                },
+            ) => {
+                // Distance along the ellipse's own axis.
+                let (dx, dy) = ((pu - center[0]) * w as f32, (pv - center[1]) * h as f32);
+                let (s, c) = angle.to_radians().sin_cos();
+                let (u, v) = (dx * c + dy * s, -dx * s + dy * c);
+                if handle == Handle::RadialX {
+                    radius[0] = (u.abs() / long).max(0.01);
+                } else {
+                    radius[1] = (v.abs() / long).max(0.01);
+                }
+            }
+            _ => {}
+        }
+        last_label.set("Mask".into());
+        set_mask(i, m);
+    };
+    let on_up = move |ev: web_sys::PointerEvent| {
+        if drag.get_value().is_none() {
+            return;
+        }
+        ev.stop_propagation();
+        drag.set_value(None);
+        ui.drawing.set(None);
+    };
+
+    // The selected mask's outline and handles, in box pixels.
+    let shapes = move || {
+        let i = ui.selected.get()?;
+        let m = settings.with(|s| s.masks.get(i).copied())?;
+        let (w, h) = photo.get();
+        let k = framing.get().k;
+        let angle = crop.get().angle as f64;
+        Some(match m.shape {
+            MaskShape::Linear { start, end } => {
+                let a = screen(start[0] as f64, start[1] as f64);
+                let b = screen(end[0] as f64, end[1] as f64);
+                let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                let (nx, ny) = (-dy / len * 3000.0, dx / len * 3000.0);
+                let line = |p: (f64, f64), class: &'static str| {
+                    view! {
+                        <line class=class x1=p.0 - nx y1=p.1 - ny x2=p.0 + nx y2=p.1 + ny />
+                    }
+                };
+                view! {
+                    {line(a, "mask-line")}
+                    {line(mid, "mask-line faint")}
+                    {line(b, "mask-line")}
+                    <line class="mask-axis" x1=a.0 y1=a.1 x2=b.0 y2=b.1 />
+                    <circle class="mask-handle" data-handle="start" cx=a.0 cy=a.1 r="7" />
+                    <circle class="mask-handle end" data-handle="end" cx=b.0 cy=b.1 r="6" />
+                    <circle class="mask-handle pin" data-handle="move" cx=mid.0 cy=mid.1 r="6" />
+                }
+                .into_any()
+            }
+            MaskShape::Radial {
+                center,
+                radius,
+                angle: a,
+                feather,
+            } => {
+                let c = screen(center[0] as f64, center[1] as f64);
+                let long = w.max(h);
+                let (rx, ry) = (radius[0] as f64 * long * k, radius[1] as f64 * long * k);
+                let rot = a as f64 + angle;
+                let (s, co) = rot.to_radians().sin_cos();
+                let hx = (c.0 + rx * co, c.1 + rx * s);
+                let hy = (c.0 - ry * s, c.1 + ry * co);
+                let inner = 1.0 - feather as f64;
+                view! {
+                    <ellipse class="mask-line" cx=c.0 cy=c.1 rx=rx ry=ry
+                        transform=format!("rotate({rot} {} {})", c.0, c.1) />
+                    <ellipse class="mask-line faint" cx=c.0 cy=c.1 rx=rx * inner ry=ry * inner
+                        transform=format!("rotate({rot} {} {})", c.0, c.1) />
+                    <circle class="mask-handle pin" data-handle="move" cx=c.0 cy=c.1 r="7" />
+                    <circle class="mask-handle" data-handle="rx" cx=hx.0 cy=hx.1 r="6" />
+                    <circle class="mask-handle" data-handle="ry" cx=hy.0 cy=hy.1 r="6" />
+                }
+                .into_any()
+            }
+        })
+    };
+
+    view! {
+        <div class="mask-layer" node_ref=root
+            class:drawing=move || ui.drawing.get().is_some()
+            on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
+            on:click=|ev| ev.stop_propagation()>
+            <svg class="mask-svg">{shapes}</svg>
+        </div>
+    }
+}
+
+/// The panel section: add, select, adjust and delete masks.
+#[component]
+pub fn MasksPanel(
+    ui: MaskUi,
+    settings: RwSignal<DevelopSettings>,
+    last_label: RwSignal<String>,
+) -> impl IntoView {
+    let count = move || settings.with(|s| s.masks.len());
+    let start = move |kind: Drawing| {
+        ui.drawing.set(Some(kind));
+        ui.selected.set(None);
+    };
+    let selected_mask = move || {
+        let i = ui.selected.get()?;
+        settings.with(|s| s.masks.get(i).copied()).map(|m| (i, m))
+    };
+    let update = move |label: &str, f: &dyn Fn(&mut Mask)| {
+        let Some(i) = ui.selected.get_untracked() else {
+            return;
+        };
+        last_label.set(label.to_owned());
+        settings.update(|s| {
+            if let Some(m) = s.masks.get_mut(i) {
+                f(m);
+            }
+        });
+    };
+    let slider = move |label: &'static str,
+                       min: f32,
+                       max: f32,
+                       step: f32,
+                       get: fn(&Mask) -> f32,
+                       set: fn(&mut Mask, f32)| {
+        view! {
+            <div class="dev-slider">
+                <label title="Double-click to reset"
+                    on:dblclick=move |_| update(&format!("Mask {label}"), &|m| set(m, 0.0))>
+                    <span>{label}</span>
+                    <span class="value">{move || selected_mask().map(|(_, m)| {
+                        let v = get(&m);
+                        if step < 1.0 { format!("{v:+.2}") } else if v.abs() < 0.5 { "0".into() } else { format!("{v:+.0}") }
+                    })}</span>
+                </label>
+                <input type="range" min=min max=max step=step
+                    prop:value=move || selected_mask().map(|(_, m)| get(&m)).unwrap_or(0.0).to_string()
+                    on:input=move |ev| {
+                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                            update(&format!("Mask {label}"), &|m| set(m, v));
+                        }
+                    } />
+            </div>
+        }
+    };
+    view! {
+        <details class="dev-section" open=move || { count() > 0 }>
+            <summary>
+                "Masks"
+                <span class="mini-group">
+                    <button class="mini" title="Draw a linear gradient: drag across the photo"
+                        disabled=move || { count() >= MAX_MASKS }
+                        class:on=move || ui.drawing.get() == Some(Drawing::Linear)
+                        on:click=move |ev| { ev.prevent_default(); start(Drawing::Linear) }>"+ Linear"</button>
+                    <button class="mini" title="Draw a radial mask: drag out from the center"
+                        disabled=move || { count() >= MAX_MASKS }
+                        class:on=move || ui.drawing.get() == Some(Drawing::Radial)
+                        on:click=move |ev| { ev.prevent_default(); start(Drawing::Radial) }>"+ Radial"</button>
+                </span>
+            </summary>
+            <Show when=move || ui.drawing.get().is_some()>
+                <p class="dev-hint">{move || match ui.drawing.get() {
+                    Some(Drawing::Linear) => "Drag across the photo: full effect where you start, none where you let go.",
+                    _ => "Drag out from the center of the area.",
+                }}</p>
+            </Show>
+            <ul class="dev-list">
+                {move || settings.with(|s| s.masks.clone()).into_iter().enumerate().map(|(i, m)| view! {
+                    <li class:current=move || ui.selected.get() == Some(i)>
+                        <button class="dev-item"
+                            on:click=move |_| ui.selected.update(|sel| *sel = if *sel == Some(i) { None } else { Some(i) })>
+                            <span>{mask_name(&m, i)}</span>
+                        </button>
+                        <button class="dev-x" title="Delete mask"
+                            on:click=move |_| {
+                                last_label.set("Delete mask".into());
+                                ui.selected.set(None);
+                                settings.update(|s| { if i < s.masks.len() { s.masks.remove(i); } });
+                            }>"×"</button>
+                    </li>
+                }).collect_view()}
+            </ul>
+            <Show when=move || selected_mask().is_some()>
+                {slider("Exposure", -4.0, 4.0, 0.05, |m| m.adjust.exposure, |m, v| m.adjust.exposure = v)}
+                {slider("Contrast", -100.0, 100.0, 1.0, |m| m.adjust.contrast, |m, v| m.adjust.contrast = v)}
+                {slider("Temperature", -100.0, 100.0, 1.0, |m| m.adjust.temperature, |m, v| m.adjust.temperature = v)}
+                {slider("Tint", -100.0, 100.0, 1.0, |m| m.adjust.tint, |m, v| m.adjust.tint = v)}
+                {slider("Saturation", -100.0, 100.0, 1.0, |m| m.adjust.saturation, |m, v| m.adjust.saturation = v)}
+                <Show when=move || matches!(selected_mask(), Some((_, Mask { shape: MaskShape::Radial { .. }, .. })))>
+                    {slider("Feather", 0.0, 100.0, 1.0,
+                        |m| match m.shape { MaskShape::Radial { feather, .. } => feather * 100.0, _ => 0.0 },
+                        |m, v| if let MaskShape::Radial { feather, .. } = &mut m.shape { *feather = (v / 100.0).max(0.01) })}
+                    {slider("Angle", -90.0, 90.0, 1.0,
+                        |m| match m.shape { MaskShape::Radial { angle, .. } => angle, _ => 0.0 },
+                        |m, v| if let MaskShape::Radial { angle, .. } = &mut m.shape { *angle = v })}
+                </Show>
+                <label class="dev-check">
+                    <input type="checkbox"
+                        prop:checked=move || selected_mask().is_some_and(|(_, m)| m.invert)
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            update("Invert mask", &|m| m.invert = on);
+                        } />
+                    <span>"Invert"</span>
+                </label>
+                <div class="develop-actions">
+                    <button on:click=move |_| ui.selected.set(None)>"Done"</button>
+                </div>
+            </Show>
+        </details>
+    }
+}

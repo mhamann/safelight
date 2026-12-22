@@ -27,6 +27,7 @@ use crate::crop_view::{self, CropOverlay, Framing};
 use crate::develop_panels::{GroupForm, HistoryPanel, PhotoHistory, PresetsPanel, load_history};
 use crate::gpu::{self, CanvasRenderer};
 use crate::histogram_view::HistogramView;
+use crate::masks_view::{MaskOverlay, MaskUi, MasksPanel};
 use crate::state::App;
 use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
@@ -217,6 +218,13 @@ pub fn DevelopView(app: App) -> impl IntoView {
     // Crop tool: the crop being dragged (committed to `settings` on release) and the
     // aspect ratio it's locked to (width / height in pixels).
     let crop_draft = RwSignal::new(None::<Crop>);
+    let mask_ui = MaskUi::new();
+    // A different photo: nothing selected or being drawn.
+    Effect::new(move |_| {
+        photo.track();
+        mask_ui.selected.set(None);
+        mask_ui.drawing.set(None);
+    });
     let aspect = RwSignal::new(None::<f64>);
     let image_ref = NodeRef::<leptos::html::Div>::new();
     let box_size = crate::util::observe_size(image_ref);
@@ -613,7 +621,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
 
     // Click the photo to see that spot at 100%.
     let zoom_at = move |ev: web_sys::MouseEvent| {
-        if zoom.get_untracked().is_some() || app.crop_mode.get_untracked() {
+        if zoom.get_untracked().is_some() || app.crop_mode.get_untracked() || mask_ui.active() {
             return; // the zoom view and the crop tool handle their own clicks
         }
         let Some(el) = ev
@@ -842,6 +850,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         }}
                     </div>
                 </div>
+                <Show when=move || (mask_ui.selected.get().is_some() || mask_ui.drawing.get().is_some())
+                    && !app.crop_mode.get() && zoom.with(Option::is_none) && info.with(Option::is_some)>
+                    <MaskOverlay ui=mask_ui settings=settings last_label=last_label
+                        framing=framing photo=photo_size crop=shown_crop />
+                </Show>
                 <Show when=move || app.crop_mode.get() && info.with(Option::is_some)>
                     <CropOverlay crop=shown_crop framing=framing photo=photo_size
                         aspect=Signal::derive(move || aspect.get())
@@ -995,6 +1008,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
 
+                <MasksPanel ui=mask_ui settings=settings last_label=last_label />
                 <details class="dev-section">
                     <summary>"Curve"</summary>
                     <crate::adjust_panels::CurveEditor settings=settings last_label=last_label />

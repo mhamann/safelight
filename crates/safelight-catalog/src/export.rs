@@ -108,11 +108,12 @@ impl Catalog {
             } else {
                 // Edited JPEG/PNG/...: develop from linear sRGB like a raw.
                 let rgb = decoded.to_rgb8();
+                // The orientation it'll be shown in (masks are drawn on that).
                 let scene = safelight_pipeline::SceneImage::from_srgb8(
                     rgb.width() as usize,
                     rgb.height() as usize,
                     rgb.as_raw(),
-                    1,
+                    meta.orientation.unwrap_or(1),
                 );
                 match opts.format {
                     ExportFormat::Jpeg => DynamicImage::ImageRgb8(render_srgb8(&scene, &develop)),

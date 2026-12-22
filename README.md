@@ -56,7 +56,7 @@ panel has a live histogram, presets, sync to the selection, snapshots and histor
 are cached next to the catalog (`catalog.proxies/`, 4 GB by default;
 `safelight serve --proxy-cache-mb N`).
 
-Lens corrections use Adobe's installed lens profiles. Pick Profile → Adobe Standard for Lightroom-like color (from the DNG or Adobe's installed profiles). Crop & straighten with `R`; Auto buttons set white balance and tone; Detail sharpens and reduces noise (judge it at 100%); Curve and Color mixer work like Lightroom's. Highlights and Shadows act locally (process version 2): bright skies come down and
+Lens corrections use Adobe's installed lens profiles. Pick Profile → Adobe Standard for Lightroom-like color (from the DNG or Adobe's installed profiles). Crop & straighten with `R`; Auto buttons set white balance and tone; Detail sharpens and reduces noise (judge it at 100%); Curve and Color mixer work like Lightroom's; Masks add linear and radial local adjustments. Highlights and Shadows act locally (process version 2): bright skies come down and
 shadows open up without flattening their detail. Edits made before this keep the
 older global curves until you click "Update to v2".
 

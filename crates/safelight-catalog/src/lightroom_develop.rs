@@ -506,6 +506,7 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
             "Texture",
         ]),
         lens: has("LensProfileEnable"),
+        masks: false,
         curve: any(&[
             "ToneCurvePV2012",
             "ToneCurvePV2012Red",
