@@ -411,3 +411,6 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
   flex: 1; background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; color: var(--text);
 }
 .develop-panel .mini.on { border-color: var(--accent); color: var(--accent); }
+
+.mini-group { display: flex; gap: 4px; }
+.develop-panel .mini:disabled { opacity: 0.5; }

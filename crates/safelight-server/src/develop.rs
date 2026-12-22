@@ -199,6 +199,30 @@ impl AppState {
         Ok(full)
     }
 
+    /// Auto white balance and/or tone for a photo, from its cached 1280 px scene.
+    pub(crate) async fn auto(
+        self: &Arc<Self>,
+        id: PhotoId,
+        settings: DevelopSettings,
+        white_balance: bool,
+        tone: bool,
+    ) -> Result<Response, String> {
+        let scenes = self.scenes(id).await?;
+        let settings = tokio::task::spawn_blocking(move || {
+            let mut s = settings;
+            if white_balance {
+                s.white_balance = safelight_pipeline::auto::auto_white_balance(&scenes.small);
+            }
+            if tone {
+                s = safelight_pipeline::auto::auto_tone(&scenes.small, &s);
+            }
+            s
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(Response::AutoSettings { id, settings })
+    }
+
     pub(crate) async fn get_develop(self: &Arc<Self>, id: PhotoId) -> Result<Response, String> {
         let settings = self.read(move |c| c.develop_settings(id)).await?;
         let summary = self.read(move |c| c.photo(id)).await?.summary;

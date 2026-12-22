@@ -611,6 +611,42 @@ pub fn DevelopView(app: App) -> impl IntoView {
         }
     };
 
+    // Auto white balance / tone: computed by the server from the photo, applied as an
+    // ordinary edit (undoable, saved like any slider move).
+    let auto_busy = RwSignal::new(false);
+    let run_auto = move |white_balance: bool, tone: bool| {
+        let Some(id) = info.with_untracked(|i| i.as_ref().map(|d| d.id)) else {
+            return;
+        };
+        auto_busy.set(true);
+        let req = Request::Auto {
+            id,
+            settings: settings.get_untracked(),
+            white_balance,
+            tone,
+        };
+        leptos::task::spawn_local(async move {
+            let result = api::request(req).await;
+            let _ = auto_busy.try_set(false);
+            if let Ok(Response::AutoSettings {
+                id: got,
+                settings: s,
+            }) = result
+                && photo.try_get_untracked().flatten() == Some(got)
+            {
+                last_label.set(
+                    if tone {
+                        "Auto tone"
+                    } else {
+                        "Auto white balance"
+                    }
+                    .into(),
+                );
+                settings.set(s);
+            }
+        });
+    };
+
     // Crop tool actions.
     let crop_base = StoredValue::new(None::<Crop>);
     let set_crop = move |label: &str, crop: Crop| {
@@ -847,11 +883,16 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     </div>
                 </Show>
                 <h3>"White balance"
+                    <span class="mini-group">
+                    <button class="mini" title="Estimate the light from the photo"
+                        disabled=move || auto_busy.get()
+                        on:click=move |_| run_auto(true, false)>"Auto"</button>
                     <button class="mini" title="Use the camera's white balance"
                         on:click=move |_| {
                             last_label.set("White balance: as shot".into());
                             settings.update(|s| s.white_balance = WhiteBalance::AsShot);
                         }>"As shot"</button>
+                    </span>
                 </h3>
                 <div class="dev-slider">
                     <label>
@@ -881,6 +922,10 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 </div>
 
                 <h3>"Tone"
+                    <span class="mini-group">
+                    <button class="mini" title="Set exposure, highlights, shadows, whites and blacks for this photo"
+                        disabled=move || auto_busy.get()
+                        on:click=move |_| run_auto(false, true)>"Auto"</button>
                     <Show when=move || settings.with(|s| s.process < CURRENT_PROCESS)>
                         <button class="mini" title="This edit uses process version 1, where Highlights and Shadows bend the global tone curve. Version 2 adjusts them by neighborhood brightness, recovering skies and opening shadows without flattening detail. Updating may change how this photo looks."
                             on:click=move |_| {
@@ -888,6 +933,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                                 settings.update(|s| s.process = CURRENT_PROCESS);
                             }>"Update to v2"</button>
                     </Show>
+                    </span>
                 </h3>
                 {slider("Exposure", -5.0, 5.0, 0.05, |s| s.exposure, |s, v| s.exposure = v, |v| format!("{v:+.2}"))}
                 {slider("Contrast", -100.0, 100.0, 1.0, |s| s.contrast, |s, v| s.contrast = v, signed)}

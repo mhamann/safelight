@@ -349,6 +349,33 @@ async fn regions_render_at_full_resolution() {
     };
     assert_eq!((info.full_width, info.full_height), (96, 64));
 
+    // Auto suggests settings (nothing saved): tone changes, other settings stay.
+    let base = DevelopSettings {
+        vibrance: 25.0,
+        ..DevelopSettings::default()
+    };
+    send(
+        &mut ws,
+        3,
+        Request::Auto {
+            id,
+            settings: base.clone(),
+            white_balance: true,
+            tone: true,
+        },
+    )
+    .await;
+    let Response::AutoSettings { id: got, settings } = response(&mut ws, 3).await else {
+        panic!("expected AutoSettings")
+    };
+    assert_eq!(got, id);
+    assert_eq!(settings.vibrance, 25.0);
+    assert!(matches!(
+        settings.white_balance,
+        safelight_pipeline::WhiteBalance::Temperature { .. }
+    ));
+    assert_ne!(settings, base);
+
     let settings = DevelopSettings::default();
     let (status, jpeg) = get_bytes(
         addr,

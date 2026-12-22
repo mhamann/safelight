@@ -320,6 +320,27 @@ corrections (lensfun).
 - Not yet: the 100% zoom view shows the uncropped, unrotated photo; the histogram
       covers the whole photo, not just the crop; no straighten-by-drawing-a-line tool.
 
+### Slice B: auto tone & auto white balance ✅
+
+- [x] Auto tone (`pipeline::auto`) searches the pipeline instead of modelling it. On
+      a 256 px copy rendered with the real pipeline, local tone included, it bisects
+      each control in turn. Exposure puts the median at 0.42, but at most a stop past
+      where the bright subjects (97th percentile) reach 0.92, so low-key photos stay
+      low-key. Highlights brings the brights back to 0.92, and anything clipping.
+      Shadows lifts the 5th percentile to 0.08 (≤ 60). Whites reach toward 0.94
+      without clipping. Blacks set the 0.5th percentile at 0.03 (≥ −30). Pixels blown
+      at the sensor are ignored: no setting changes them. About 20–50 ms on the
+      server's cached 1280 px scene.
+- [x] Auto white balance: refine from the camera's as-shot toward pixels that are
+      gray under the current estimate (chroma < 0.12), falling back to gray world when
+      under 2% are. Not weighted by brightness: a pale blue shirt otherwise warms the
+      whole photo (one sample went to 13,100 K). Guards: tint within ±20 and
+      temperature within ±110 mireds of the camera's. On the 11 sample raws it fixes a
+      yellow tungsten cast (5,050 K → 3,400 K) and otherwise stays near as-shot.
+- [x] `Request::Auto { id, settings, white_balance, tone }` returns
+      `AutoSettings`; nothing is saved until the edit is (undoable like any edit).
+      "Auto" buttons on the White balance and Tone headers. Protocol v7.
+
 ## Stage 6: Advanced
 
 - Brush/gradient masks, AI subject/sky masks (ONNX via `ort`), HDR merge, panorama, AI denoise.

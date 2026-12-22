@@ -388,6 +388,12 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 .await
         }
         Request::GetDevelop { id } => state.get_develop(id).await,
+        Request::Auto {
+            id,
+            settings,
+            white_balance,
+            tone,
+        } => state.auto(id, settings, white_balance, tone).await,
         Request::SetDevelop {
             ids,
             settings,
