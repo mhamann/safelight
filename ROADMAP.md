@@ -293,8 +293,32 @@ Remaining for Stage 3:
 
 ## Stage 5: Develop v2
 
-- Auto tone, crop/straighten, sharpening & noise reduction, lens corrections (lensfun),
-  DCP camera profiles, Lightroom preset (`.xmp`) import, map Lightroom develop settings.
+Slices, in order: crop & straighten → auto tone → sharpening & noise reduction →
+Lightroom develop settings & preset (`.xmp`) import → DCP camera profiles → lens
+corrections (lensfun).
+
+### Slice A: crop & straighten ✅
+
+- [x] `DevelopSettings.crop` (`pipeline::geometry::Crop`): edges in the rotated frame
+      as fractions of the upright photo, plus a straighten angle (±45°). Applied after
+      develop and EXIF orientation, bilinear, 8- or 16-bit: previews (developed at
+      `edge / coverage` so a crop still fills them), exports and `/render`. The look
+      never depends on the framing. `constrained()` keeps the corners on the photo:
+      it slides the crop back first and shrinks it only if it still doesn't fit.
+- [x] Develop never re-renders for crop edits. The image is always the whole render,
+      placed by `crop_view::Framing` (rotated about its center, clipped to the crop),
+      so GPU and server paths both just work. The crop tool (`R`, or Crop → Edit) shows
+      the whole photo under a dimmed crop box: 8 handles, drag inside to move,
+      rule-of-thirds guides, Straighten slider (keeps the hand-set crop as its base,
+      so returning to 0° restores it), aspect presets (Free, Original, 1:1, 4:5, 5:7,
+      2:3, 16:9; they follow the crop's orientation), Reset; `Esc`/`R`/Done to finish.
+      Click-to-zoom maps through the framing. "Crop & straighten" is a Sync/preset
+      group, off by default. Protocol v6.
+- [x] Headless Chrome: handle drag, move, 4° straighten (no blank corners), framing
+      aspect = crop aspect (0.379), click-to-zoom on the cropped view, filmstrip
+      thumbnail re-rendered cropped (341×512 → 194×512).
+- Not yet: the 100% zoom view shows the uncropped, unrotated photo; the histogram
+      covers the whole photo, not just the crop; no straighten-by-drawing-a-line tool.
 
 ## Stage 6: Advanced
 

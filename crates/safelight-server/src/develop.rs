@@ -390,6 +390,7 @@ pub async fn render(
         };
         let img =
             safelight_decode::apply_orientation(DynamicImage::ImageRgb8(rgb), scenes.orientation);
+        let img = safelight_pipeline::geometry::apply_crop_dynamic(img, &settings.crop);
         let mut out = Vec::with_capacity(512 * 1024);
         JpegEncoder::new_with_quality(&mut out, 88)
             .encode_image(&img.to_rgb8())

@@ -436,6 +436,8 @@ pub(crate) fn make_previews(
     let mut preview = probe.preview;
     let want = opts.preview_edges.iter().copied().max().unwrap_or(0);
     let edited = !settings.is_default();
+    // Develop enough pixels that a crop still fills the largest preview.
+    let develop_edge = (want as f32 / settings.crop.coverage()).round() as usize;
     // Already-rendered images (JPEG...) with an edit: develop them from linear sRGB.
     if edited
         && !kind.is_raw()
@@ -448,7 +450,7 @@ pub(crate) fn make_previews(
             rgb.as_raw(),
             1,
         )
-        .downscale(want as usize);
+        .downscale(develop_edge);
         preview = Some(image::DynamicImage::ImageRgb8(
             safelight_pipeline::render_srgb8(&scene, settings),
         ));
@@ -468,7 +470,7 @@ pub(crate) fn make_previews(
         {
             Ok(scene) => {
                 // Shrink in linear light first: develop only the pixels we'll keep.
-                let scene = scene.downscale(want as usize);
+                let scene = scene.downscale(develop_edge);
                 let rgb = safelight_pipeline::render_srgb8(&scene, settings);
                 preview = Some(image::DynamicImage::ImageRgb8(rgb));
             }
@@ -476,11 +478,23 @@ pub(crate) fn make_previews(
             Err(e) => warnings.push(format!("raw develop: {e}")),
         }
     }
+    // Crop applies to the upright photo: orient it here, then crop.
+    let mut orientation = probe.metadata.orientation;
+    if !settings.crop.is_identity()
+        && let Some(img) = preview.take()
+    {
+        let upright = safelight_decode::apply_orientation(img, orientation);
+        preview = Some(safelight_pipeline::geometry::apply_crop_dynamic(
+            upright,
+            &settings.crop,
+        ));
+        orientation = None;
+    }
     let (previews, preview_edge) = match &preview {
         Some(img) => {
             match safelight_decode::render_jpegs(
                 img,
-                probe.metadata.orientation,
+                orientation,
                 &opts.preview_edges,
                 opts.jpeg_quality,
             ) {

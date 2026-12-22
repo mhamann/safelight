@@ -42,6 +42,44 @@ pub fn base_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// The element's client size (CSS px), kept current with a `ResizeObserver`.
+pub fn observe_size<E>(node: leptos::prelude::NodeRef<E>) -> leptos::prelude::RwSignal<(f64, f64)>
+where
+    E: leptos::html::ElementType,
+    E::Output: JsCast + Clone + 'static,
+{
+    use leptos::prelude::*;
+    let size = RwSignal::new((0.0, 0.0));
+    type Observer = (web_sys::ResizeObserver, Closure<dyn FnMut()>);
+    let observer = StoredValue::new_local(None::<Observer>);
+    let disconnect = move || {
+        if let Some((ro, _)) = observer.try_update_value(Option::take).flatten() {
+            ro.disconnect();
+        }
+    };
+    Effect::new(move |_| {
+        let Some(el) = node.get() else { return };
+        let Ok(el) = el.dyn_into::<web_sys::Element>() else {
+            return;
+        };
+        disconnect();
+        let measure = {
+            let el = el.clone();
+            move || {
+                let _ = size.try_set((el.client_width() as f64, el.client_height() as f64));
+            }
+        };
+        measure();
+        let cb = Closure::<dyn FnMut()>::new(measure);
+        if let Ok(ro) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
+            ro.observe(&el);
+            observer.set_value(Some((ro, cb)));
+        }
+    });
+    on_cleanup(disconnect);
+    size
+}
+
 /// The cells of a virtualized list worth rendering: those overlapping the viewport
 /// (`offset`..`offset + extent`, in pixels along the scroll axis, after any leading
 /// padding) plus `overscan` on each side. Returns a half-open range of cell indices,

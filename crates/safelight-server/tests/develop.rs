@@ -370,6 +370,29 @@ async fn regions_render_at_full_resolution() {
         "{p:?}"
     );
 
+    // A crop applies to the upright photo after develop: the left half of 96×64.
+    let cropped = DevelopSettings {
+        crop: safelight_pipeline::Crop {
+            left: 0.5,
+            ..safelight_pipeline::Crop::FULL
+        },
+        ..DevelopSettings::default()
+    };
+    let (status, jpeg) = get_bytes(
+        addr,
+        &safelight_protocol::render_url(id, 2560, Some(&cropped)),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (48, 64));
+    let g = img.get_pixel(2, 2).0[1] as i32;
+    assert!(
+        (g - 50).abs() <= 8,
+        "right half: (2, 2) is source x 50, got green {g}"
+    );
+
     // The same region as a proxy tile, for zooming on the GPU: same pixels, linear.
     let (status, tile) = get_bytes(
         addr,

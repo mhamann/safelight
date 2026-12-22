@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod crop_view;
 mod develop_panels;
 mod develop_view;
 mod filmstrip;
@@ -250,7 +251,7 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     <button class="signout" title="Sign out" on:click=sign_out>
                         {username.clone()} " · Sign out"
                     </button>
-                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E/D views · F6 filmstrip · \\ before/after"</span>
+                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E/D views · R crop · F6 filmstrip · \\ before/after"</span>
                 </footer>
             </main>
             <Show when=move || app.view.get() != View::Develop>
@@ -343,6 +344,12 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
         "KeyD" => app.view.set(View::Develop),
         "KeyZ" if app.view.get_untracked() == View::Develop => {
             app.send_develop_command(state::DevelopCommand::ToggleZoom)
+        }
+        "KeyR" if app.view.get_untracked() == View::Develop => {
+            app.send_develop_command(state::DevelopCommand::ToggleCrop)
+        }
+        "Escape" if app.crop_mode.get_untracked() => {
+            app.send_develop_command(state::DevelopCommand::ToggleCrop)
         }
         "Backslash" => app.before.update(|b| *b = !*b),
         "Space" => app.view.update(|v| {

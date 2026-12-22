@@ -119,6 +119,7 @@ impl Catalog {
             }
         };
         img = safelight_decode::apply_orientation(img, meta.orientation);
+        img = safelight_pipeline::geometry::apply_crop_dynamic(img, &develop.crop);
         if let Some(edge) = opts.max_edge {
             img = safelight_decode::resize_to_fit(img, edge).map_err(|e| invalid(e.to_string()))?;
         }

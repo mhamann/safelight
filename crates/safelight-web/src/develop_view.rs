@@ -23,6 +23,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::api;
+use crate::crop_view::{self, CropOverlay, Framing};
 use crate::develop_panels::{GroupForm, HistoryPanel, PhotoHistory, PresetsPanel, load_history};
 use crate::gpu::{self, CanvasRenderer};
 use crate::histogram_view::HistogramView;
@@ -30,6 +31,7 @@ use crate::state::App;
 use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
 use safelight_pipeline::CURRENT_PROCESS;
+use safelight_pipeline::Crop;
 use safelight_pipeline::histogram::Histogram;
 use safelight_protocol::{PresetInfo, SettingGroups};
 
@@ -40,6 +42,8 @@ const SAVE_MS: i32 = 700;
 const MIN_KELVIN: f32 = 2000.0;
 const MAX_KELVIN: f32 = 12000.0;
 const RENDERER_KEY: &str = "safelight.renderer";
+/// Padding around the photo in the image box (CSS px).
+const IMAGE_PAD: f64 = 16.0;
 
 /// Which renderer draws the image.
 #[derive(Debug, Clone, PartialEq)]
@@ -198,13 +202,24 @@ pub fn DevelopView(app: App) -> impl IntoView {
     let syncing = RwSignal::new(false);
     // 100% zoom: center of the view (fractions of the photo).
     let zoom = RwSignal::new(None::<(f64, f64)>);
+    // What the image shows: the edit (or the default look for "before"), always
+    // uncropped: the crop is shown by framing the image (see `crop_view`), so editing it
+    // never re-renders.
     let render_settings = Memo::new(move |_| {
-        if app.before.get() {
+        let mut s = if app.before.get() {
             DevelopSettings::default()
         } else {
             settings.get()
-        }
+        };
+        s.crop = Crop::FULL;
+        s
     });
+    // Crop tool: the crop being dragged (committed to `settings` on release) and the
+    // aspect ratio it's locked to (width / height in pixels).
+    let crop_draft = RwSignal::new(None::<Crop>);
+    let aspect = RwSignal::new(None::<f64>);
+    let image_ref = NodeRef::<leptos::html::Div>::new();
+    let box_size = crate::util::observe_size(image_ref);
     let sync_status = RwSignal::new(None::<String>);
     let histogram_again = StoredValue::new_local(Rc::new(Cell::new(false)));
     let gpu_ready_for = move |id: PhotoId| {
@@ -213,13 +228,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
             .unwrap_or(false)
     };
 
-    let current_settings = move || {
-        if app.before.get_untracked() {
-            DevelopSettings::default()
-        } else {
-            settings.get_untracked()
-        }
-    };
+    let current_settings = move || render_settings.get_untracked();
 
     // Draw on the next animation frame (coalescing every change made before it).
     let draw_gpu = move || {
@@ -392,10 +401,9 @@ pub fn DevelopView(app: App) -> impl IntoView {
     };
 
     // Re-render on every change (GPU: next frame; server: small now, full size once
-    // things settle), and save once the sliders rest.
+    // things settle).
     Effect::new(move |_| {
-        settings.track();
-        app.before.track();
+        render_settings.track();
         let Some(d) = info.get() else { return };
         if gpu_ready_for(d.id) {
             draw_gpu();
@@ -409,6 +417,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 }
             });
         }
+    });
+    // Save once the sliders rest.
+    Effect::new(move |_| {
+        settings.track();
+        let Some(d) = info.get() else { return };
         pending_save.set_value(Some(d.id));
         let ticket = save_ticket.get_untracked().wrapping_add(1);
         save_ticket.set(ticket);
@@ -461,19 +474,6 @@ pub fn DevelopView(app: App) -> impl IntoView {
             settings.set(target);
         }
     };
-    Effect::new(move |prev: Option<u32>| {
-        let (n, command) = app.develop_command.get();
-        if prev.is_some_and(|p| p != n) {
-            match command {
-                DevelopCommand::Undo => undo(),
-                DevelopCommand::Redo => redo(),
-                DevelopCommand::ToggleZoom => {
-                    zoom.update(|z| *z = if z.is_some() { None } else { Some((0.5, 0.5)) })
-                }
-            }
-        }
-        n
-    });
     let can_undo = move || {
         settings.track();
         saved.track();
@@ -526,38 +526,152 @@ pub fn DevelopView(app: App) -> impl IntoView {
         });
     });
 
+    // Where the photo sits in the image box (see `crop_view`).
+    let photo_size = Signal::derive(move || {
+        info.with(|i| {
+            i.as_ref()
+                .map(|d| (d.width as f64, d.height as f64))
+                .unwrap_or((1.0, 1.0))
+        })
+    });
+    let shown_crop = Signal::derive(move || {
+        crop_draft
+            .get()
+            .unwrap_or_else(|| settings.with(|s| s.crop))
+    });
+    let framing = Signal::derive(move || {
+        let (bw, bh) = box_size.get();
+        let view = if app.crop_mode.get() {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            crop_view::edges(&shown_crop.get())
+        };
+        let mut f = Framing::fit(
+            (
+                (bw - 2.0 * IMAGE_PAD).max(1.0),
+                (bh - 2.0 * IMAGE_PAD).max(1.0),
+            ),
+            photo_size.get(),
+            view,
+        );
+        f.ox += IMAGE_PAD;
+        f.oy += IMAGE_PAD;
+        f
+    });
+    let window_style = move || {
+        let (bw, bh) = box_size.get();
+        let (l, t, w, h) = if app.crop_mode.get() {
+            (0.0, 0.0, bw, bh)
+        } else {
+            framing
+                .get()
+                .rect(photo_size.get(), crop_view::edges(&shown_crop.get()))
+        };
+        format!("left:{l}px;top:{t}px;width:{w}px;height:{h}px")
+    };
+    let frame_style = move || {
+        let f = framing.get();
+        let (w, h) = photo_size.get();
+        let (wl, wt) = if app.crop_mode.get() {
+            (0.0, 0.0)
+        } else {
+            let (l, t, _, _) = f.rect((w, h), crop_view::edges(&shown_crop.get()));
+            (l, t)
+        };
+        format!(
+            "left:{}px;top:{}px;width:{}px;height:{}px;transform:rotate({}deg)",
+            f.ox - wl,
+            f.oy - wt,
+            w * f.k,
+            h * f.k,
+            shown_crop.get().angle
+        )
+    };
+
     // Click the photo to see that spot at 100%.
     let zoom_at = move |ev: web_sys::MouseEvent| {
-        if zoom.get_untracked().is_some() {
-            return; // the zoom view handles its own clicks
+        if zoom.get_untracked().is_some() || app.crop_mode.get_untracked() {
+            return; // the zoom view and the crop tool handle their own clicks
         }
-        let Some((fw, fh)) =
-            info.with_untracked(|i| i.as_ref().map(|d| (d.width as f64, d.height as f64)))
-        else {
-            return;
-        };
         let Some(el) = ev
             .current_target()
             .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
         else {
             return;
         };
-        // The photo is drawn "contain"-fitted inside the 16 px padding.
         let r = el.get_bounding_client_rect();
-        const PAD: f64 = 16.0;
-        let (bw, bh) = (r.width() - 2.0 * PAD, r.height() - 2.0 * PAD);
-        let scale = (bw / fw).min(bh / fh);
-        let (dw, dh) = (fw * scale, fh * scale);
-        let (left, top) = (
-            r.left() + PAD + (bw - dw) / 2.0,
-            r.top() + PAD + (bh - dh) / 2.0,
+        let (u, v) = framing.get_untracked().photo_at(
+            photo_size.get_untracked(),
+            &shown_crop.get_untracked(),
+            ev.client_x() as f64 - r.left(),
+            ev.client_y() as f64 - r.top(),
         );
-        let u = (ev.client_x() as f64 - left) / dw;
-        let v = (ev.client_y() as f64 - top) / dh;
         if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
             zoom.set(Some((u, v)));
         }
     };
+
+    // Crop tool actions.
+    let crop_base = StoredValue::new(None::<Crop>);
+    let set_crop = move |label: &str, crop: Crop| {
+        crop_base.set_value(Some(crop));
+        last_label.set(label.to_owned());
+        settings.update(|s| s.crop = crop);
+    };
+    let toggle_crop = move || {
+        zoom.set(None);
+        crop_draft.set(None);
+        crop_base.set_value(None);
+        app.crop_mode.update(|m| *m = !*m);
+    };
+    on_cleanup(move || {
+        let _ = app.crop_mode.try_set(false);
+    });
+    // Straightening shrinks the crop to keep its corners on the photo; it starts from
+    // the crop as last set by hand, so going back to 0° gives that crop back.
+    let straighten = move |angle: f32| {
+        let (w, h) = photo_size.get_untracked();
+        let base = crop_base
+            .get_value()
+            .unwrap_or_else(|| settings.with_untracked(|s| s.crop));
+        crop_base.set_value(Some(base));
+        let c = Crop { angle, ..base };
+        last_label.set("Straighten".to_owned());
+        settings.update(|s| s.crop = c.constrained(w as f32, h as f32));
+    };
+    let choose_aspect = move |value: String| {
+        let (w, h) = photo_size.get_untracked();
+        let ratio = match value.as_str() {
+            "original" => Some(w / h),
+            "free" => None,
+            v => v
+                .split_once(':')
+                .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)),
+        };
+        // Follow the crop's current orientation (a portrait crop gets 4:5, not 5:4).
+        let crop = settings.with_untracked(|s| s.crop);
+        let portrait = (crop.bottom - crop.top) as f64 * h > (crop.right - crop.left) as f64 * w;
+        let ratio = ratio.map(|r| if portrait == (r > 1.0) { 1.0 / r } else { r });
+        aspect.set(ratio);
+        if let Some(r) = ratio {
+            set_crop("Crop aspect", crop_view::with_aspect(&crop, r, w, h));
+        }
+    };
+
+    Effect::new(move |prev: Option<u32>| {
+        let (n, command) = app.develop_command.get();
+        if prev.is_some_and(|p| p != n) {
+            match command {
+                DevelopCommand::Undo => undo(),
+                DevelopCommand::Redo => redo(),
+                DevelopCommand::ToggleCrop => toggle_crop(),
+                DevelopCommand::ToggleZoom => {
+                    zoom.update(|z| *z = if z.is_some() { None } else { Some((0.5, 0.5)) })
+                }
+            }
+        }
+        n
+    });
 
     let toggle_gpu = move |_| {
         let on = matches!(gpu_state.get_untracked(), Gpu::Off);
@@ -656,13 +770,28 @@ pub fn DevelopView(app: App) -> impl IntoView {
 
     view! {
         <div class="develop">
-            <div class="develop-image" class:zoomable=move || zoom.with(Option::is_none) on:click=zoom_at>
-                <canvas node_ref=canvas_ref class:hidden=move || !on_gpu()></canvas>
-                {move || {
-                    let src = shown.get();
-                    (!src.is_empty() && !on_gpu())
-                        .then(|| view! { <img src=src alt="" draggable="false" /> })
-                }}
+            <div class="develop-image" node_ref=image_ref
+                class:zoomable=move || zoom.with(Option::is_none) && !app.crop_mode.get()
+                on:click=zoom_at>
+                <div class="photo-window" style=window_style>
+                    <div class="photo-frame" style=frame_style>
+                        <canvas node_ref=canvas_ref class:hidden=move || !on_gpu()></canvas>
+                        {move || {
+                            let src = shown.get();
+                            (!src.is_empty() && !on_gpu())
+                                .then(|| view! { <img src=src alt="" draggable="false" /> })
+                        }}
+                    </div>
+                </div>
+                <Show when=move || app.crop_mode.get() && info.with(Option::is_some)>
+                    <CropOverlay crop=shown_crop framing=framing photo=photo_size
+                        aspect=Signal::derive(move || aspect.get())
+                        on_change=Callback::new(move |c| crop_draft.set(Some(c)))
+                        on_commit=Callback::new(move |c| {
+                            crop_draft.set(None);
+                            set_crop("Crop", c);
+                        }) />
+                </Show>
                 <Show when=move || zoom.with(Option::is_some)>
                     <ZoomView info=info zoom=zoom render_settings=render_settings
                         main=canvas gpu_ready=Signal::derive(on_gpu) />
@@ -679,6 +808,44 @@ pub fn DevelopView(app: App) -> impl IntoView {
             </div>
             <aside class="develop-panel">
                 <HistogramView histogram=histogram />
+                <h3>"Crop"
+                    <button class="mini" title="Crop & straighten (R)" class:on=move || app.crop_mode.get()
+                        on:click=move |_| toggle_crop()>
+                        {move || if app.crop_mode.get() { "Done" } else { "Edit" }}
+                    </button>
+                </h3>
+                <Show when=move || app.crop_mode.get()>
+                    <div class="dev-slider">
+                        <label title="Double-click to reset"
+                            on:dblclick=move |_| straighten(0.0)>
+                            <span>"Straighten"</span>
+                            <span class="value">{move || format!("{:+.1}°", shown_crop.get().angle)}</span>
+                        </label>
+                        <input type="range" min="-45" max="45" step="0.1"
+                            prop:value=move || shown_crop.get().angle.to_string()
+                            on:input=move |ev| {
+                                if let Ok(a) = event_target_value(&ev).parse::<f32>() {
+                                    straighten(a);
+                                }
+                            } />
+                    </div>
+                    <div class="crop-actions">
+                        <select title="Aspect ratio" on:change=move |ev| choose_aspect(event_target_value(&ev))>
+                            <option value="free" selected>"Free"</option>
+                            <option value="original">"Original"</option>
+                            <option value="1:1">"1 : 1"</option>
+                            <option value="5:4">"4 : 5"</option>
+                            <option value="7:5">"5 : 7"</option>
+                            <option value="3:2">"2 : 3"</option>
+                            <option value="16:9">"16 : 9"</option>
+                        </select>
+                        <button title="Back to the whole photo"
+                            on:click=move |_| {
+                                aspect.set(None);
+                                set_crop("Reset crop", Crop::FULL);
+                            }>"Reset"</button>
+                    </div>
+                </Show>
                 <h3>"White balance"
                     <button class="mini" title="Use the camera's white balance"
                         on:click=move |_| {

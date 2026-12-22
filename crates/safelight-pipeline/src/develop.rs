@@ -18,6 +18,7 @@ use image::{ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{self, Mat3};
+use crate::geometry::Crop;
 use crate::local::{self, ToneGuide};
 
 /// Demosaiced, scene-linear camera RGB. Not white-balanced, not rotated.
@@ -226,6 +227,8 @@ pub struct DevelopSettings {
     /// before the field existed read as 1 so they keep their look.
     #[serde(default = "legacy_process")]
     pub process: u32,
+    /// Crop and straighten (applied to the displayed photo after develop).
+    pub crop: Crop,
 }
 
 /// The process version new edits use.
@@ -249,6 +252,7 @@ impl Default for DevelopSettings {
             saturation: 0.0,
             highlight_mode: Highlights::Blend,
             process: CURRENT_PROCESS,
+            crop: Crop::FULL,
         }
     }
 }
@@ -283,6 +287,8 @@ pub struct SettingGroups {
     /// Vibrance, saturation.
     pub presence: bool,
     pub highlight_mode: bool,
+    /// Crop and straighten.
+    pub crop: bool,
 }
 
 impl Default for SettingGroups {
@@ -294,6 +300,7 @@ impl Default for SettingGroups {
             tone: true,
             presence: true,
             highlight_mode: true,
+            crop: false,
         }
     }
 }
@@ -305,10 +312,16 @@ impl SettingGroups {
         tone: true,
         presence: true,
         highlight_mode: true,
+        crop: true,
     };
 
     pub fn is_empty(&self) -> bool {
-        !(self.white_balance || self.exposure || self.tone || self.presence || self.highlight_mode)
+        !(self.white_balance
+            || self.exposure
+            || self.tone
+            || self.presence
+            || self.highlight_mode
+            || self.crop)
     }
 
     /// `onto` with this selection of groups taken from `from`.
@@ -334,6 +347,9 @@ impl SettingGroups {
         }
         if self.highlight_mode {
             out.highlight_mode = from.highlight_mode;
+        }
+        if self.crop {
+            out.crop = from.crop;
         }
         out
     }

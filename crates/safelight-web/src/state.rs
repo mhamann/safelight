@@ -37,6 +37,8 @@ pub enum DevelopCommand {
     Redo,
     /// 100% zoom on/off (centered).
     ToggleZoom,
+    /// Crop tool on/off.
+    ToggleCrop,
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +73,8 @@ pub struct App {
     pub presets: RwSignal<Option<Vec<safelight_protocol::PresetInfo>>>,
     /// Undo/redo requests for the Develop view (counter, so repeats register).
     pub develop_command: RwSignal<(u32, DevelopCommand)>,
+    /// Develop's crop tool is open.
+    pub crop_mode: RwSignal<bool>,
     /// Filmstrip shown under Loupe and Develop (F6; remembered in localStorage).
     pub filmstrip: RwSignal<bool>,
     /// Bumped per grid query so stale responses are dropped.
@@ -103,6 +107,7 @@ impl App {
             develop_reload: RwSignal::new(0),
             presets: RwSignal::new(None),
             develop_command: RwSignal::new((0, DevelopCommand::Undo)),
+            crop_mode: RwSignal::new(false),
             filmstrip: RwSignal::new(crate::filmstrip::remembered_open()),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),

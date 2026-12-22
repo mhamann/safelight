@@ -55,7 +55,7 @@ panel has a live histogram, presets, sync to the selection, snapshots and histor
 are cached next to the catalog (`catalog.proxies/`, 4 GB by default;
 `safelight serve --proxy-cache-mb N`).
 
-Highlights and Shadows act locally (process version 2): bright skies come down and
+Crop & straighten with `R`. Highlights and Shadows act locally (process version 2): bright skies come down and
 shadows open up without flattening their detail. Edits made before this keep the
 older global curves until you click "Update to v2".
 

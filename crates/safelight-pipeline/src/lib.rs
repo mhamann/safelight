@@ -8,6 +8,7 @@
 
 pub mod color;
 pub mod develop;
+pub mod geometry;
 pub mod histogram;
 pub mod icc;
 pub mod local;
@@ -20,4 +21,5 @@ pub use develop::{
     CURRENT_PROCESS, CameraColor, DevelopSettings, Guided, Highlights, RenderPlan, SceneImage,
     SettingGroups, WhiteBalance, plan, render_srgb8, render_srgb8_guided, render_srgb16,
 };
+pub use geometry::Crop;
 pub use local::ToneGuide;
