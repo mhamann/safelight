@@ -239,6 +239,9 @@ pub struct DevelopSettings {
     pub detail: Detail,
     /// Whose color rendering: Safelight's, or the camera's profile.
     pub profile: ProfileChoice,
+    /// Correct the lens's distortion and vignetting (from its installed profile;
+    /// applied to the sensor image before develop).
+    pub lens_correction: bool,
 }
 
 /// Color profile: how camera colors become working-space colors.
@@ -276,6 +279,7 @@ impl Default for DevelopSettings {
             crop: Crop::FULL,
             detail: Detail::default(),
             profile: ProfileChoice::Safelight,
+            lens_correction: false,
         }
     }
 }
@@ -314,6 +318,8 @@ pub struct SettingGroups {
     pub crop: bool,
     /// Sharpening and noise reduction.
     pub detail: bool,
+    /// Lens corrections.
+    pub lens: bool,
 }
 
 impl Default for SettingGroups {
@@ -327,6 +333,7 @@ impl Default for SettingGroups {
             highlight_mode: true,
             crop: false,
             detail: true,
+            lens: true,
         }
     }
 }
@@ -340,6 +347,7 @@ impl SettingGroups {
         highlight_mode: true,
         crop: true,
         detail: true,
+        lens: true,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -349,7 +357,8 @@ impl SettingGroups {
             || self.presence
             || self.highlight_mode
             || self.crop
-            || self.detail)
+            || self.detail
+            || self.lens)
     }
 
     /// `onto` with this selection of groups taken from `from`.
@@ -382,6 +391,9 @@ impl SettingGroups {
         }
         if self.detail {
             out.detail = from.detail;
+        }
+        if self.lens {
+            out.lens_correction = from.lens_correction;
         }
         out
     }
@@ -1293,6 +1305,7 @@ mod tests {
             presence: false,
             highlight_mode: false,
             detail: false,
+            lens: false,
             ..Default::default()
         };
         assert!(none.is_empty());

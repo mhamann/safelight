@@ -408,6 +408,28 @@ Lightroom preset (`.xmp`) import.
       DCP) and a synthetic profile with a 3D look table. GPU vs server in the browser:
       mean 0.9 levels. Protocol v9.
 
+### Slice F: lens corrections ✅
+
+- [x] `pipeline::lens`: reads Adobe lens profiles (`.lcp`, the 3,656 Lightroom
+      installs; Safelight doesn't ship them) and indexes them by EXIF lens name.
+      Distortion is interpolated between the nearest measured focal lengths, and
+      vignetting also picks the nearest aperture (preferring raw profiles and far
+      focus). Corrections follow Adobe's camera model: radial distortion and a radial
+      vignette gain, normalized by focal length around the optical center. They are
+      applied to the scene-linear sensor image before develop, and barrel corrections
+      zoom just enough to leave no blank edges. Raw files only (rendered files were
+      usually corrected in camera).
+- [x] `DevelopSettings.lens_correction` ("Lens corrections" checkbox naming the matched
+      profile, e.g. "Canon EF-S 18-55mm f/3.5-5.6 IS STM"; disabled without one). The
+      server keeps a lazily built corrected variant of each photo's scenes, full-res
+      zoom scene and proxy (`?lens=1`, separate cache key). The browser reloads the
+      proxy when the box changes (0.5 s), so the GPU path needs no warp. Previews and
+      exports correct too. Sync/preset group "Lens corrections". Lightroom's "Enable
+      Profile Corrections" maps onto it. Protocol v10.
+- [x] Browser: GPU vs server with corrections on, mean 1.6 levels.
+- Not yet: chromatic aberration (LCP has the model), amount sliders, manual
+      corrections, lensfun's database for lenses Adobe lacks.
+
 ## Stage 6: Advanced
 
 - Brush/gradient masks, AI subject/sky masks (ONNX via `ort`), HDR merge, panorama, AI denoise.

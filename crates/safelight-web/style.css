@@ -419,3 +419,7 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 
 .dev-profile { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 12px 16px 0; font-size: 12px; color: var(--muted); }
 .dev-profile select { flex: 1; max-width: 190px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; color: var(--text); }
+
+.dev-check { display: flex; align-items: center; gap: 8px; margin: 4px 16px 0; font-size: 12px; }
+.dev-check .value { margin-left: auto; color: var(--muted); font-size: 11px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-check input:disabled + span { opacity: 0.5; }

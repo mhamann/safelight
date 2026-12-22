@@ -423,7 +423,7 @@ async fn regions_render_at_full_resolution() {
     // The same region as a proxy tile, for zooming on the GPU: same pixels, linear.
     let (status, tile) = get_bytes(
         addr,
-        &safelight_protocol::region_proxy_url(id, (0.5, 0.25, 0.25, 0.5)),
+        &safelight_protocol::region_proxy_url(id, (0.5, 0.25, 0.25, 0.5), false),
         &cookie,
     )
     .await;

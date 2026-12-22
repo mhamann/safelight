@@ -232,6 +232,7 @@ pub fn GroupForm(
             {check("Presence (vibrance, saturation)", |g| g.presence, |g, v| g.presence = v)}
             {check("Highlight recovery mode", |g| g.highlight_mode, |g, v| g.highlight_mode = v)}
             {check("Sharpening & noise reduction", |g| g.detail, |g, v| g.detail = v)}
+            {check("Lens corrections", |g| g.lens, |g, v| g.lens = v)}
             {check("Crop & straighten", |g| g.crop, |g, v| g.crop = v)}
             <div class="group-buttons">
                 <button type="button" on:click=move |_| on_cancel.run(())>"Cancel"</button>

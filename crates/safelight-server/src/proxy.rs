@@ -74,8 +74,14 @@ impl ProxyCache {
     }
 }
 
-fn cache_key(hash: &str, orientation: u16) -> String {
-    format!("{hash}-o{orientation}-v{}", proxy::VERSION)
+fn cache_key(hash: &str, orientation: u16, lens: bool) -> String {
+    let lens = if lens { "-lens" } else { "" };
+    format!("{hash}-o{orientation}{lens}-v{}", proxy::VERSION)
+}
+
+/// `?lens=1`: the lens-corrected version.
+fn wants_lens(query: &std::collections::HashMap<String, String>) -> bool {
+    query.get("lens").is_some_and(|v| v == "1")
 }
 
 /// Mark a cached proxy as used (the LRU order is file modification time).
@@ -90,9 +96,10 @@ impl AppState {
     pub(crate) async fn proxy_bytes(
         self: &Arc<Self>,
         id: PhotoId,
+        lens: bool,
     ) -> Result<(String, Vec<u8>), String> {
         let (hash, orientation) = self.read(move |c| c.pixel_source(id)).await?;
-        let key = cache_key(&hash, orientation);
+        let key = cache_key(&hash, orientation, lens);
         let path = self.proxies.path(&key);
         if let Ok(bytes) = tokio::fs::read(&path).await {
             let p = path.clone();
@@ -107,7 +114,8 @@ impl AppState {
         let state = self.clone();
         let bytes = tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
-            let bytes = proxy::encode(&scenes.full, orientation).map_err(|e| e.to_string())?;
+            let bytes =
+                proxy::encode(scenes.pick(lens).0, orientation).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&state.proxies.dir).map_err(|e| e.to_string())?;
             let tmp = path.with_extension("tmp");
             std::fs::write(&tmp, &bytes)
@@ -133,18 +141,20 @@ pub async fn get_proxy(
     _user: AuthUser,
     State(state): State<Arc<AppState>>,
     UrlPath(id): UrlPath<PhotoId>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
 ) -> HttpResponse {
+    let lens = wants_lens(&query);
     // Cheap check first: a browser revalidating doesn't need the proxy built or read.
     if let Some(tag) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         && let Ok((hash, orientation)) = state.read(move |c| c.pixel_source(id)).await
-        && tag == format!("\"{}\"", cache_key(&hash, orientation))
+        && tag == format!("\"{}\"", cache_key(&hash, orientation, lens))
     {
         return StatusCode::NOT_MODIFIED.into_response();
     }
-    match state.proxy_bytes(id).await {
+    match state.proxy_bytes(id, lens).await {
         Ok((key, bytes)) => (
             [
                 (header::CONTENT_TYPE, CONTENT_TYPE.to_owned()),
@@ -168,6 +178,7 @@ pub async fn get_region_proxy(
     UrlPath(id): UrlPath<PhotoId>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> HttpResponse {
+    let lens = wants_lens(&query);
     let Some(region) = query.get("r").and_then(|r| crate::develop::parse_region(r)) else {
         return (StatusCode::BAD_REQUEST, "bad region").into_response();
     };
@@ -178,8 +189,9 @@ pub async fn get_region_proxy(
     };
     let bytes = tokio::task::spawn_blocking(move || {
         let started = std::time::Instant::now();
-        let source = crate::develop::region_source_rect(&full.scene, full.orientation, region)?;
-        let tile = full.scene.crop(source);
+        let scene = full.pick(lens);
+        let source = crate::develop::region_source_rect(scene, full.orientation, region)?;
+        let tile = scene.crop(source);
         let bytes =
             proxy::encode(&tile, full.orientation.unwrap_or(1)).map_err(|e| e.to_string())?;
         tracing::debug!(

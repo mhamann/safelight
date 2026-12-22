@@ -253,6 +253,7 @@ pub fn map_develop(text: &str) -> Option<MappedDevelop> {
             unsupported.push("camera profile other than Adobe Standard");
         }
     }
+    s.lens_correction = num("LensProfileEnable") == Some(1.0);
     s.vibrance = num("Vibrance").unwrap_or(0.0);
     s.saturation = num("Saturation").unwrap_or(0.0);
 
@@ -339,9 +340,13 @@ pub fn map_develop(text: &str) -> Option<MappedDevelop> {
         ),
         (
             "vignette / grain",
-            set("PostCropVignetteAmount") || set("VignetteAmount") || set("GrainAmount"),
+            set("PostCropVignetteAmount") || set("GrainAmount"),
         ),
-        ("lens corrections", num("LensProfileEnable") == Some(1.0)),
+        // Profile corrections map (see above); manual distortion/vignetting don't.
+        (
+            "manual lens corrections",
+            set("LensManualDistortionAmount") || set("VignetteAmount"),
+        ),
         ("crop", matches!(lua.get("HasCrop"), Some(Lua::Bool(true)))),
         (
             "masks",

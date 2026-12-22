@@ -266,10 +266,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
         if matches!(gpu_state.get_untracked(), Gpu::Off | Gpu::Unavailable(_)) {
             return;
         }
-        if canvas
-            .get_value()
-            .is_some_and(|r| r.borrow().photo() == Some(id))
-        {
+        let lens = settings.with_untracked(|s| s.lens_correction);
+        if canvas.get_value().is_some_and(|r| {
+            let r = r.borrow();
+            r.photo() == Some(id) && r.lens() == lens
+        }) {
             gpu_state.set(Gpu::Ready(id));
             draw_gpu();
             return;
@@ -297,7 +298,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 }
             };
             let started = now_ms();
-            let proxy = gpu::load_proxy(id).await;
+            let proxy = gpu::load_proxy(id, lens).await;
             if let Ok(p) = &proxy {
                 log(&format!(
                     "proxy {id}: {}×{} ready in {:.0} ms",
@@ -308,6 +309,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
             }
             if photo.try_get_untracked().flatten() != Some(id)
                 || gpu_state.try_get_untracked() != Some(Gpu::Loading(id))
+                || settings.try_with_untracked(|s| s.lens_correction) != Some(lens)
             {
                 return; // moved on (or turned off) meanwhile
             }
@@ -394,6 +396,18 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 load_history(id, history, photo);
             }
         });
+    });
+
+    // Lens corrections change the pixels themselves: load the matching proxy.
+    let lens_on = Memo::new(move |_| settings.with(|s| s.lens_correction));
+    Effect::new(move |prev: Option<bool>| {
+        let on = lens_on.get();
+        if prev.is_some_and(|p| p != on)
+            && let Some(id) = info.with_untracked(|i| i.as_ref().map(|d| d.id))
+        {
+            load_gpu(id);
+        }
+        on
     });
 
     let render = move |id: PhotoId, width: u32| {
@@ -978,6 +992,22 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
 
+                <h3>"Lens"</h3>
+                <label class="dev-check"
+                    title=move || info.with(|i| i.as_ref().and_then(|d| d.lens_profile.clone()))
+                        .map(|p| format!("Correct distortion and vignetting with Adobe's profile: {p}"))
+                        .unwrap_or_else(|| "No installed lens profile for this photo's lens".into())>
+                    <input type="checkbox"
+                        disabled=move || info.with(|i| i.as_ref().is_none_or(|d| d.lens_profile.is_none()))
+                        prop:checked=move || settings.with(|s| s.lens_correction)
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            last_label.set(if on { "Lens corrections on" } else { "Lens corrections off" }.into());
+                            settings.update(|s| s.lens_correction = on);
+                        } />
+                    <span>"Lens corrections"</span>
+                    <span class="value">{move || info.with(|i| i.as_ref().and_then(|d| d.lens_profile.clone())).unwrap_or_else(|| "no profile".into())}</span>
+                </label>
                 <h3>"Detail"</h3>
                 {slider("Sharpening", 0.0, 150.0, 1.0, |s| s.detail.sharpen, |s, v| s.detail.sharpen = v, |v| format!("{v:.0}"))}
                 {slider("Radius", 0.5, 3.0, 0.1, |s| s.detail.sharpen_radius,

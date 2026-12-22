@@ -14,6 +14,7 @@ pub mod develop;
 pub mod geometry;
 pub mod histogram;
 pub mod icc;
+pub mod lens;
 pub mod local;
 pub mod proxy;
 #[cfg(feature = "raw")]

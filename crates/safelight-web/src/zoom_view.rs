@@ -146,8 +146,11 @@ pub fn ZoomView(
         }
     });
 
-    // GPU: fetch the tile under the viewport whenever the view moves (latest wins).
+    // GPU: fetch the tile under the viewport whenever the view moves, or lens
+    // corrections change the pixels (latest wins).
+    let lens_on = Memo::new(move |_| render_settings.with(|s| s.lens_correction));
     Effect::new(move |_| {
+        let lens = lens_on.get();
         let Some(center) = zoom.get() else { return };
         if !use_gpu() {
             return;
@@ -190,7 +193,7 @@ pub fn ZoomView(
                 }
             };
             let started = js_sys::Date::now();
-            let loaded = gpu::load_region_proxy(id, region).await;
+            let loaded = gpu::load_region_proxy(id, region, lens).await;
             if !current() {
                 return;
             }

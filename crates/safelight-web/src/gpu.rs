@@ -109,6 +109,8 @@ pub struct Decoded {
     pub rgba_f16: Vec<u8>,
     /// For local highlights/shadows.
     pub guide: safelight_pipeline::ToneGuide,
+    /// Lens-corrected version.
+    pub lens: bool,
 }
 
 pub fn decode(id: PhotoId, bytes: &[u8]) -> Result<Decoded, String> {
@@ -119,14 +121,21 @@ pub fn decode(id: PhotoId, bytes: &[u8]) -> Result<Decoded, String> {
         info,
         rgba_f16,
         guide,
+        lens: false,
     })
 }
 
 /// Download and decode a photo's proxy: in the proxy worker when it's available (no
 /// main-thread pause, and the decode's scratch memory stays out of the app's heap),
 /// otherwise right here.
-pub async fn load_proxy(id: PhotoId) -> Result<Decoded, String> {
-    let mut decoded = load_url(id, format!("/proxy/{id}")).await?;
+pub async fn load_proxy(id: PhotoId, lens: bool) -> Result<Decoded, String> {
+    let url = if lens {
+        format!("/proxy/{id}?lens=1")
+    } else {
+        format!("/proxy/{id}")
+    };
+    let mut decoded = load_url(id, url).await?;
+    decoded.lens = lens;
     decoded.info.color.profile = fetch_profile(id).await;
     Ok(decoded)
 }
@@ -146,8 +155,9 @@ async fn fetch_profile(id: PhotoId) -> Option<std::sync::Arc<safelight_pipeline:
 pub async fn load_region_proxy(
     id: PhotoId,
     region: (f64, f64, f64, f64),
+    lens: bool,
 ) -> Result<Decoded, String> {
-    load_url(id, safelight_protocol::region_proxy_url(id, region)).await
+    load_url(id, safelight_protocol::region_proxy_url(id, region, lens)).await
 }
 
 async fn load_url(id: PhotoId, url: String) -> Result<Decoded, String> {
@@ -240,6 +250,7 @@ mod worker {
                 height: gh,
                 coeffs: g.chunks_exact(2).map(|c| [c[0], c[1]]).collect(),
             },
+            lens: false,
         })
     }
 
@@ -367,6 +378,7 @@ pub struct CanvasRenderer {
 
 struct Loaded {
     id: PhotoId,
+    lens: bool,
     info: ProxyInfo,
     /// The whole photo's tone guide (also for its zoom tiles).
     guide: safelight_pipeline::ToneGuide,
@@ -410,6 +422,11 @@ impl CanvasRenderer {
     /// zoom tile, about 0.4 for a 2560 px proxy of a 24 MP photo).
     pub fn set_detail_scale(&self, scale: f32) {
         self.detail_scale.set(scale);
+    }
+
+    /// Whether the loaded image is the lens-corrected version.
+    pub fn lens(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.lens)
     }
 
     /// The loaded photo's camera profile.
@@ -477,6 +494,7 @@ impl CanvasRenderer {
         );
         self.loaded = Some(Loaded {
             id: proxy.id,
+            lens: proxy.lens,
             info: proxy.info,
             guide,
         });

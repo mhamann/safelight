@@ -15,6 +15,7 @@ use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use safelight_core::PhotoId;
 use safelight_pipeline::SettingGroups;
+use safelight_pipeline::lens::LensModel;
 use safelight_pipeline::raw::{self, Demosaicing};
 use safelight_pipeline::{DevelopSettings, Guided, SceneImage, ToneGuide, render_srgb8_guided};
 use safelight_protocol::{DevelopInfo, Event, HistoryItem, PresetInfo, Response, SnapshotInfo};
@@ -38,12 +39,72 @@ pub struct Scenes {
     pub full_long: usize,
     /// EXIF orientation of the source (applied when encoding the render).
     pub orientation: Option<u16>,
+    /// The lens's correction, if its profile is installed (and its name).
+    pub lens: Option<LensModel>,
+    pub lens_name: Option<String>,
+    /// `full`/`small`/`guide` with the lens corrected, made on first use.
+    corrected: std::sync::OnceLock<Option<Arc<Variant>>>,
+}
+
+/// One version of a photo's scenes (plain or lens-corrected).
+pub struct Variant {
+    pub full: SceneImage,
+    pub small: SceneImage,
+    pub guide: ToneGuide,
+}
+
+impl Scenes {
+    /// `(full, small, guide)`, lens-corrected if asked and possible.
+    pub fn pick(&self, lens_correction: bool) -> (&SceneImage, &SceneImage, &ToneGuide) {
+        if lens_correction && let Some(v) = self.corrected() {
+            return (&v.full, &v.small, &v.guide);
+        }
+        (&self.full, &self.small, &self.guide)
+    }
+
+    fn corrected(&self) -> Option<&Arc<Variant>> {
+        self.corrected
+            .get_or_init(|| {
+                let model = self.lens?;
+                let full = model.correct(&self.full);
+                let small = full.clone().downscale(SMALL_EDGE);
+                let guide = ToneGuide::compute(&full);
+                Some(Arc::new(Variant { full, small, guide }))
+            })
+            .as_ref()
+    }
 }
 
 /// One photo at full resolution, for 100% zoom (a 45 MP raw is ~540 MB as f32).
 pub struct FullScene {
     pub scene: SceneImage,
     pub orientation: Option<u16>,
+    pub lens: Option<LensModel>,
+    corrected: std::sync::OnceLock<Option<SceneImage>>,
+}
+
+impl FullScene {
+    /// The scene, lens-corrected if asked and possible.
+    pub fn pick(&self, lens_correction: bool) -> &SceneImage {
+        if lens_correction
+            && let Some(c) = self
+                .corrected
+                .get_or_init(|| self.lens.map(|m| m.correct(&self.scene)))
+        {
+            return c;
+        }
+        &self.scene
+    }
+}
+
+/// The correction for a photo's lens, if Adobe's profile for it is installed.
+fn lens_for(meta: &safelight_core::PhotoMetadata) -> (Option<LensModel>, Option<String>) {
+    let Some(lens) = meta.lens.as_deref() else {
+        return (None, None);
+    };
+    let model = safelight_pipeline::lens::model_for(lens, meta.focal_length_mm, meta.aperture);
+    let name = model.and(safelight_pipeline::lens::profile_name(lens));
+    (model, name)
 }
 
 #[derive(Default)]
@@ -136,6 +197,7 @@ impl AppState {
             .ok_or_else(|| format!("photo {id}: every copy is missing"))?;
         let is_raw = detail.summary.kind.is_raw();
         let orientation = detail.metadata.orientation;
+        let metadata = detail.metadata.clone();
         let known_long = detail
             .summary
             .width
@@ -146,12 +208,21 @@ impl AppState {
             let full_long = known_long.unwrap_or(full.width.max(full.height));
             let small = full.clone().downscale(SMALL_EDGE);
             let guide = ToneGuide::compute(&full);
+            // Raw files only: rendered ones (JPEG...) were usually corrected in camera.
+            let (lens, lens_name) = if is_raw {
+                lens_for(&metadata)
+            } else {
+                (None, None)
+            };
             Ok::<_, String>(Scenes {
                 full,
                 small,
                 guide,
                 full_long,
                 orientation,
+                lens,
+                lens_name,
+                corrected: Default::default(),
             })
         })
         .await
@@ -188,6 +259,11 @@ impl AppState {
             .ok_or_else(|| format!("photo {id}: every copy is missing"))?;
         let is_raw = detail.summary.kind.is_raw();
         let orientation = detail.metadata.orientation;
+        let lens = if is_raw {
+            lens_for(&detail.metadata).0
+        } else {
+            None
+        };
         let started = std::time::Instant::now();
         let scene =
             tokio::task::spawn_blocking(move || decode_at(&path, is_raw, Demosaicing::Full))
@@ -199,7 +275,12 @@ impl AppState {
             scene.height,
             started.elapsed()
         );
-        let full = Arc::new(FullScene { scene, orientation });
+        let full = Arc::new(FullScene {
+            scene,
+            orientation,
+            lens,
+            corrected: Default::default(),
+        });
         *self
             .scene_cache
             .full
@@ -250,6 +331,7 @@ impl AppState {
             full_width: summary.width.unwrap_or(width),
             full_height: summary.height.unwrap_or(height),
             profile_name: color.profile.as_ref().map(|p| p.name.clone()),
+            lens_profile: scenes.lens_name.clone(),
         }))
     }
 
@@ -410,13 +492,10 @@ pub async fn render(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
     let jpeg = tokio::task::spawn_blocking(move || {
-        let source = if width <= SMALL_EDGE {
-            &scenes.small
-        } else {
-            &scenes.full
-        };
+        let (full, small, guide) = scenes.pick(settings.lens_correction);
+        let source = if width <= SMALL_EDGE { small } else { full };
         let long = source.width.max(source.height);
-        let guided = Some(Guided::whole(&scenes.guide));
+        let guided = Some(Guided::whole(guide));
         let rgb = if long > width {
             render_srgb8_guided(&source.clone().downscale(width), &settings, guided)
         } else {
@@ -513,7 +592,7 @@ async fn render_region(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
     let jpeg = tokio::task::spawn_blocking(move || {
-        let scene = &full.scene;
+        let scene = full.pick(settings.lens_correction);
         let source = region_source_rect(scene, full.orientation, (x, y, w, h))?;
         let (sw, sh) = (scene.width as f32, scene.height as f32);
         let rect = [
@@ -523,7 +602,7 @@ async fn render_region(
             (source.1 + source.3) as f32 / sh,
         ];
         let guided = Guided {
-            guide: &scenes.guide,
+            guide: scenes.pick(settings.lens_correction).2,
             rect,
         };
         let rgb = render_srgb8_guided(&scene.crop(source), &settings, Some(guided));

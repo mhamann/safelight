@@ -93,6 +93,10 @@ impl Catalog {
                 Demosaicing::Full
             };
             let scene = raw::decode(data, mode).map_err(|e| invalid(e.to_string()))?;
+            let scene = match crate::scan::lens_model(&develop, meta) {
+                Some(m) => m.correct(&scene),
+                None => scene,
+            };
             match opts.format {
                 ExportFormat::Jpeg => DynamicImage::ImageRgb8(render_srgb8(&scene, &develop)),
                 ExportFormat::Tiff16 => DynamicImage::ImageRgb16(render_srgb16(&scene, &develop)),

@@ -471,6 +471,10 @@ pub(crate) fn make_previews(
             Ok(scene) => {
                 // Shrink in linear light first: develop only the pixels we'll keep.
                 let scene = scene.downscale(develop_edge);
+                let scene = match lens_model(settings, &probe.metadata) {
+                    Some(m) => m.correct(&scene),
+                    None => scene,
+                };
                 let rgb = safelight_pipeline::render_srgb8(&scene, settings);
                 preview = Some(image::DynamicImage::ImageRgb8(rgb));
             }
@@ -954,6 +958,17 @@ pub(crate) fn file_for_path(conn: &Connection, path: &Path) -> Result<Option<(i6
         }
     }
     Ok(None)
+}
+
+/// The lens correction an edit asks for, if the lens's profile is installed.
+pub(crate) fn lens_model(
+    settings: &safelight_pipeline::DevelopSettings,
+    meta: &safelight_core::PhotoMetadata,
+) -> Option<safelight_pipeline::lens::LensModel> {
+    if !settings.lens_correction {
+        return None;
+    }
+    safelight_pipeline::lens::model_for(meta.lens.as_deref()?, meta.focal_length_mm, meta.aperture)
 }
 
 #[cfg(test)]

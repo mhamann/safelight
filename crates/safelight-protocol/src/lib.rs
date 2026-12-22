@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -234,6 +234,8 @@ pub struct DevelopInfo {
     pub full_height: u32,
     /// The camera profile available for this photo (`ProfileChoice::Camera`), if any.
     pub profile_name: Option<String>,
+    /// The installed lens profile (for lens corrections), if any.
+    pub lens_profile: Option<String>,
 }
 
 /// URL for a 100% (full-resolution) render of part of a photo: `region` is
@@ -248,9 +250,10 @@ pub fn region_url(id: PhotoId, region: (f64, f64, f64, f64), settings: &DevelopS
 
 /// URL of a region of `id` at full resolution as an editing proxy (fractions of the
 /// displayed photo), for 100% zoom on the GPU.
-pub fn region_proxy_url(id: PhotoId, region: (f64, f64, f64, f64)) -> String {
+pub fn region_proxy_url(id: PhotoId, region: (f64, f64, f64, f64), lens: bool) -> String {
     let (x, y, w, h) = region;
-    format!("/proxy/{id}/region?r={x:.6},{y:.6},{w:.6},{h:.6}")
+    let lens = if lens { "&lens=1" } else { "" };
+    format!("/proxy/{id}/region?r={x:.6},{y:.6},{w:.6},{h:.6}{lens}")
 }
 
 /// URL that renders `id` with `settings` at most `width` px wide (`settings: None` =
