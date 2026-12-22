@@ -107,11 +107,15 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
     );
     let mut worst_overall = 0;
     for (case, settings) in cases {
-        let cpu = render_srgb8_guided(
+        let developed = render_srgb8_guided(
             &reference_scene,
             settings,
             Some(safelight_pipeline::Guided::whole(&guide)),
         );
+        // Detail at full scale (the proxy is the image here).
+        let cpu = safelight_pipeline::detail::apply_detail(&developed, &settings.detail, 1.0)
+            .unwrap_or(developed.clone());
+        renderer.set_detail(&gpu.queue, settings.detail.plan(1.0));
         let gpu_rgb = render_gpu(gpu, &mut renderer, &info, settings);
         assert_eq!(cpu.as_raw().len(), gpu_rgb.len());
         let diffs: Vec<u8> = cpu
@@ -126,7 +130,15 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
             "golden {name} / {case}: worst {worst}, {:.3}% of samples off by one",
             off as f64 / diffs.len() as f64 * 100.0
         );
-        if worst > 1 {
+        // The detail pass works on neighborhoods (sharpening amplifies them; green is
+        // rebuilt from luma and chroma), so the develop pass's one-level differences
+        // can stack to two, on a tiny share of pixels.
+        let allowed = if settings.detail.is_identity() { 1 } else { 2 };
+        assert!(
+            off as f64 / diffs.len() as f64 * 100.0 < 0.05,
+            "{name} / {case}: too many samples differ"
+        );
+        if worst > allowed {
             let i = diffs.iter().position(|d| *d == worst).unwrap() / 3;
             panic!(
                 "{name} / {case}: GPU differs from CPU by {worst} levels at pixel {i} \
@@ -148,8 +160,9 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("GPU finished");
         let gpu_hist = slot.lock().unwrap().take().flatten().expect("histogram");
+        // The histogram is of the developed image (before the detail pass).
         let cpu_hist = Histogram::from_pixels(
-            cpu.as_raw(),
+            developed.as_raw(),
             info.width as usize,
             info.height as usize,
             3,
@@ -223,6 +236,31 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                 exposure: -1.0,
                 highlights: 70.0,
                 shadows: -100.0,
+                ..d()
+            },
+        ),
+        (
+            "sharpen + noise reduction",
+            DevelopSettings {
+                detail: safelight_pipeline::Detail {
+                    sharpen: 80.0,
+                    sharpen_radius: 1.2,
+                    masking: 30.0,
+                    noise: 50.0,
+                    color_noise: 60.0,
+                },
+                ..d()
+            },
+        ),
+        (
+            "strong sharpening",
+            DevelopSettings {
+                exposure: 0.5,
+                detail: safelight_pipeline::Detail {
+                    sharpen: 150.0,
+                    sharpen_radius: 2.5,
+                    ..Default::default()
+                },
                 ..d()
             },
         ),

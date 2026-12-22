@@ -349,6 +349,8 @@ pub struct CanvasRenderer {
     format: wgpu::TextureFormat,
     renderer: Renderer,
     loaded: Option<Loaded>,
+    /// Render size ÷ full-resolution size, for sizing sharpening/noise reduction.
+    detail_scale: std::cell::Cell<f32>,
 }
 
 struct Loaded {
@@ -383,12 +385,19 @@ impl CanvasRenderer {
             format,
             renderer,
             loaded: None,
+            detail_scale: std::cell::Cell::new(1.0),
         })
     }
 
     /// The photo whose proxy is on the GPU.
     pub fn photo(&self) -> Option<PhotoId> {
         self.loaded.as_ref().map(|l| l.id)
+    }
+
+    /// How the loaded image's size relates to the full-resolution photo (1 for a 100%
+    /// zoom tile, about 0.4 for a 2560 px proxy of a 24 MP photo).
+    pub fn set_detail_scale(&self, scale: f32) {
+        self.detail_scale.set(scale);
     }
 
     /// The loaded photo's tone guide.
@@ -481,6 +490,10 @@ impl CanvasRenderer {
         self.renderer.set_plan(
             &self.shared.queue,
             &safelight_pipeline::plan(&info.color, settings),
+        );
+        self.renderer.set_detail(
+            &self.shared.queue,
+            settings.detail.plan(self.detail_scale.get()),
         );
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self

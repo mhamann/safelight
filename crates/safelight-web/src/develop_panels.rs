@@ -231,6 +231,7 @@ pub fn GroupForm(
             {check("Tone (contrast, highlights, shadows, whites, blacks)", |g| g.tone, |g, v| g.tone = v)}
             {check("Presence (vibrance, saturation)", |g| g.presence, |g, v| g.presence = v)}
             {check("Highlight recovery mode", |g| g.highlight_mode, |g, v| g.highlight_mode = v)}
+            {check("Sharpening & noise reduction", |g| g.detail, |g, v| g.detail = v)}
             {check("Crop & straighten", |g| g.crop, |g, v| g.crop = v)}
             <div class="group-buttons">
                 <button type="button" on:click=move |_| on_cancel.run(())>"Cancel"</button>

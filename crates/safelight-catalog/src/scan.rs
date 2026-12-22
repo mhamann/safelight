@@ -478,6 +478,23 @@ pub(crate) fn make_previews(
             Err(e) => warnings.push(format!("raw develop: {e}")),
         }
     }
+    // Sharpening/noise reduction at this preview's scale (developed previews only:
+    // an unedited embedded preview has nothing to apply).
+    if edited && let Some(img) = preview.take() {
+        let full_long = probe
+            .metadata
+            .width
+            .zip(probe.metadata.height)
+            .map(|(w, h)| w.max(h))
+            .unwrap_or(img.width().max(img.height()))
+            .max(1);
+        let scale = img.width().max(img.height()) as f32 / full_long as f32;
+        preview = Some(safelight_pipeline::detail::apply_detail_dynamic(
+            img,
+            &settings.detail,
+            scale,
+        ));
+    }
     // Crop applies to the upright photo: orient it here, then crop.
     let mut orientation = probe.metadata.orientation;
     if !settings.crop.is_identity()

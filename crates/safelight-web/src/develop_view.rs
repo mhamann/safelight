@@ -313,7 +313,16 @@ pub fn DevelopView(app: App) -> impl IntoView {
             }
             match proxy {
                 Ok(p) => {
+                    let long = p.info.width.max(p.info.height) as f32;
+                    let full = info.with_untracked(|i| {
+                        i.as_ref()
+                            .map(|d| d.full_width.max(d.full_height) as f32)
+                            .unwrap_or(long)
+                    });
                     renderer.borrow_mut().load(p);
+                    renderer
+                        .borrow()
+                        .set_detail_scale((long / full.max(1.0)).min(1.0));
                     gpu_state.set(Gpu::Ready(id));
                     draw_gpu();
                 }
@@ -945,6 +954,15 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 <h3>"Presence"</h3>
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
+
+                <h3>"Detail"</h3>
+                {slider("Sharpening", 0.0, 150.0, 1.0, |s| s.detail.sharpen, |s, v| s.detail.sharpen = v, |v| format!("{v:.0}"))}
+                {slider("Radius", 0.5, 3.0, 0.1, |s| s.detail.sharpen_radius,
+                    |s, v| s.detail.sharpen_radius = if v == 0.0 { 1.0 } else { v }, |v| format!("{v:.1}"))}
+                {slider("Masking", 0.0, 100.0, 1.0, |s| s.detail.masking, |s, v| s.detail.masking = v, |v| format!("{v:.0}"))}
+                {slider("Noise reduction", 0.0, 100.0, 1.0, |s| s.detail.noise, |s, v| s.detail.noise = v, |v| format!("{v:.0}"))}
+                {slider("Color noise", 0.0, 100.0, 1.0, |s| s.detail.color_noise, |s, v| s.detail.color_noise = v, |v| format!("{v:.0}"))}
+                <p class="dev-hint">"Detail is sized for the full-resolution photo: judge it at 100% (Z)."</p>
 
                 <div class="develop-actions">
                     <button title="Before / after (\\)" class:on=move || app.before.get()

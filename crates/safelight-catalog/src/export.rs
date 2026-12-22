@@ -118,6 +118,14 @@ impl Catalog {
                 }
             }
         };
+        let full_long = meta
+            .width
+            .zip(meta.height)
+            .map(|(w, h)| w.max(h))
+            .unwrap_or(img.width().max(img.height()))
+            .max(1);
+        let scale = img.width().max(img.height()) as f32 / full_long as f32;
+        img = safelight_pipeline::detail::apply_detail_dynamic(img, &develop.detail, scale);
         img = safelight_decode::apply_orientation(img, meta.orientation);
         img = safelight_pipeline::geometry::apply_crop_dynamic(img, &develop.crop);
         if let Some(edge) = opts.max_edge {

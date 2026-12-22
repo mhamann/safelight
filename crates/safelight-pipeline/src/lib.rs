@@ -8,6 +8,7 @@
 
 pub mod auto;
 pub mod color;
+pub mod detail;
 pub mod develop;
 pub mod geometry;
 pub mod histogram;
@@ -18,6 +19,7 @@ pub mod proxy;
 pub mod raw;
 pub mod wb;
 
+pub use detail::Detail;
 pub use develop::{
     CURRENT_PROCESS, CameraColor, DevelopSettings, Guided, Highlights, RenderPlan, SceneImage,
     SettingGroups, WhiteBalance, plan, render_srgb8, render_srgb8_guided, render_srgb16,

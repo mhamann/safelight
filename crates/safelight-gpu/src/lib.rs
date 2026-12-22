@@ -19,11 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use safelight_pipeline::RenderPlan;
 use safelight_pipeline::color::REC2020_TO_XYZ;
+use safelight_pipeline::detail::DetailPlan;
 use safelight_pipeline::develop::{Highlights, LUT_SIZE, SHOULDER_START};
 use safelight_pipeline::histogram::Histogram;
 use safelight_pipeline::local::{GuideMap, ToneGuide};
 
 pub const SHADER: &str = include_str!("develop.wgsl");
+pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const UNIFORM_LEN: usize = 12 * 16;
 /// The histogram samples every `HISTOGRAM_STRIDE`-th pixel in both directions (keep in
@@ -104,6 +106,31 @@ pub struct Renderer {
     source: Option<(wgpu::BindGroup, u32, u32)>,
     /// Where the source's pixels fall in its tone guide.
     map: GuideMap,
+    /// Sharpening/noise reduction: a second pass over the developed image, which
+    /// goes to `intermediate` first when the pass is on.
+    format: wgpu::TextureFormat,
+    detail_pipeline: wgpu::RenderPipeline,
+    detail_layout: wgpu::BindGroupLayout,
+    detail_uniforms: wgpu::Buffer,
+    intermediate: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    detail_on: std::cell::Cell<bool>,
+}
+
+/// The detail pass's uniform block (2 × vec4f), laid out as `struct Detail`.
+pub fn detail_bytes(p: &DetailPlan) -> Vec<u8> {
+    [
+        p.sharpen_sigma,
+        p.amount,
+        p.mask_threshold,
+        p.radius as f32,
+        p.luma_sigma,
+        p.luma_range,
+        p.chroma_sigma,
+        p.chroma_range,
+    ]
+    .iter()
+    .flat_map(|f| f.to_le_bytes())
+    .collect()
 }
 
 impl Renderer {
@@ -225,7 +252,79 @@ impl Renderer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        let detail_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("detail"),
+            source: wgpu::ShaderSource::Wgsl(DETAIL_SHADER.into()),
+        });
+        let detail_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("detail"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let detail_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("detail"),
+                bind_group_layouts: &[Some(&detail_layout)],
+                immediate_size: 0,
+            });
+        let detail_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("detail"),
+            layout: Some(&detail_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &detail_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &detail_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let detail_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("detail plan"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
+            format: target_format,
+            detail_pipeline,
+            detail_layout,
+            detail_uniforms,
+            intermediate: None,
+            detail_on: std::cell::Cell::new(false),
             pipeline,
             histogram_pipeline,
             layout,
@@ -328,6 +427,43 @@ impl Renderer {
             ],
         });
         self.source = Some((bind_group, width, height));
+        // Where the develop pass draws when the detail pass follows it.
+        let intermediate = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("developed"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let intermediate_view = intermediate.create_view(&Default::default());
+        let detail_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("detail"),
+            layout: &self.detail_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.detail_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&intermediate_view),
+                },
+            ],
+        });
+        self.intermediate = Some((intermediate_view, detail_group));
+    }
+
+    /// Sharpening/noise reduction for the next draws (`None`: off). See
+    /// [`safelight_pipeline::Detail::plan`] for the scale to plan at.
+    pub fn set_detail(&self, queue: &wgpu::Queue, plan: Option<DetailPlan>) {
+        if let Some(p) = &plan {
+            queue.write_buffer(&self.detail_uniforms, 0, &detail_bytes(p));
+        }
+        self.detail_on.set(plan.is_some());
     }
 
     /// Size of the current source (and so of the render target), if any.
@@ -356,25 +492,12 @@ impl Renderer {
         let Some((bind_group, _, _)) = &self.source else {
             return false;
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("develop"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        let detail = self.intermediate.as_ref().filter(|_| self.detail_on.get());
+        let develop_target = detail.map_or(target, |(view, _)| view);
+        pass(encoder, develop_target, &self.pipeline, bind_group);
+        if let Some((_, detail_group)) = detail {
+            pass(encoder, target, &self.detail_pipeline, detail_group);
+        }
         true
     }
 }
@@ -430,6 +553,34 @@ impl Renderer {
             });
         true
     }
+}
+
+/// One full-screen-triangle render pass.
+fn pass(
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 fn write_2d(

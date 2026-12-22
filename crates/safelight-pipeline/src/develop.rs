@@ -18,6 +18,7 @@ use image::{ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{self, Mat3};
+use crate::detail::Detail;
 use crate::geometry::Crop;
 use crate::local::{self, ToneGuide};
 
@@ -229,6 +230,8 @@ pub struct DevelopSettings {
     pub process: u32,
     /// Crop and straighten (applied to the displayed photo after develop).
     pub crop: Crop,
+    /// Sharpening and noise reduction (applied after develop, scaled to the render).
+    pub detail: Detail,
 }
 
 /// The process version new edits use.
@@ -253,6 +256,7 @@ impl Default for DevelopSettings {
             highlight_mode: Highlights::Blend,
             process: CURRENT_PROCESS,
             crop: Crop::FULL,
+            detail: Detail::default(),
         }
     }
 }
@@ -289,6 +293,8 @@ pub struct SettingGroups {
     pub highlight_mode: bool,
     /// Crop and straighten.
     pub crop: bool,
+    /// Sharpening and noise reduction.
+    pub detail: bool,
 }
 
 impl Default for SettingGroups {
@@ -301,6 +307,7 @@ impl Default for SettingGroups {
             presence: true,
             highlight_mode: true,
             crop: false,
+            detail: true,
         }
     }
 }
@@ -313,6 +320,7 @@ impl SettingGroups {
         presence: true,
         highlight_mode: true,
         crop: true,
+        detail: true,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -321,7 +329,8 @@ impl SettingGroups {
             || self.tone
             || self.presence
             || self.highlight_mode
-            || self.crop)
+            || self.crop
+            || self.detail)
     }
 
     /// `onto` with this selection of groups taken from `from`.
@@ -350,6 +359,9 @@ impl SettingGroups {
         }
         if self.crop {
             out.crop = from.crop;
+        }
+        if self.detail {
+            out.detail = from.detail;
         }
         out
     }
@@ -1237,6 +1249,7 @@ mod tests {
             tone: false,
             presence: false,
             highlight_mode: false,
+            detail: false,
             ..Default::default()
         };
         assert!(none.is_empty());

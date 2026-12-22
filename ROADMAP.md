@@ -341,6 +341,28 @@ corrections (lensfun).
       `AutoSettings`; nothing is saved until the edit is (undoable like any edit).
       "Auto" buttons on the White balance and Tone headers. Protocol v7.
 
+### Slice C: sharpening & noise reduction ✅
+
+- [x] `DevelopSettings.detail` (`pipeline::detail`): Sharpening amount/radius/
+      masking, Luminance and Color noise reduction. One neighborhood pass over the
+      developed image (luma/chroma split, BT.709). Color NR is a chroma bilateral
+      keyed on luma similarity, so colors don't bleed across edges. Luma NR is a
+      bilateral on luma. Sharpening is an unsharp mask on luma, optionally masked to
+      edges. Off by default, so existing looks don't change.
+- [x] Sized in full-resolution pixels and scaled to each render (`scale` = render ÷
+      full long edge); parts that fall under 0.3 px are skipped. As in Lightroom,
+      detail is judged at 100%. Applied after develop and before orientation/crop in
+      previews, exports, `/render` and zoom regions.
+- [x] GPU: `detail.wgsl` as a second pass over an 8-bit intermediate (only when
+      active). Zoom tiles run it at scale 1, the fitted proxy at proxy ÷ full. Golden
+      tests within 2 levels on < 0.05% of samples: the neighborhood pass stacks the
+      develop pass's one-level differences. GPU vs server zoom with detail on: mean
+      1.6 levels.
+- [x] "Sharpening & noise reduction" is a Sync/preset group (on by default, as part
+      of a look).
+- Later: a detail-preserving luma NR (non-local means / wavelets) for very high ISO;
+      demosaic-aware sharpening.
+
 ## Stage 6: Advanced
 
 - Brush/gradient masks, AI subject/sky masks (ONNX via `ort`), HDR merge, panorama, AI denoise.

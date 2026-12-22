@@ -34,6 +34,8 @@ pub struct Scenes {
     /// Local tone mapping's guide (from `full`; also used for 100% zoom regions, so
     /// they match the fitted view).
     pub guide: ToneGuide,
+    /// Long edge of the photo at full resolution (sizes the detail pass).
+    pub full_long: usize,
     /// EXIF orientation of the source (applied when encoding the render).
     pub orientation: Option<u16>,
 }
@@ -134,14 +136,21 @@ impl AppState {
             .ok_or_else(|| format!("photo {id}: every copy is missing"))?;
         let is_raw = detail.summary.kind.is_raw();
         let orientation = detail.metadata.orientation;
+        let known_long = detail
+            .summary
+            .width
+            .zip(detail.summary.height)
+            .map(|(w, h)| w.max(h) as usize);
         let scenes = tokio::task::spawn_blocking(move || {
             let full = decode_scene(&path, is_raw)?;
+            let full_long = known_long.unwrap_or(full.width.max(full.height));
             let small = full.clone().downscale(SMALL_EDGE);
             let guide = ToneGuide::compute(&full);
             Ok::<_, String>(Scenes {
                 full,
                 small,
                 guide,
+                full_long,
                 orientation,
             })
         })
@@ -412,8 +421,13 @@ pub async fn render(
         } else {
             render_srgb8_guided(source, &settings, guided)
         };
-        let img =
-            safelight_decode::apply_orientation(DynamicImage::ImageRgb8(rgb), scenes.orientation);
+        let scale = rgb.width().max(rgb.height()) as f32 / scenes.full_long.max(1) as f32;
+        let img = safelight_pipeline::detail::apply_detail_dynamic(
+            DynamicImage::ImageRgb8(rgb),
+            &settings.detail,
+            scale,
+        );
+        let img = safelight_decode::apply_orientation(img, scenes.orientation);
         let img = safelight_pipeline::geometry::apply_crop_dynamic(img, &settings.crop);
         let mut out = Vec::with_capacity(512 * 1024);
         JpegEncoder::new_with_quality(&mut out, 88)
@@ -512,8 +526,13 @@ async fn render_region(
             rect,
         };
         let rgb = render_srgb8_guided(&scene.crop(source), &settings, Some(guided));
-        let img =
-            safelight_decode::apply_orientation(DynamicImage::ImageRgb8(rgb), full.orientation);
+        // Full resolution: the detail pass at its intended size.
+        let img = safelight_pipeline::detail::apply_detail_dynamic(
+            DynamicImage::ImageRgb8(rgb),
+            &settings.detail,
+            1.0,
+        );
+        let img = safelight_decode::apply_orientation(img, full.orientation);
         let mut out = Vec::with_capacity(1 << 20);
         JpegEncoder::new_with_quality(&mut out, 90)
             .encode_image(&img.to_rgb8())
