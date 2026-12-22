@@ -992,6 +992,14 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
 
+                <details class="dev-section">
+                    <summary>"Curve"</summary>
+                    <crate::adjust_panels::CurveEditor settings=settings last_label=last_label />
+                </details>
+                <details class="dev-section">
+                    <summary>"Color mixer"</summary>
+                    <crate::adjust_panels::ColorMixer settings=settings last_label=last_label />
+                </details>
                 <h3>"Lens"</h3>
                 <label class="dev-check"
                     title=move || info.with(|i| i.as_ref().and_then(|d| d.lens_profile.clone()))

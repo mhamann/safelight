@@ -1,0 +1,293 @@
+//! Develop panels for point curves and the color mixer.
+
+use leptos::prelude::*;
+use safelight_pipeline::DevelopSettings;
+use safelight_pipeline::adjust::{BAND_NAMES, Curve, Spline};
+use wasm_bindgen::JsCast;
+
+/// Which curve the editor shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+impl Channel {
+    const ALL: [Channel; 4] = [Channel::Master, Channel::Red, Channel::Green, Channel::Blue];
+
+    fn label(self) -> &'static str {
+        match self {
+            Channel::Master => "RGB",
+            Channel::Red => "R",
+            Channel::Green => "G",
+            Channel::Blue => "B",
+        }
+    }
+
+    fn color(self) -> &'static str {
+        match self {
+            Channel::Master => "#ddd",
+            Channel::Red => "#f66",
+            Channel::Green => "#6d6",
+            Channel::Blue => "#69f",
+        }
+    }
+
+    fn get(self, s: &DevelopSettings) -> &Curve {
+        match self {
+            Channel::Master => &s.curves.master,
+            Channel::Red => &s.curves.red,
+            Channel::Green => &s.curves.green,
+            Channel::Blue => &s.curves.blue,
+        }
+    }
+
+    fn get_mut(self, s: &mut DevelopSettings) -> &mut Curve {
+        match self {
+            Channel::Master => &mut s.curves.master,
+            Channel::Red => &mut s.curves.red,
+            Channel::Green => &mut s.curves.green,
+            Channel::Blue => &mut s.curves.blue,
+        }
+    }
+}
+
+/// Size of the editor in SVG units (the curve's 0–1 is scaled to this).
+const SIZE: f64 = 200.0;
+/// Closest two points may get horizontally.
+const MIN_GAP: f32 = 0.02;
+
+/// The curve as drawn: its points, or the diagonal's ends when it has none.
+fn points_or_diagonal(c: &Curve) -> Curve {
+    if c.len() >= 2 {
+        let mut p = c.clone();
+        p.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        p
+    } else {
+        vec![[0.0, 0.0], [1.0, 1.0]]
+    }
+}
+
+fn path(c: &Curve) -> String {
+    let pts = points_or_diagonal(c);
+    let spline = Spline::new(&pts);
+    (0..=100)
+        .map(|i| {
+            let x = i as f32 / 100.0;
+            let y = spline.as_ref().map_or(x, |s| s.eval(x));
+            format!(
+                "{}{:.1},{:.1}",
+                if i == 0 { "M" } else { "L" },
+                x as f64 * SIZE,
+                (1.0 - y as f64) * SIZE
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[component]
+pub fn CurveEditor(
+    settings: RwSignal<DevelopSettings>,
+    last_label: RwSignal<String>,
+) -> impl IntoView {
+    let channel = RwSignal::new(Channel::Master);
+    // Index (in the sorted points) of the point being dragged.
+    let dragging = StoredValue::new(None::<usize>);
+    let svg = NodeRef::<leptos::svg::Svg>::new();
+
+    // Pointer → curve coordinates (0–1, y up).
+    let to_curve = move |ev: &web_sys::PointerEvent| -> Option<(f32, f32)> {
+        let el: web_sys::Element = svg.get_untracked()?.unchecked_into();
+        let r = el.get_bounding_client_rect();
+        let x = ((ev.client_x() as f64 - r.left()) / r.width()).clamp(0.0, 1.0);
+        let y = (1.0 - (ev.client_y() as f64 - r.top()) / r.height()).clamp(0.0, 1.0);
+        Some((x as f32, y as f32))
+    };
+    let edit = move |f: &dyn Fn(&mut Curve)| {
+        let ch = channel.get_untracked();
+        last_label.set(format!("Curve {}", ch.label()));
+        settings.update(|s| {
+            let c = ch.get_mut(s);
+            *c = points_or_diagonal(c);
+            f(c);
+            c.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        });
+    };
+    let on_down = move |ev: web_sys::PointerEvent| {
+        let Some((x, y)) = to_curve(&ev) else { return };
+        ev.prevent_default();
+        if let Some(el) = svg.get_untracked() {
+            let el: web_sys::Element = el.unchecked_into();
+            let _ = el.set_pointer_capture(ev.pointer_id());
+        }
+        let pts = settings.with_untracked(|s| points_or_diagonal(channel.get_untracked().get(s)));
+        // Grab a point near the pointer, or add one on the curve's line.
+        let near = pts
+            .iter()
+            .position(|p| (p[0] - x).abs() < 0.04 && (p[1] - y).abs() < 0.06);
+        match near {
+            Some(i) => dragging.set_value(Some(i)),
+            None => {
+                if pts.iter().any(|p| (p[0] - x).abs() < MIN_GAP) {
+                    return;
+                }
+                let index = pts.iter().filter(|p| p[0] < x).count();
+                edit(&|c| c.push([x, y]));
+                dragging.set_value(Some(index));
+            }
+        }
+    };
+    let on_move = move |ev: web_sys::PointerEvent| {
+        let Some(i) = dragging.get_value() else {
+            return;
+        };
+        let Some((x, y)) = to_curve(&ev) else { return };
+        edit(&|c| {
+            if i >= c.len() {
+                return;
+            }
+            // Keep the point between its neighbors (the ends stay at the edges).
+            let lo = if i == 0 { 0.0 } else { c[i - 1][0] + MIN_GAP };
+            let hi = if i + 1 == c.len() {
+                1.0
+            } else {
+                c[i + 1][0] - MIN_GAP
+            };
+            let x = if i == 0 {
+                0.0_f32.max(x.min(hi))
+            } else if i + 1 == c.len() {
+                1.0_f32.min(x.max(lo))
+            } else {
+                x.clamp(lo, hi)
+            };
+            c[i] = [x, y];
+        });
+    };
+    let on_up = move |_| dragging.set_value(None);
+    let on_dblclick = move |ev: web_sys::MouseEvent| {
+        // Double-click a middle point to remove it.
+        let Some(el) = svg.get_untracked() else {
+            return;
+        };
+        let el: web_sys::Element = el.unchecked_into();
+        let r = el.get_bounding_client_rect();
+        let x = ((ev.client_x() as f64 - r.left()) / r.width()) as f32;
+        edit(&|c| {
+            if let Some(i) = c
+                .iter()
+                .position(|p| (p[0] - x).abs() < 0.04)
+                .filter(|&i| i > 0 && i + 1 < c.len())
+            {
+                c.remove(i);
+            }
+        });
+    };
+
+    view! {
+        <div class="curve-editor">
+            <div class="curve-tabs">
+                {Channel::ALL.into_iter().map(|ch| view! {
+                    <button class:on=move || channel.get() == ch
+                        style=format!("color:{}", ch.color())
+                        on:click=move |_| channel.set(ch)>{ch.label()}</button>
+                }).collect_view()}
+                <button class="curve-reset" title="Reset this curve"
+                    on:click=move |_| {
+                        let ch = channel.get_untracked();
+                        last_label.set(format!("Reset curve {}", ch.label()));
+                        settings.update(|s| ch.get_mut(s).clear());
+                    }>"Reset"</button>
+            </div>
+            <svg node_ref=svg viewBox=format!("0 0 {SIZE} {SIZE}") class="curve-svg"
+                on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
+                on:dblclick=on_dblclick>
+                <path class="curve-grid" d=format!(
+                    "M{q},0 V{SIZE} M{h},0 V{SIZE} M{t},0 V{SIZE} M0,{q} H{SIZE} M0,{h} H{SIZE} M0,{t} H{SIZE}",
+                    q = SIZE / 4.0, h = SIZE / 2.0, t = SIZE * 0.75) />
+                <path class="curve-diagonal" d=format!("M0,{SIZE} L{SIZE},0") />
+                // Other channels' curves, faintly.
+                {move || Channel::ALL.into_iter().filter(|c| *c != channel.get()).map(|c| {
+                    let d = settings.with(|s| path(c.get(s)));
+                    view! { <path class="curve-other" d=d style=format!("stroke:{}", c.color()) /> }
+                }).collect_view()}
+                <path class="curve-line" d=move || settings.with(|s| path(channel.get().get(s)))
+                    style=move || format!("stroke:{}", channel.get().color()) />
+                {move || settings.with(|s| points_or_diagonal(channel.get().get(s))).into_iter().map(|p| view! {
+                    <circle class="curve-point" cx=p[0] as f64 * SIZE cy=(1.0 - p[1] as f64) * SIZE r="4" />
+                }).collect_view()}
+            </svg>
+            <p class="dev-hint">"Click to add a point, drag to move, double-click to remove."</p>
+        </div>
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MixerTab {
+    Hue,
+    Saturation,
+    Luminance,
+}
+
+const BAND_COLORS: [&str; 8] = [
+    "#e44", "#f92", "#ec3", "#4c4", "#3cc", "#48f", "#94e", "#e4c",
+];
+
+#[component]
+pub fn ColorMixer(
+    settings: RwSignal<DevelopSettings>,
+    last_label: RwSignal<String>,
+) -> impl IntoView {
+    let tab = RwSignal::new(MixerTab::Saturation);
+    let get = move |s: &DevelopSettings, i: usize| match tab.get_untracked() {
+        MixerTab::Hue => s.hsl.hue[i],
+        MixerTab::Saturation => s.hsl.saturation[i],
+        MixerTab::Luminance => s.hsl.luminance[i],
+    };
+    view! {
+        <div class="mixer">
+            <div class="curve-tabs">
+                {[(MixerTab::Hue, "Hue"), (MixerTab::Saturation, "Saturation"), (MixerTab::Luminance, "Luminance")]
+                    .into_iter().map(|(t, label)| view! {
+                        <button class:on=move || tab.get() == t on:click=move |_| tab.set(t)>{label}</button>
+                    }).collect_view()}
+            </div>
+            {(0..8).map(|i| view! {
+                <div class="dev-slider">
+                    <label title="Double-click to reset"
+                        on:dblclick=move |_| {
+                            last_label.set(format!("Reset {}", BAND_NAMES[i]));
+                            let t = tab.get_untracked();
+                            settings.update(|s| match t {
+                                MixerTab::Hue => s.hsl.hue[i] = 0.0,
+                                MixerTab::Saturation => s.hsl.saturation[i] = 0.0,
+                                MixerTab::Luminance => s.hsl.luminance[i] = 0.0,
+                            });
+                        }>
+                        <span><span class="band-dot" style=format!("background:{}", BAND_COLORS[i])></span>{BAND_NAMES[i]}</span>
+                        <span class="value">{move || { tab.track(); let v = settings.with(|s| get(s, i)); if v.abs() < 0.5 { "0".to_owned() } else { format!("{v:+.0}") } }}</span>
+                    </label>
+                    <input type="range" min="-100" max="100" step="1"
+                        prop:value=move || { tab.track(); settings.with(|s| get(s, i)).to_string() }
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                let t = tab.get_untracked();
+                                last_label.set(format!("{} {}", BAND_NAMES[i], match t {
+                                    MixerTab::Hue => "hue",
+                                    MixerTab::Saturation => "saturation",
+                                    MixerTab::Luminance => "luminance",
+                                }));
+                                settings.update(|s| match t {
+                                    MixerTab::Hue => s.hsl.hue[i] = v,
+                                    MixerTab::Saturation => s.hsl.saturation[i] = v,
+                                    MixerTab::Luminance => s.hsl.luminance[i] = v,
+                                });
+                            }
+                        } />
+                </div>
+            }).collect_view()}
+        </div>
+    }
+}

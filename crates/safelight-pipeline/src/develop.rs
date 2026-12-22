@@ -17,6 +17,7 @@
 use image::{ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
+use crate::adjust::{Curves, Hsl};
 use crate::color::{self, Mat3};
 use crate::dcp::{Profile, ProfilePlan};
 use crate::detail::Detail;
@@ -242,6 +243,10 @@ pub struct DevelopSettings {
     /// Correct the lens's distortion and vignetting (from its installed profile;
     /// applied to the sensor image before develop).
     pub lens_correction: bool,
+    /// Point curves (after the tone controls).
+    pub curves: Curves,
+    /// Color mixer: hue, saturation and luminance per color band.
+    pub hsl: Hsl,
 }
 
 /// Color profile: how camera colors become working-space colors.
@@ -280,6 +285,8 @@ impl Default for DevelopSettings {
             detail: Detail::default(),
             profile: ProfileChoice::Safelight,
             lens_correction: false,
+            curves: Curves::default(),
+            hsl: Hsl::default(),
         }
     }
 }
@@ -320,6 +327,10 @@ pub struct SettingGroups {
     pub detail: bool,
     /// Lens corrections.
     pub lens: bool,
+    /// Point curves.
+    pub curve: bool,
+    /// Color mixer.
+    pub color_mixer: bool,
 }
 
 impl Default for SettingGroups {
@@ -334,6 +345,8 @@ impl Default for SettingGroups {
             crop: false,
             detail: true,
             lens: true,
+            curve: true,
+            color_mixer: true,
         }
     }
 }
@@ -348,6 +361,8 @@ impl SettingGroups {
         crop: true,
         detail: true,
         lens: true,
+        curve: true,
+        color_mixer: true,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -358,7 +373,9 @@ impl SettingGroups {
             || self.highlight_mode
             || self.crop
             || self.detail
-            || self.lens)
+            || self.lens
+            || self.curve
+            || self.color_mixer)
     }
 
     /// `onto` with this selection of groups taken from `from`.
@@ -394,6 +411,12 @@ impl SettingGroups {
         }
         if self.lens {
             out.lens_correction = from.lens_correction;
+        }
+        if self.curve {
+            out.curves = from.curves.clone();
+        }
+        if self.color_mixer {
+            out.hsl = from.hsl;
         }
         out
     }
@@ -498,6 +521,16 @@ pub fn tone_lut(settings: &DevelopSettings, display_referred: bool) -> Vec<f32> 
     lut
 }
 
+/// One channel of a per-channel LUT.
+#[inline]
+pub fn lut_lookup3(lut: &[[f32; 3]], c: usize, x: f32) -> f32 {
+    let pos = x.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32;
+    let i = pos as usize;
+    let j = (i + 1).min(LUT_SIZE - 1);
+    let t = pos - i as f32;
+    lut[i][c] + (lut[j][c] - lut[i][c]) * t
+}
+
 #[inline]
 pub fn lut_lookup(lut: &[f32], x: f32) -> f32 {
     let pos = x.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32;
@@ -535,7 +568,10 @@ pub struct RenderPlan {
     pub working_to_out: Mat3,
     /// Linear value where the shoulder reaches white.
     pub white: f32,
-    pub lut: Vec<f32>,
+    /// Tone curve, contrast and point curves, per output channel.
+    pub lut: Vec<[f32; 3]>,
+    /// Color mixer per band: (hue shift °, saturation − 1, luminance EV).
+    pub hsl: Option<[[f32; 3]; 8]>,
     /// Local highlights/shadows (process version 2 with either slider moved). Needs the
     /// image's [`ToneGuide`].
     pub local: Option<LocalTone>,
@@ -640,7 +676,8 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         vibrance: (s.vibrance / 100.0).clamp(-1.0, 1.0),
         working_to_out,
         white,
-        lut: tone_lut(s, color.display_referred),
+        lut: crate::adjust::apply_curves(&tone_lut(s, color.display_referred), &s.curves),
+        hsl: s.hsl.plan(),
         profile,
         prophoto_to_working,
         local: (s.local_tone() && (s.shadows != 0.0 || s.highlights != 0.0)).then(|| {
@@ -741,9 +778,12 @@ impl RenderPlan {
             Some(p) => color::apply(&self.prophoto_to_working, p.apply(balanced)),
             None => color::apply(&self.cam_to_working, balanced),
         };
-        let working = apply_vibrance(working.map(|c| c * gain), self.vibrance);
-        color::apply(&self.working_to_out, working)
-            .map(|c| lut_lookup(&self.lut, shoulder(c, self.white)))
+        let mut working = apply_vibrance(working.map(|c| c * gain), self.vibrance);
+        if let Some(hsl) = &self.hsl {
+            working = crate::adjust::apply_hsl(hsl, working);
+        }
+        let out = color::apply(&self.working_to_out, working);
+        [0, 1, 2].map(|c| lut_lookup3(&self.lut, c, shoulder(out[c], self.white)))
     }
 }
 
@@ -1306,6 +1346,8 @@ mod tests {
             highlight_mode: false,
             detail: false,
             lens: false,
+            curve: false,
+            color_mixer: false,
             ..Default::default()
         };
         assert!(none.is_empty());

@@ -1,5 +1,6 @@
 //! Safelight web app (Leptos, client-side rendered, compiled to WASM by trunk).
 
+mod adjust_panels;
 mod api;
 mod auth;
 mod crop_view;

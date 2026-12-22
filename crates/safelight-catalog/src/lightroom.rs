@@ -332,7 +332,14 @@ impl Catalog {
                     &mut report.develop_unsupported,
                     &mapped.unsupported,
                 );
-                if mapped.settings.is_default() || !planned.insert(photo_id) {
+                // Every Lightroom photo names a camera profile; on its own that's not
+                // an edit (untouched photos keep Safelight's default look).
+                let untouched = safelight_pipeline::DevelopSettings {
+                    profile: safelight_pipeline::ProfileChoice::Safelight,
+                    ..mapped.settings.clone()
+                }
+                .is_default();
+                if untouched || !planned.insert(photo_id) {
                     continue;
                 }
                 if existing.contains(&photo_id) && !opts.overwrite_develop {

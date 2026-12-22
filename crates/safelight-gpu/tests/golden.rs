@@ -288,6 +288,23 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             },
         ),
         (
+            "curves + color mixer",
+            DevelopSettings {
+                curves: safelight_pipeline::adjust::Curves {
+                    master: vec![[0.0, 0.05], [0.3, 0.25], [0.7, 0.8], [1.0, 0.97]],
+                    red: vec![[0.0, 0.0], [0.5, 0.56], [1.0, 1.0]],
+                    blue: vec![[0.0, 0.03], [0.6, 0.55], [1.0, 1.0]],
+                    ..Default::default()
+                },
+                hsl: safelight_pipeline::adjust::Hsl {
+                    hue: [20.0, -30.0, 0.0, 40.0, 0.0, -25.0, 0.0, 10.0],
+                    saturation: [-40.0, 30.0, 0.0, -60.0, 50.0, 20.0, 0.0, -100.0],
+                    luminance: [30.0, 0.0, -20.0, 0.0, 0.0, -50.0, 40.0, 0.0],
+                },
+                ..d()
+            },
+        ),
+        (
             "vibrance",
             DevelopSettings {
                 vibrance: 100.0,

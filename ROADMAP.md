@@ -449,7 +449,29 @@ color grading. These are candidates for Stage 6.
 
 ## Stage 6: Advanced
 
-- Brush/gradient masks, AI subject/sky masks (ONNX via `ort`), HDR merge, panorama, AI denoise.
+Order: curves & color mixer → clarity/texture/dehaze → local masks (gradient, radial,
+brush) → AI subject/sky masks (ONNX) → HDR merge, panorama → AI denoise. The first
+two close the most common gaps in Lightroom edits (counted on the real catalog).
+
+### Slice A: point curves & color mixer ✅
+
+- [x] `pipeline::adjust`. Curves: master plus R/G/B point curves in display units,
+      monotone cubic (Fritsch–Carlson, no overshoot), folded into the tone LUT, which
+      is now per-channel (`rgba32float` on the GPU), so they cost nothing per pixel.
+      Color mixer: 8 bands (red … magenta) of hue (±30°), saturation and luminance
+      (±1 EV × saturation, so grays never move), blended between the two nearest
+      bands, in linear working space after vibrance.
+- [x] GPU: same math (`apply_hsl`, per-channel LUT lookups); golden tests within 1
+      level on all sample raws. Browser GPU vs server: 0.7 levels.
+- [x] Develop: a curve editor (SVG; click to add, drag, double-click to remove; RGB/R/
+      G/B tabs with the other curves faint; per-curve reset) and a Color mixer panel
+      (Hue / Saturation / Luminance tabs). "Point curves" and "Color mixer"
+      Sync/preset groups.
+- [x] Lightroom: `ToneCurvePV2012*` points and HSL adjustments now import (catalog
+      edits and `.xmp` presets). Identity curves count as no curve, and a camera
+      profile alone isn't an edit (untouched photos stay untouched). Real catalog: 237
+      edits now carry over. Left unmapped: clarity 20, texture 19, masks 5, spot
+      removal 2, color grading 1, parametric curve 1. Protocol v12.
 
 ## Later
 

@@ -35,8 +35,11 @@ struct Plan {
     // Hue/sat and look tables: hue, sat, val divisions; w: 1 = on.
     hue_sat_dims: vec4f,
     look_dims: vec4f,
-    // x: 1 = a profile is in use.
+    // x: 1 = a profile is in use; y: 1 = the color mixer is on.
     profile_on: vec4f,
+    // Color mixer per band (red, orange, yellow, green, aqua, blue, purple, magenta):
+    // hue shift (degrees), saturation − 1, luminance EV.
+    hsl: array<vec4f, 8>,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
@@ -116,15 +119,42 @@ fn shoulder(x_in: f32, white: f32) -> f32 {
     return k + (1.0 - k) * (1.0 - pow(1.0 - t, p));
 }
 
-fn lut_lookup(x: f32) -> f32 {
+// Channel `c` of the per-channel tone LUT (tone curve, contrast, point curves).
+fn lut_lookup(x: f32, c: u32) -> f32 {
     let last = plan.misc.y;
     let pos = clamp(x, 0.0, 1.0) * last;
     let i = u32(pos);
     let j = min(i + 1u, u32(last));
     let t = pos - f32(i);
-    let a = textureLoad(lut, vec2u(i, 0u), 0).r;
-    let b = textureLoad(lut, vec2u(j, 0u), 0).r;
+    let a = textureLoad(lut, vec2u(i, 0u), 0)[c];
+    let b = textureLoad(lut, vec2u(j, 0u), 0)[c];
     return a + (b - a) * t;
+}
+
+const BAND_HUES = array<f32, 9>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0, 360.0);
+
+// `adjust::apply_hsl`.
+fn apply_hsl(rgb: vec3f) -> vec3f {
+    let hsv = rgb_to_hsv(max(rgb, vec3f(0.0)));
+    if (hsv.y <= 0.0 || hsv.z <= 0.0) {
+        return rgb;
+    }
+    let deg = hsv.x * 60.0;
+    let h = deg - floor(deg / 360.0) * 360.0;
+    var a = 0u;
+    var t = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        if (h >= BAND_HUES[i] && h < BAND_HUES[i + 1u]) {
+            a = i;
+            t = (h - BAND_HUES[i]) / (BAND_HUES[i + 1u] - BAND_HUES[i]);
+        }
+    }
+    let b = (a + 1u) % 8u;
+    let m = plan.hsl[a].xyz * (1.0 - t) + plan.hsl[b].xyz * t;
+    let hue = hsv.x + m.x / 60.0;
+    let sat = clamp(hsv.y * (1.0 + m.y), 0.0, 1.0);
+    let val = hsv.z * exp2(m.z * hsv.y);
+    return hsv_to_rgb(vec3f(hue, sat, val));
 }
 
 fn srgb_encode(x: f32) -> f32 {
@@ -286,16 +316,19 @@ fn develop(cam: vec3f, pixel: vec2u) -> vec3f {
     if (plan.misc.z > 0.5 && any(unclipped > vec3f(1.0))) {
         balanced = blend_highlight(unclipped, clipped);
     }
-    let working = apply_vibrance(
+    var working = apply_vibrance(
         to_working(balanced) * local_gain(cam, pixel),
         plan.luma_vibrance.w,
     );
+    if (plan.profile_on.y > 0.5) {
+        working = apply_hsl(working);
+    }
     let out = rows(plan.out0, plan.out1, plan.out2, working);
     let white = plan.wb_white.w;
     return vec3f(
-        lut_lookup(shoulder(out.r, white)),
-        lut_lookup(shoulder(out.g, white)),
-        lut_lookup(shoulder(out.b, white)),
+        lut_lookup(shoulder(out.r, white), 0u),
+        lut_lookup(shoulder(out.g, white), 1u),
+        lut_lookup(shoulder(out.b, white), 2u),
     );
 }
 

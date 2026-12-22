@@ -284,51 +284,54 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
         color_noise: if color != 25.0 { color } else { 0.0 },
     };
 
-    // What Lightroom has that Safelight doesn't map yet.
-    let curve_linear = |k: &str| match lua.get(k) {
-        None => true,
-        Some(Lua::Table(points)) => {
-            let v: Vec<f64> = points
+    // Point curves: Lightroom's 0–255 points, applied in Safelight's display space.
+    let points = |k: &str| match lua.get(k) {
+        Some(Lua::Table(entries)) => {
+            let v: Vec<f32> = entries
                 .iter()
                 .filter_map(|(_, p)| match p {
-                    Lua::Num(n) => Some(*n),
+                    Lua::Num(n) => Some(*n as f32 / 255.0),
                     _ => None,
                 })
                 .collect();
-            v.is_empty() || v == [0.0, 0.0, 255.0, 255.0]
+            let curve: Vec<[f32; 2]> = v.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+            // Lightroom stores the straight line too; that's no curve.
+            if safelight_pipeline::adjust::curve_is_identity(&curve) {
+                Vec::new()
+            } else {
+                curve
+            }
         }
-        _ => true,
+        _ => Vec::new(),
     };
-    let checks: [(&'static str, bool); 12] = [
+    s.curves = safelight_pipeline::adjust::Curves {
+        master: points("ToneCurvePV2012"),
+        red: points("ToneCurvePV2012Red"),
+        green: points("ToneCurvePV2012Green"),
+        blue: points("ToneCurvePV2012Blue"),
+    };
+    // HSL: the same eight bands and ranges.
+    for (i, c) in safelight_pipeline::adjust::BAND_NAMES.iter().enumerate() {
+        s.hsl.hue[i] = num(&format!("HueAdjustment{c}")).unwrap_or(0.0);
+        s.hsl.saturation[i] = num(&format!("SaturationAdjustment{c}")).unwrap_or(0.0);
+        s.hsl.luminance[i] = num(&format!("LuminanceAdjustment{c}")).unwrap_or(0.0);
+    }
+
+    // What Lightroom has that Safelight doesn't map yet.
+    let checks: [(&'static str, bool); 11] = [
         ("clarity", set("Clarity2012")),
         ("texture", set("Texture")),
         ("dehaze", set("Dehaze")),
         (
-            "tone curve",
-            !curve_linear("ToneCurvePV2012")
-                || !curve_linear("ToneCurvePV2012Red")
-                || !curve_linear("ToneCurvePV2012Green")
-                || !curve_linear("ToneCurvePV2012Blue")
-                || [
-                    "ParametricShadows",
-                    "ParametricDarks",
-                    "ParametricLights",
-                    "ParametricHighlights",
-                ]
-                .iter()
-                .any(|k| set(k)),
-        ),
-        (
-            "HSL / color mixer",
+            "parametric curve",
             [
-                "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
+                "ParametricShadows",
+                "ParametricDarks",
+                "ParametricLights",
+                "ParametricHighlights",
             ]
             .iter()
-            .any(|c| {
-                set(&format!("HueAdjustment{c}"))
-                    || set(&format!("SaturationAdjustment{c}"))
-                    || set(&format!("LuminanceAdjustment{c}"))
-            }),
+            .any(|k| set(k)),
         ),
         (
             "color grading",
@@ -500,6 +503,17 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
             "ColorNoiseReduction",
         ]),
         lens: has("LensProfileEnable"),
+        curve: any(&[
+            "ToneCurvePV2012",
+            "ToneCurvePV2012Red",
+            "ToneCurvePV2012Green",
+            "ToneCurvePV2012Blue",
+        ]),
+        color_mixer: safelight_pipeline::adjust::BAND_NAMES.iter().any(|c| {
+            has(&format!("HueAdjustment{c}"))
+                || has(&format!("SaturationAdjustment{c}"))
+                || has(&format!("LuminanceAdjustment{c}"))
+        }),
     };
     let lua = Lua::Table(entries);
     let mapped = map_settings(&lua);
@@ -620,10 +634,7 @@ Whites2012 = 6 }
         assert_eq!(m.settings.white_balance, WhiteBalance::AsShot);
         assert_eq!(m.settings.detail.sharpen, 70.0);
         assert_eq!(m.settings.detail.color_noise, 40.0);
-        assert_eq!(
-            m.unsupported,
-            vec!["clarity", "tone curve", "HSL / color mixer", "crop"]
-        );
+        assert_eq!(m.unsupported, vec!["clarity", "crop"]);
         // A JPEG's relative white balance has no equivalent.
         let jpeg =
             map_develop(r#"s = { WhiteBalance = "Custom", Temperature = 12, Tint = 3 }"#).unwrap();
@@ -654,6 +665,7 @@ Whites2012 = 6 }
         );
         assert!(p.groups.exposure && p.groups.tone && p.groups.presence);
         assert!(!p.groups.white_balance && !p.groups.detail && !p.groups.crop);
-        assert_eq!(p.mapped.unsupported, vec!["clarity", "tone curve"]);
+        assert_eq!(p.mapped.unsupported, vec!["clarity"]);
+        assert_eq!(p.mapped.settings.curves.master.len(), 3);
     }
 }

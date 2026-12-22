@@ -27,7 +27,7 @@ use safelight_pipeline::local::{GuideMap, ToneGuide};
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 21 * 16;
+const UNIFORM_LEN: usize = 29 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
@@ -37,7 +37,7 @@ pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (21 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (29 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -90,7 +90,16 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     };
     v.extend_from_slice(&dims(profile.and_then(|p| p.hue_sat.as_deref())));
     v.extend_from_slice(&dims(profile.and_then(|p| p.look.as_deref())));
-    v.extend_from_slice(&[if profile.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+    v.extend_from_slice(&[
+        if profile.is_some() { 1.0 } else { 0.0 },
+        if plan.hsl.is_some() { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+    ]);
+    for band in plan.hsl.unwrap_or_default() {
+        v.extend_from_slice(&band);
+        v.push(0.0);
+    }
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -115,8 +124,11 @@ fn table_bytes(t: &safelight_pipeline::dcp::HsvTable) -> Vec<u8> {
     out
 }
 
-fn lut_bytes(lut: &[f32]) -> Vec<u8> {
-    lut.iter().flat_map(|f| f.to_le_bytes()).collect()
+fn lut_bytes(lut: &[[f32; 3]]) -> Vec<u8> {
+    lut.iter()
+        .flat_map(|c| [c[0], c[1], c[2], 0.0])
+        .flat_map(|f| f.to_le_bytes())
+        .collect()
 }
 
 /// An image to develop.
@@ -297,7 +309,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
+            format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -575,7 +587,7 @@ impl Renderer {
             queue,
             &self.lut,
             &lut_bytes(&plan.lut),
-            LUT_SIZE as u32 * 4,
+            LUT_SIZE as u32 * 16,
             wgpu::Extent3d {
                 width: LUT_SIZE as u32,
                 height: 1,

@@ -425,3 +425,18 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .dev-check input:disabled + span { opacity: 0.5; }
 
 .hidden-input { display: none; }
+
+/* ---------- curves & mixer ---------- */
+.curve-editor, .mixer { padding: 4px 16px 0; }
+.curve-tabs { display: flex; gap: 4px; margin-bottom: 6px; }
+.curve-tabs button { padding: 2px 8px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; background: var(--panel-2); color: var(--muted); }
+.curve-tabs button.on { border-color: var(--accent); color: var(--text); }
+.curve-tabs .curve-reset { margin-left: auto; }
+.curve-svg { width: 100%; aspect-ratio: 1; background: #1a1a1c; border-radius: 4px; touch-action: none; cursor: crosshair; display: block; }
+.curve-grid { stroke: #ffffff14; stroke-width: 1; fill: none; }
+.curve-diagonal { stroke: #ffffff22; stroke-width: 1; fill: none; stroke-dasharray: 3 3; }
+.curve-other { fill: none; stroke-width: 1; opacity: 0.35; }
+.curve-line { fill: none; stroke-width: 2; }
+.curve-point { fill: #111; stroke: #fff; stroke-width: 1.5; }
+.band-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.dev-section > summary { cursor: pointer; }
