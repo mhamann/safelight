@@ -154,6 +154,12 @@ enum Command {
         dry_run: bool,
         #[arg(long)]
         json: bool,
+        /// Don't import develop settings.
+        #[arg(long)]
+        no_develop: bool,
+        /// Replace edits already made in Safelight with Lightroom's.
+        #[arg(long)]
+        overwrite_develop: bool,
     },
     /// Check database integrity and rebuild the search index.
     Maintain,
@@ -714,8 +720,24 @@ fn run(cli: Cli) -> Result<()> {
             lrcat,
             dry_run,
             json,
+            no_develop,
+            overwrite_develop,
         } => {
-            let r = cat.import_lightroom(&lrcat, &LightroomImportOptions { dry_run })?;
+            let r = cat.import_lightroom(
+                &lrcat,
+                &LightroomImportOptions {
+                    dry_run,
+                    skip_develop: no_develop,
+                    overwrite_develop,
+                },
+            )?;
+            // Imported edits change how photos look: rebuild their previews.
+            let rebuilt = if !dry_run && !r.edited.is_empty() {
+                let opts = ScanOptions::default();
+                Some(cat.rebuild_previews(Some(&r.edited), &opts, &mut |_, _| {})?)
+            } else {
+                None
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -747,6 +769,21 @@ fn run(cli: Cli) -> Result<()> {
                         "unrecognized color labels: {}",
                         r.unknown_color_labels.join(", ")
                     );
+                }
+                println!(
+                    "{verb}     {} edits ({} photos kept their Safelight edit)",
+                    r.develop_edits, r.develop_kept
+                );
+                if let Some(p) = &rebuilt {
+                    println!("rebuilt           {} previews", p.rebuilt);
+                }
+                if !r.develop_unsupported.is_empty() {
+                    let list: Vec<String> = r
+                        .develop_unsupported
+                        .iter()
+                        .map(|(k, n)| format!("{k} ({n})"))
+                        .collect();
+                    println!("not carried over  {}", list.join(", "));
                 }
                 if !r.unmatched_examples.is_empty() {
                     println!("unmatched, e.g.:");

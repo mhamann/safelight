@@ -19,7 +19,7 @@ safelight show ~/Pictures/2025/IMG_6121.dng
 safelight rate 5 59                      # ids, ranges (10-20), lists, or file paths
 safelight keyword add "People/Charlotte" 59
 safelight collection add "Cards/Christmas 2025" 59
-safelight import-lightroom ~/Pictures/Lightroom/"Lightroom Catalog.lrcat" --dry-run
+safelight import-lightroom ~/Pictures/Lightroom/"Lightroom Catalog.lrcat" --dry-run   # ratings, keywords, collections, edits
 safelight scan                           # pick up new, moved, changed, missing files
 safelight import /Volumes/EOS_DIGITAL --to ~/Pictures --dng   # card → YYYY/YYYY-MM-DD, verified
 safelight export 59 -o ~/Desktop         # full-res JPEG with EXIF (--size 2048, --tiff)

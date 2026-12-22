@@ -1,0 +1,471 @@
+//! Lightroom Classic develop settings → Safelight's.
+//!
+//! Lightroom stores each photo's settings as a Lua table literal
+//! (`Adobe_imageDevelopSettings.text`: `s = { Exposure2012 = 1.09, ... }`). This parses
+//! that literal and maps what Safelight has an equivalent for. Lightroom's PV2012+ Basic
+//! panel (exposure, contrast, highlights, shadows, whites, blacks; highlights/shadows
+//! are local there too, so they map onto process version 2), white balance, presence,
+//! and sharpening/noise reduction where they differ from Lightroom's defaults. The
+//! values carry over as-is: the sliders mean the same thing, though the two engines
+//! render them a little differently. Everything else that's set (tone curves, HSL,
+//! masks, crops for now...) is reported, not silently dropped.
+
+use std::collections::BTreeMap;
+
+use safelight_pipeline::{Detail, DevelopSettings, WhiteBalance};
+
+/// A Lua value as Lightroom writes them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lua {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    /// Keyed entries and positional ones (keys `None`).
+    Table(Vec<(Option<String>, Lua)>),
+}
+
+impl Lua {
+    fn get(&self, key: &str) -> Option<&Lua> {
+        match self {
+            Lua::Table(entries) => entries
+                .iter()
+                .find(|(k, _)| k.as_deref() == Some(key))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() {
+            match self.s[self.i] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.i += 1,
+                b'-' if self.s.get(self.i + 1) == Some(&b'-') => {
+                    while self.i < self.s.len() && self.s[self.i] != b'\n' {
+                        self.i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        self.ws();
+        if self.s.get(self.i) == Some(&c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ident(&mut self) -> Option<String> {
+        self.ws();
+        let start = self.i;
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+        {
+            self.i += 1;
+        }
+        (self.i > start && !self.s[start].is_ascii_digit())
+            .then(|| String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+            .or_else(|| {
+                self.i = start;
+                None
+            })
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.ws();
+        let quote = *self.s.get(self.i)?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            self.i += 1;
+            match c {
+                b'\\' => {
+                    let e = *self.s.get(self.i)?;
+                    self.i += 1;
+                    out.push(match e {
+                        b'n' => b'\n',
+                        b't' => b'\t',
+                        b'r' => b'\r',
+                        other => other,
+                    });
+                }
+                c if c == quote => return Some(String::from_utf8_lossy(&out).into_owned()),
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    fn value(&mut self) -> Option<Lua> {
+        self.ws();
+        match *self.s.get(self.i)? {
+            b'{' => self.table(),
+            b'"' | b'\'' => self.string().map(Lua::Str),
+            b'-' | b'+' | b'.' | b'0'..=b'9' => {
+                let start = self.i;
+                self.i += 1;
+                while self.i < self.s.len()
+                    && matches!(
+                        self.s[self.i],
+                        b'0'..=b'9' | b'.' | b'e' | b'E' | b'-' | b'+'
+                    )
+                {
+                    self.i += 1;
+                }
+                std::str::from_utf8(&self.s[start..self.i])
+                    .ok()?
+                    .parse()
+                    .ok()
+                    .map(Lua::Num)
+            }
+            _ => match self.ident()?.as_str() {
+                "true" => Some(Lua::Bool(true)),
+                "false" => Some(Lua::Bool(false)),
+                "nil" => Some(Lua::Nil),
+                _ => None,
+            },
+        }
+    }
+
+    fn table(&mut self) -> Option<Lua> {
+        if !self.eat(b'{') {
+            return None;
+        }
+        let mut entries = Vec::new();
+        loop {
+            if self.eat(b'}') {
+                return Some(Lua::Table(entries));
+            }
+            // `[ "key" ] = v`, `key = v` or a positional `v`.
+            let save = self.i;
+            let key = if self.eat(b'[') {
+                let k = match self.value()? {
+                    Lua::Str(s) => s,
+                    Lua::Num(n) => n.to_string(),
+                    _ => return None,
+                };
+                if !self.eat(b']') || !self.eat(b'=') {
+                    return None;
+                }
+                Some(k)
+            } else if let Some(name) = self.ident() {
+                if self.eat(b'=') {
+                    Some(name)
+                } else {
+                    self.i = save;
+                    None
+                }
+            } else {
+                None
+            };
+            entries.push((key, self.value()?));
+            if !self.eat(b',') && !self.eat(b';') {
+                return self.eat(b'}').then_some(Lua::Table(entries));
+            }
+        }
+    }
+}
+
+/// Parse `s = { ... }` (or a bare `{ ... }`).
+pub fn parse_settings(text: &str) -> Option<Lua> {
+    let mut p = Parser {
+        s: text.as_bytes(),
+        i: 0,
+    };
+    let save = p.i;
+    if p.ident().is_some() && !p.eat(b'=') {
+        p.i = save;
+    }
+    p.table()
+}
+
+/// What a Lightroom develop record maps to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MappedDevelop {
+    pub settings: DevelopSettings,
+    /// Adjustments set in Lightroom that Safelight doesn't have (yet).
+    pub unsupported: Vec<&'static str>,
+}
+
+/// Map one photo's Lightroom settings. `None` if the text doesn't parse.
+pub fn map_develop(text: &str) -> Option<MappedDevelop> {
+    let lua = parse_settings(text)?;
+    let num = |k: &str| match lua.get(k) {
+        Some(Lua::Num(n)) => Some(*n as f32),
+        _ => None,
+    };
+    let string = |k: &str| match lua.get(k) {
+        Some(Lua::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let set = |k: &str| num(k).is_some_and(|v| v.abs() > 1e-6);
+    let mut s = DevelopSettings::default();
+    let mut unsupported = Vec::new();
+
+    match string("WhiteBalance") {
+        None | Some("As Shot") => {}
+        Some(_) => match (num("Temperature"), num("Tint")) {
+            // Raw files: absolute Kelvin. Rendered files (JPEG...) use a relative
+            // −100…100 scale with no Safelight equivalent.
+            (Some(k), tint) if k >= 1000.0 => {
+                s.white_balance = WhiteBalance::Temperature {
+                    kelvin: k,
+                    tint: tint.unwrap_or(0.0),
+                }
+            }
+            (Some(_), _) => unsupported.push("white balance (rendered file)"),
+            _ => {}
+        },
+    }
+    if num("Exposure2012").is_some() || num("Highlights2012").is_some() {
+        s.exposure = num("Exposure2012").unwrap_or(0.0);
+        s.contrast = num("Contrast2012").unwrap_or(0.0);
+        s.highlights = num("Highlights2012").unwrap_or(0.0);
+        s.shadows = num("Shadows2012").unwrap_or(0.0);
+        s.whites = num("Whites2012").unwrap_or(0.0);
+        s.blacks = num("Blacks2012").unwrap_or(0.0);
+    } else if set("Exposure") || set("Recovery") || set("FillLight") {
+        // Process 2010 and older: only exposure means the same thing.
+        s.exposure = num("Exposure").unwrap_or(0.0);
+        unsupported.push("process version 2010 tone");
+    }
+    s.vibrance = num("Vibrance").unwrap_or(0.0);
+    s.saturation = num("Saturation").unwrap_or(0.0);
+
+    // Sharpening / noise reduction, only where changed from Lightroom's defaults
+    // (it applies 40 sharpening and 25 color NR to every raw).
+    let sharpness = num("Sharpness").unwrap_or(40.0);
+    let radius = num("SharpenRadius").unwrap_or(1.0);
+    let masking = num("SharpenEdgeMasking").unwrap_or(0.0);
+    let luma = num("LuminanceSmoothing").unwrap_or(0.0);
+    let color = num("ColorNoiseReduction").unwrap_or(25.0);
+    let detail_changed = sharpness != 40.0 || radius != 1.0 || masking != 0.0;
+    s.detail = Detail {
+        sharpen: if detail_changed { sharpness } else { 0.0 },
+        sharpen_radius: radius.clamp(0.5, 3.0),
+        masking: if detail_changed { masking } else { 0.0 },
+        noise: luma,
+        color_noise: if color != 25.0 { color } else { 0.0 },
+    };
+
+    // What Lightroom has that Safelight doesn't map yet.
+    let curve_linear = |k: &str| match lua.get(k) {
+        None => true,
+        Some(Lua::Table(points)) => {
+            let v: Vec<f64> = points
+                .iter()
+                .filter_map(|(_, p)| match p {
+                    Lua::Num(n) => Some(*n),
+                    _ => None,
+                })
+                .collect();
+            v.is_empty() || v == [0.0, 0.0, 255.0, 255.0]
+        }
+        _ => true,
+    };
+    let checks: [(&'static str, bool); 12] = [
+        ("clarity", set("Clarity2012")),
+        ("texture", set("Texture")),
+        ("dehaze", set("Dehaze")),
+        (
+            "tone curve",
+            !curve_linear("ToneCurvePV2012")
+                || !curve_linear("ToneCurvePV2012Red")
+                || !curve_linear("ToneCurvePV2012Green")
+                || !curve_linear("ToneCurvePV2012Blue")
+                || [
+                    "ParametricShadows",
+                    "ParametricDarks",
+                    "ParametricLights",
+                    "ParametricHighlights",
+                ]
+                .iter()
+                .any(|k| set(k)),
+        ),
+        (
+            "HSL / color mixer",
+            [
+                "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
+            ]
+            .iter()
+            .any(|c| {
+                set(&format!("HueAdjustment{c}"))
+                    || set(&format!("SaturationAdjustment{c}"))
+                    || set(&format!("LuminanceAdjustment{c}"))
+            }),
+        ),
+        (
+            "color grading",
+            [
+                "ColorGradeGlobalSat",
+                "ColorGradeGlobalLum",
+                "ColorGradeMidtoneSat",
+                "ColorGradeMidtoneLum",
+                "ColorGradeShadowLum",
+                "ColorGradeHighlightLum",
+                "SplitToningShadowSaturation",
+                "SplitToningHighlightSaturation",
+            ]
+            .iter()
+            .any(|k| set(k)),
+        ),
+        (
+            "black & white",
+            matches!(lua.get("ConvertToGrayscale"), Some(Lua::Bool(true))),
+        ),
+        (
+            "vignette / grain",
+            set("PostCropVignetteAmount") || set("VignetteAmount") || set("GrainAmount"),
+        ),
+        ("lens corrections", num("LensProfileEnable") == Some(1.0)),
+        ("crop", matches!(lua.get("HasCrop"), Some(Lua::Bool(true)))),
+        (
+            "masks",
+            matches!(lua.get("MaskGroupBasedCorrections"), Some(Lua::Table(t)) if !t.is_empty()),
+        ),
+        (
+            "spot removal",
+            matches!(lua.get("RetouchInfo"), Some(Lua::Table(t)) if !t.is_empty()),
+        ),
+    ];
+    unsupported.extend(checks.iter().filter(|(_, on)| *on).map(|(name, _)| *name));
+    Some(MappedDevelop {
+        settings: s,
+        unsupported,
+    })
+}
+
+/// Tally of unsupported adjustments across many photos.
+pub fn tally(into: &mut BTreeMap<String, u64>, unsupported: &[&'static str]) {
+    for u in unsupported {
+        *into.entry((*u).to_owned()).or_default() += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"s = { AutoLateralCA = 0,
+Blacks2012 = -11,
+CameraProfile = "Adobe Standard",
+ColorNoiseReduction = 25,
+Contrast2012 = 6,
+ConvertToGrayscale = false,
+Exposure2012 = 1.09,
+Highlights2012 = -58,
+LensBlur = {  },
+Look = { Amount = 1,
+Group = { ["x-default"] = "Profiles" },
+Name = "Adobe Color",
+Parameters = { ToneCurvePV2012 = { 0,
+0,
+22,
+16,
+255,
+255 } } },
+Shadows2012 = 57,
+Sharpness = 40,
+SharpenRadius = 1,
+Temperature = 4054,
+Tint = 0,
+ToneCurvePV2012 = { 0,
+0,
+255,
+255 },
+Vibrance = 15,
+WhiteBalance = "Custom",
+Whites2012 = 6 }
+"#;
+
+    #[test]
+    fn parses_lightroom_lua() {
+        let t = parse_settings(SAMPLE).unwrap();
+        assert_eq!(t.get("Exposure2012"), Some(&Lua::Num(1.09)));
+        assert_eq!(
+            t.get("Look")
+                .and_then(|l| l.get("Group"))
+                .and_then(|g| g.get("x-default")),
+            Some(&Lua::Str("Profiles".into()))
+        );
+        assert!(parse_settings(r#"s = { a = "q\"uote", b = { 1, 2, }, c = -2.5e1 }"#).is_some());
+        assert!(parse_settings("s = { a = ").is_none());
+    }
+
+    #[test]
+    fn maps_basic_panel_and_defaults() {
+        let m = map_develop(SAMPLE).unwrap();
+        let s = &m.settings;
+        assert_eq!(
+            (
+                s.exposure,
+                s.contrast,
+                s.highlights,
+                s.shadows,
+                s.whites,
+                s.blacks
+            ),
+            (1.09, 6.0, -58.0, 57.0, 6.0, -11.0)
+        );
+        assert_eq!(s.vibrance, 15.0);
+        assert_eq!(
+            s.white_balance,
+            WhiteBalance::Temperature {
+                kelvin: 4054.0,
+                tint: 0.0
+            }
+        );
+        assert_eq!(
+            s.process,
+            safelight_pipeline::CURRENT_PROCESS,
+            "PV2012 highlights are local"
+        );
+        assert!(
+            s.detail.is_identity(),
+            "Lightroom's default sharpening isn't an edit"
+        );
+        assert!(
+            m.unsupported.is_empty(),
+            "the profile's own curve isn't the user's: {:?}",
+            m.unsupported
+        );
+    }
+
+    #[test]
+    fn reports_what_it_cannot_map() {
+        let m = map_develop(
+            r#"s = { WhiteBalance = "As Shot", Exposure2012 = 0, Clarity2012 = 20,
+                ToneCurvePV2012 = { 0, 10, 255, 255 }, HueAdjustmentRed = -5, HasCrop = true,
+                Sharpness = 70, ColorNoiseReduction = 40, Temperature = 12, Tint = 3 }"#,
+        )
+        .unwrap();
+        assert_eq!(m.settings.white_balance, WhiteBalance::AsShot);
+        assert_eq!(m.settings.detail.sharpen, 70.0);
+        assert_eq!(m.settings.detail.color_noise, 40.0);
+        assert_eq!(
+            m.unsupported,
+            vec!["clarity", "tone curve", "HSL / color mixer", "crop"]
+        );
+        // A JPEG's relative white balance has no equivalent.
+        let jpeg =
+            map_develop(r#"s = { WhiteBalance = "Custom", Temperature = 12, Tint = 3 }"#).unwrap();
+        assert_eq!(jpeg.settings.white_balance, WhiteBalance::AsShot);
+        assert_eq!(jpeg.unsupported, vec!["white balance (rendered file)"]);
+    }
+}

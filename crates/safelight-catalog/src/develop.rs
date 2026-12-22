@@ -30,7 +30,7 @@ pub struct Preset {
     pub groups: SettingGroups,
 }
 
-fn to_json(settings: &DevelopSettings) -> Result<String> {
+pub(crate) fn to_json(settings: &DevelopSettings) -> Result<String> {
     serde_json::to_string(settings).map_err(|e| CatalogError::Invalid(e.to_string()))
 }
 

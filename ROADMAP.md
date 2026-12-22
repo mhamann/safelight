@@ -294,8 +294,8 @@ Remaining for Stage 3:
 ## Stage 5: Develop v2
 
 Slices, in order: crop & straighten → auto tone → sharpening & noise reduction →
-Lightroom develop settings & preset (`.xmp`) import → DCP camera profiles → lens
-corrections (lensfun).
+Lightroom develop settings → DCP camera profiles → lens corrections (lensfun) →
+Lightroom preset (`.xmp`) import.
 
 ### Slice A: crop & straighten ✅
 
@@ -362,6 +362,27 @@ corrections (lensfun).
       of a look).
 - Later: a detail-preserving luma NR (non-local means / wavelets) for very high ISO;
       demosaic-aware sharpening.
+
+### Slice D: Lightroom develop settings ✅
+
+- [x] `safelight import-lightroom` now brings edits too (`catalog::lightroom_develop`).
+      It parses Lightroom's Lua develop records and maps white balance (Kelvin/tint
+      for raws), the PV2012 Basic panel (onto process version 2: Lightroom's
+      Highlights/Shadows are local too), presence, and sharpening/NR where they differ
+      from Lightroom's defaults (its default 40 sharpening / 25 color NR isn't treated
+      as an edit). Photos that already have a Safelight edit keep it
+      (`--overwrite-develop` to replace). Each import is a history step ("Imported
+      from Lightroom"). Previews of imported edits are rebuilt; `--no-develop` skips
+      all of this.
+- [x] Adjustments with no equivalent are counted per kind and printed. On the real
+      catalog (1,361 photos, 1,017 matched): 171 edits imported; not carried over:
+      lens corrections 66, HSL 28, clarity 20, tone curve 20, texture 19, masks 5,
+      spot removal 2, color grading 1. 12 s including preview rebuilds.
+- Approximate by nature: values carry over 1:1, but the engines differ. White
+      balance in particular uses Safelight's own temperature model rather than
+      Lightroom's camera profiles, so a custom Kelvin renders a little differently
+      (DCP profiles, Slice E, close most of that gap). Crops aren't mapped yet (none
+      in the test catalog to verify Lightroom's crop coordinates against).
 
 ## Stage 6: Advanced
 

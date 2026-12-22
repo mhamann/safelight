@@ -1,8 +1,9 @@
 //! One-way import of library data from a Lightroom Classic catalog (`.lrcat`).
 //!
-//! Brings over ratings, pick/reject flags, color labels, captions, keywords and manual
-//! collections for photos Safelight has already scanned. Develop settings are out of
-//! scope until Safelight has a develop pipeline to map them onto (Stage 5).
+//! Brings over ratings, pick/reject flags, color labels, captions, keywords, manual
+//! collections and develop settings (what maps onto Safelight's; see
+//! [`crate::lightroom_develop`]) for photos Safelight has already scanned. A photo
+//! that already has a Safelight edit keeps it unless asked otherwise.
 //!
 //! The `.lrcat` is opened read-only and `immutable`, so this is safe to run while
 //! Lightroom has the catalog open, and it can never modify the catalog.
@@ -20,6 +21,10 @@ use crate::{Catalog, CatalogError, Result, fts, join_file_path, now};
 pub struct LightroomImportOptions {
     /// Report what would change without writing anything.
     pub dry_run: bool,
+    /// Don't import develop settings.
+    pub skip_develop: bool,
+    /// Replace edits made in Safelight with Lightroom's.
+    pub overwrite_develop: bool,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -41,6 +46,15 @@ pub struct LightroomImportReport {
     pub collection_links: u64,
     pub smart_collections_skipped: Vec<String>,
     pub unknown_color_labels: Vec<String>,
+    /// Photos whose Lightroom edit was imported.
+    pub develop_edits: u64,
+    /// Photos that already had a Safelight edit, left alone.
+    pub develop_kept: u64,
+    /// Lightroom adjustments with no Safelight equivalent: how many photos use each.
+    pub develop_unsupported: std::collections::BTreeMap<String, u64>,
+    /// The photos whose edit changed (their previews need rebuilding).
+    #[serde(skip)]
+    pub edited: Vec<PhotoId>,
 }
 
 /// `(photo, rating, flag, label, caption)`; `None` means "leave as is".
@@ -293,6 +307,44 @@ impl Catalog {
             })?
             .collect::<rusqlite::Result<_>>()?;
 
+        // --- Develop settings ---------------------------------------------------------
+        let mut develop_plan: Vec<(PhotoId, safelight_pipeline::DevelopSettings)> = Vec::new();
+        if !opts.skip_develop {
+            let existing: HashSet<PhotoId> = self
+                .conn
+                .prepare("SELECT photo_id FROM develop")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut stmt = lr.prepare(
+                "SELECT image, text FROM Adobe_imageDevelopSettings WHERE text IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut planned = HashSet::new();
+            for row in rows {
+                let (image, text) = row?;
+                let Some(&photo_id) = matched.get(&image) else {
+                    continue;
+                };
+                let Some(mapped) = crate::lightroom_develop::map_develop(&text) else {
+                    continue;
+                };
+                crate::lightroom_develop::tally(
+                    &mut report.develop_unsupported,
+                    &mapped.unsupported,
+                );
+                if mapped.settings.is_default() || !planned.insert(photo_id) {
+                    continue;
+                }
+                if existing.contains(&photo_id) && !opts.overwrite_develop {
+                    report.develop_kept += 1;
+                    continue;
+                }
+                develop_plan.push((photo_id, mapped.settings));
+            }
+            report.develop_edits = develop_plan.len() as u64;
+            report.edited = develop_plan.iter().map(|(id, _)| *id).collect();
+        }
+
         // --- Plan -------------------------------------------------------------------
         let mut field_updates: Vec<FieldUpdate> = Vec::new();
         for img in &images {
@@ -389,6 +441,18 @@ impl Catalog {
             )?;
             touched.insert(*photo_id);
         }
+        for (photo_id, settings) in &develop_plan {
+            let json = crate::develop::to_json(settings)?;
+            tx.execute(
+                "INSERT INTO develop (photo_id, settings, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (photo_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
+                params![photo_id, json, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO develop_history (photo_id, settings, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![photo_id, json, "Imported from Lightroom", ts],
+            )?;
+        }
         for id in touched {
             fts::refresh(&tx, id)?;
         }
@@ -417,7 +481,8 @@ mod tests {
              CREATE TABLE AgLibraryCollection (id_local INTEGER PRIMARY KEY, parent INTEGER, name TEXT,
                  creationId TEXT, systemOnly);
              CREATE TABLE AgLibraryCollectionImage (id_local INTEGER PRIMARY KEY, collection INTEGER,
-                 image INTEGER, positionInCollection);",
+                 image INTEGER, positionInCollection);
+             CREATE TABLE Adobe_imageDevelopSettings (id_local INTEGER PRIMARY KEY, image INTEGER, text);",
         )
         .unwrap();
         let root = format!("{}/", photo_root.canonicalize().unwrap().display());
@@ -436,7 +501,10 @@ mod tests {
              INSERT INTO AgLibraryCollection VALUES (1, NULL, 'Family', 'com.adobe.ag.library.group', 0),
                  (2, 1, 'Cards', 'com.adobe.ag.library.collection', 0),
                  (3, NULL, 'Five stars', 'com.adobe.ag.library.smart_collection', 0);
-             INSERT INTO AgLibraryCollectionImage VALUES (1, 2, 10, 1.0), (2, 2, 11, 2.0);",
+             INSERT INTO AgLibraryCollectionImage VALUES (1, 2, 10, 1.0), (2, 2, 11, 2.0);
+             INSERT INTO Adobe_imageDevelopSettings VALUES
+                 (1, 10, 's = { WhiteBalance = \"As Shot\", Exposure2012 = 0.5, Highlights2012 = -30, Clarity2012 = 15 }'),
+                 (2, 11, 's = { WhiteBalance = \"As Shot\", Exposure2012 = 0, Sharpness = 40, ColorNoiseReduction = 25 }');",
         )
         .unwrap();
     }
@@ -453,7 +521,13 @@ mod tests {
         fake_lrcat(&lrcat, &lib);
 
         let dry = cat
-            .import_lightroom(&lrcat, &LightroomImportOptions { dry_run: true })
+            .import_lightroom(
+                &lrcat,
+                &LightroomImportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(
             (
@@ -466,7 +540,20 @@ mod tests {
         );
         assert_eq!(cat.stats().unwrap().rated, 0, "dry run writes nothing");
 
+        // b.jpg already has a Safelight edit: it's kept.
+        let b = cat
+            .photo_id_for_path(&lib.join("2025/b.jpg"))
+            .unwrap()
+            .unwrap();
+        let mine = safelight_pipeline::DevelopSettings {
+            exposure: -1.0,
+            ..Default::default()
+        };
+        cat.set_develop(&[b], &mine, None).unwrap();
         let r = cat.import_lightroom(&lrcat, &Default::default()).unwrap();
+        // a.jpg gets Lightroom's edit; b.jpg's Lightroom record is all defaults anyway.
+        assert_eq!((r.develop_edits, r.develop_kept), (1, 0));
+        assert_eq!(r.develop_unsupported.get("clarity"), Some(&1));
         assert_eq!(
             (r.ratings, r.flags, r.color_labels, r.captions),
             (1, 2, 1, 1)
@@ -493,8 +580,24 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
 
-        // Idempotent.
-        cat.import_lightroom(&lrcat, &Default::default()).unwrap();
+        let dev = cat.develop_settings(a).unwrap();
+        assert_eq!((dev.exposure, dev.highlights), (0.5, -30.0));
+        assert_eq!(cat.develop_settings(b).unwrap(), mine);
+        assert_eq!(r.edited, vec![a]);
+
+        // Idempotent; a second run keeps the now-existing edit.
+        let again = cat.import_lightroom(&lrcat, &Default::default()).unwrap();
         assert_eq!(cat.photo(a).unwrap().keywords.len(), 1);
+        assert_eq!((again.develop_edits, again.develop_kept), (0, 1));
+        let forced = cat
+            .import_lightroom(
+                &lrcat,
+                &LightroomImportOptions {
+                    overwrite_develop: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(forced.develop_edits, 1);
     }
 }

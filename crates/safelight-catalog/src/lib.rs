@@ -21,6 +21,7 @@ mod export;
 mod fts;
 mod import;
 mod lightroom;
+pub mod lightroom_develop;
 mod query;
 mod scan;
 
