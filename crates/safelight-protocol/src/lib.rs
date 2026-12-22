@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -150,6 +150,11 @@ pub enum Request {
     DeletePreset {
         preset: i64,
     },
+    /// Import Lightroom / Camera Raw presets: `(file name, XMP text)` pairs. Answered
+    /// with `PresetsImported`; everyone gets `PresetsChanged`.
+    ImportPresets {
+        files: Vec<(String, String)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +185,14 @@ pub enum Response {
     ImportPlan(ImportPlan),
     ImportStarted,
     Develop(DevelopInfo),
+    /// Answer to `ImportPresets`.
+    PresetsImported {
+        imported: Vec<String>,
+        skipped: Vec<String>,
+        /// Lightroom adjustments the presets use that Safelight doesn't have, with how
+        /// many presets use each.
+        unsupported: Vec<(String, u64)>,
+    },
     /// Answer to `Auto`.
     AutoSettings {
         id: PhotoId,

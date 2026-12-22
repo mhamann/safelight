@@ -423,3 +423,5 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .dev-check { display: flex; align-items: center; gap: 8px; margin: 4px 16px 0; font-size: 12px; }
 .dev-check .value { margin-left: auto; color: var(--muted); font-size: 11px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dev-check input:disabled + span { opacity: 0.5; }
+
+.hidden-input { display: none; }

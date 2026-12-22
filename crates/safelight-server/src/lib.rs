@@ -427,6 +427,16 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 .await?;
             state.presets_changed().await
         }
+        Request::ImportPresets { files } => {
+            let report = state.write(move |c| c.import_presets(&files)).await?;
+            // Tell everyone (including the requester's other tabs) about the new list.
+            state.presets_changed().await?;
+            Ok(Response::PresetsImported {
+                imported: report.imported,
+                skipped: report.skipped,
+                unsupported: report.unsupported.into_iter().collect(),
+            })
+        }
         Request::DeletePreset { preset } => {
             state.write(move |c| c.delete_preset(preset)).await?;
             state.presets_changed().await

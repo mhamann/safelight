@@ -25,7 +25,7 @@ pub mod lightroom_develop;
 mod query;
 mod scan;
 
-pub use develop::{HistoryEntry, Preset, Snapshot};
+pub use develop::{HistoryEntry, Preset, PresetImportReport, Snapshot};
 pub use export::{ExportFormat, ExportOptions, Exported};
 pub use import::{ImportOptions, ImportReport};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};

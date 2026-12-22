@@ -260,6 +260,56 @@ pub fn PresetsPanel(
         }
     });
     let creating = RwSignal::new(false);
+    let import_status = RwSignal::new(None::<String>);
+    let file_input = NodeRef::<leptos::html::Input>::new();
+    // Lightroom / Camera Raw presets: read the chosen .xmp files here, map them on
+    // the server.
+    let import = move |_| {
+        let Some(input) = file_input.get_untracked() else {
+            return;
+        };
+        let Some(list) = input.files() else { return };
+        let files: Vec<web_sys::File> = (0..list.length()).filter_map(|i| list.get(i)).collect();
+        input.set_value("");
+        if files.is_empty() {
+            return;
+        }
+        import_status.set(Some("Importing…".into()));
+        leptos::task::spawn_local(async move {
+            let mut texts = Vec::new();
+            for f in files {
+                if let Ok(text) = wasm_bindgen_futures::JsFuture::from(f.text()).await
+                    && let Some(text) = text.as_string()
+                {
+                    texts.push((f.name(), text));
+                }
+            }
+            let msg = match api::request(Request::ImportPresets { files: texts }).await {
+                Ok(Response::PresetsImported {
+                    imported,
+                    skipped,
+                    unsupported,
+                }) => {
+                    let mut m = format!(
+                        "Imported {} preset{}",
+                        imported.len(),
+                        if imported.len() == 1 { "" } else { "s" }
+                    );
+                    if !skipped.is_empty() {
+                        m.push_str(&format!(", skipped {}", skipped.len()));
+                    }
+                    if !unsupported.is_empty() {
+                        let names: Vec<String> = unsupported.into_iter().map(|(k, _)| k).collect();
+                        m.push_str(&format!(". Not carried over: {}", names.join(", ")));
+                    }
+                    m
+                }
+                Ok(_) => "Imported".into(),
+                Err(e) => format!("Import failed: {e}"),
+            };
+            let _ = import_status.try_set(Some(msg));
+        });
+    };
     let save = Callback::new(move |(name, groups): (String, SettingGroups)| {
         let settings = settings.get_untracked();
         creating.set(false);
@@ -291,9 +341,21 @@ pub fn PresetsPanel(
         <details class="dev-section" open>
             <summary>
                 "Presets"
-                <button class="mini" title="Save the current settings as a preset"
-                    on:click=move |ev| { ev.prevent_default(); creating.update(|c| *c = !*c) }>"+"</button>
+                <span class="mini-group">
+                    <button class="mini" title="Import Lightroom / Camera Raw presets (.xmp)"
+                        on:click=move |ev| {
+                            ev.prevent_default();
+                            if let Some(i) = file_input.get_untracked() {
+                                i.click();
+                            }
+                        }>"Import…"</button>
+                    <button class="mini" title="Save the current settings as a preset"
+                        on:click=move |ev| { ev.prevent_default(); creating.update(|c| *c = !*c) }>"+"</button>
+                </span>
+                <input type="file" accept=".xmp" multiple class="hidden-input" node_ref=file_input
+                    on:change=import />
             </summary>
+            {move || import_status.get().map(|m| view! { <div class="dev-status">{m}</div> })}
             <Show when=move || creating.get()>
                 <GroupForm submit_label="Save preset" initial=SettingGroups::default() with_name=true
                     on_submit=save on_cancel=Callback::new(move |_| creating.set(false)) />

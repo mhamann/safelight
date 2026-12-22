@@ -205,7 +205,11 @@ pub struct MappedDevelop {
 
 /// Map one photo's Lightroom settings. `None` if the text doesn't parse.
 pub fn map_develop(text: &str) -> Option<MappedDevelop> {
-    let lua = parse_settings(text)?;
+    Some(map_settings(&parse_settings(text)?))
+}
+
+/// Map an already-parsed settings table.
+pub fn map_settings(lua: &Lua) -> MappedDevelop {
     let num = |k: &str| match lua.get(k) {
         Some(Lua::Num(n)) => Some(*n as f32),
         _ => None,
@@ -254,8 +258,15 @@ pub fn map_develop(text: &str) -> Option<MappedDevelop> {
         }
     }
     s.lens_correction = num("LensProfileEnable") == Some(1.0);
+    // Black & white: Safelight has no channel mixer, but full desaturation is the
+    // same conversion with an even mix.
+    let grayscale = matches!(lua.get("ConvertToGrayscale"), Some(Lua::Bool(true)));
     s.vibrance = num("Vibrance").unwrap_or(0.0);
     s.saturation = num("Saturation").unwrap_or(0.0);
+    if grayscale {
+        s.saturation = -100.0;
+        s.vibrance = 0.0;
+    }
 
     // Sharpening / noise reduction, only where changed from Lightroom's defaults
     // (it applies 40 sharpening and 25 color NR to every raw).
@@ -335,8 +346,13 @@ pub fn map_develop(text: &str) -> Option<MappedDevelop> {
             .any(|k| set(k)),
         ),
         (
-            "black & white",
-            matches!(lua.get("ConvertToGrayscale"), Some(Lua::Bool(true))),
+            "black & white mixer",
+            grayscale
+                && [
+                    "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
+                ]
+                .iter()
+                .any(|c| set(&format!("GrayMixer{c}"))),
         ),
         (
             "vignette / grain",
@@ -358,9 +374,141 @@ pub fn map_develop(text: &str) -> Option<MappedDevelop> {
         ),
     ];
     unsupported.extend(checks.iter().filter(|(_, on)| *on).map(|(name, _)| *name));
-    Some(MappedDevelop {
+    MappedDevelop {
         settings: s,
         unsupported,
+    }
+}
+
+/// A Lightroom / Camera Raw preset (`.xmp`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct XmpPreset {
+    pub name: String,
+    pub group: Option<String>,
+    pub mapped: MappedDevelop,
+    /// Which groups the preset sets (presets carry only some settings).
+    pub groups: safelight_pipeline::SettingGroups,
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The `x-default` text of an `<crs:{tag}><rdf:Alt><rdf:li ...>text</rdf:li>`.
+fn alt_text(xml: &str, tag: &str) -> Option<String> {
+    let start = xml.find(&format!("<crs:{tag}>"))?;
+    let rest = &xml[start..];
+    let end = rest.find(&format!("</crs:{tag}>"))?;
+    let body = &rest[..end];
+    let li = body.find("<rdf:li")?;
+    let open_end = body[li..].find('>')? + li;
+    if body[li..open_end].ends_with('/') {
+        return None; // empty
+    }
+    let close = body[open_end..].find("</rdf:li>")? + open_end;
+    let text = unescape(body[open_end + 1..close].trim());
+    (!text.is_empty()).then_some(text)
+}
+
+/// Parse an XMP preset into the same table the catalog records use, then map it.
+pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
+    let desc = xml.find("<rdf:Description")?;
+    let head_end = xml[desc..].find('>')? + desc;
+    let head = &xml[desc..head_end];
+    let mut entries: Vec<(Option<String>, Lua)> = Vec::new();
+    // crs:Key="value" attributes.
+    let mut rest = head;
+    while let Some(i) = rest.find("crs:") {
+        rest = &rest[i + 4..];
+        let Some(eq) = rest.find("=\"") else { break };
+        let key = rest[..eq].trim().to_owned();
+        let after = &rest[eq + 2..];
+        let Some(close) = after.find('"') else { break };
+        let raw = unescape(&after[..close]);
+        rest = &after[close..];
+        if key.contains(char::is_whitespace) {
+            continue;
+        }
+        let value = match raw.as_str() {
+            "True" | "true" => Lua::Bool(true),
+            "False" | "false" => Lua::Bool(false),
+            v => match v.trim_start_matches('+').parse::<f64>() {
+                Ok(n) => Lua::Num(n),
+                Err(_) => Lua::Str(raw.clone()),
+            },
+        };
+        entries.push((Some(key), value));
+    }
+    // Tone curves are element sequences of "x, y" points.
+    for curve in [
+        "ToneCurvePV2012",
+        "ToneCurvePV2012Red",
+        "ToneCurvePV2012Green",
+        "ToneCurvePV2012Blue",
+    ] {
+        let open = format!("<crs:{curve}>");
+        if let Some(start) = xml.find(&open) {
+            let body = &xml[start..];
+            let end = body.find(&format!("</crs:{curve}>")).unwrap_or(body.len());
+            let points: Vec<(Option<String>, Lua)> = body[..end]
+                .split("<rdf:li>")
+                .skip(1)
+                .filter_map(|li| li.split("</rdf:li>").next())
+                .flat_map(|p| {
+                    p.split(',')
+                        .map(|n| n.trim().parse::<f64>().ok())
+                        .collect::<Vec<_>>()
+                })
+                .flatten()
+                .map(|n| (None, Lua::Num(n)))
+                .collect();
+            entries.push((Some(curve.to_owned()), Lua::Table(points)));
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let has = |k: &str| entries.iter().any(|(key, _)| key.as_deref() == Some(k));
+    let any = |ks: &[&str]| ks.iter().any(|k| has(k));
+    let groups = safelight_pipeline::SettingGroups {
+        white_balance: any(&["WhiteBalance", "Temperature", "Tint"]),
+        exposure: has("Exposure2012"),
+        tone: any(&[
+            "Contrast2012",
+            "Highlights2012",
+            "Shadows2012",
+            "Whites2012",
+            "Blacks2012",
+        ]),
+        presence: any(&[
+            "Vibrance",
+            "Saturation",
+            "CameraProfile",
+            "ConvertToGrayscale",
+        ]),
+        highlight_mode: false,
+        crop: has("HasCrop"),
+        detail: any(&[
+            "Sharpness",
+            "SharpenRadius",
+            "SharpenEdgeMasking",
+            "LuminanceSmoothing",
+            "ColorNoiseReduction",
+        ]),
+        lens: has("LensProfileEnable"),
+    };
+    let lua = Lua::Table(entries);
+    let mapped = map_settings(&lua);
+    let name = alt_text(xml, "Name").unwrap_or_else(|| "Imported preset".to_owned());
+    Some(XmpPreset {
+        name,
+        group: alt_text(xml, "Group"),
+        mapped,
+        groups,
     })
 }
 
@@ -481,5 +629,31 @@ Whites2012 = 6 }
             map_develop(r#"s = { WhiteBalance = "Custom", Temperature = 12, Tint = 3 }"#).unwrap();
         assert_eq!(jpeg.settings.white_balance, WhiteBalance::AsShot);
         assert_eq!(jpeg.unsupported, vec!["white balance (rendered file)"]);
+    }
+
+    #[test]
+    fn parses_xmp_presets() {
+        let xml = r#"<x:xmpmeta><rdf:RDF><rdf:Description rdf:about=""
+           crs:PresetType="Normal" crs:Version="10.3"
+           crs:Exposure2012="+0.35" crs:Contrast2012="+20" crs:Blacks2012="-25"
+           crs:Clarity2012="-30" crs:Vibrance="+10" crs:ConvertToGrayscale="True"
+           crs:HasSettings="True">
+           <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">B&amp;W Soft</rdf:li></rdf:Alt></crs:Name>
+           <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">B&amp;W</rdf:li></rdf:Alt></crs:Group>
+           <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>128, 140</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
+           </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let p = parse_xmp_preset(xml).unwrap();
+        assert_eq!(p.name, "B&W Soft");
+        assert_eq!(p.group.as_deref(), Some("B&W"));
+        let s = &p.mapped.settings;
+        assert_eq!((s.exposure, s.contrast, s.blacks), (0.35, 20.0, -25.0));
+        assert_eq!(
+            (s.saturation, s.vibrance),
+            (-100.0, 0.0),
+            "B&W by desaturation"
+        );
+        assert!(p.groups.exposure && p.groups.tone && p.groups.presence);
+        assert!(!p.groups.white_balance && !p.groups.detail && !p.groups.crop);
+        assert_eq!(p.mapped.unsupported, vec!["clarity", "tone curve"]);
     }
 }

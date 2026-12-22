@@ -161,6 +161,12 @@ enum Command {
         #[arg(long)]
         overwrite_develop: bool,
     },
+    /// Import Lightroom / Camera Raw presets (`.xmp` files, or folders of them) as
+    /// Safelight presets.
+    ImportPresets {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Check database integrity and rebuild the search index.
     Maintain,
     /// Run the server: web app, previews, and the live-sync API.
@@ -791,6 +797,52 @@ fn run(cli: Cli) -> Result<()> {
                         println!("    {e}");
                     }
                 }
+            }
+        }
+        Command::ImportPresets { paths } => {
+            fn collect(path: &Path, out: &mut Vec<PathBuf>) {
+                if path.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(path) {
+                        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                        entries.sort();
+                        for e in entries {
+                            collect(&e, out);
+                        }
+                    }
+                } else if path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("xmp"))
+                {
+                    out.push(path.to_owned());
+                }
+            }
+            let mut files = Vec::new();
+            for p in &paths {
+                collect(p, &mut files);
+            }
+            let texts: Vec<(String, String)> = files
+                .iter()
+                .filter_map(|f| {
+                    let name = f.file_name()?.to_string_lossy().into_owned();
+                    Some((name, std::fs::read_to_string(f).ok()?))
+                })
+                .collect();
+            let r = cat.import_presets(&texts)?;
+            println!(
+                "imported {} presets, skipped {}",
+                r.imported.len(),
+                r.skipped.len()
+            );
+            for s in r.skipped.iter().take(10) {
+                println!("  skipped {s}");
+            }
+            if !r.unsupported.is_empty() {
+                let list: Vec<String> = r
+                    .unsupported
+                    .iter()
+                    .map(|(k, n)| format!("{k} ({n})"))
+                    .collect();
+                println!("not carried over: {}", list.join(", "));
             }
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),

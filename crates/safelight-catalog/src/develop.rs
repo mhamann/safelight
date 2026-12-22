@@ -22,6 +22,15 @@ pub struct Snapshot {
     pub settings: DevelopSettings,
 }
 
+/// What [`Catalog::import_presets`] did.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PresetImportReport {
+    pub imported: Vec<String>,
+    pub skipped: Vec<String>,
+    /// Lightroom adjustments the presets use that Safelight doesn't have.
+    pub unsupported: std::collections::BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Preset {
     pub id: i64,
@@ -266,6 +275,33 @@ impl Catalog {
             params![name, to_json(settings)?, groups, ts],
             |r| r.get(0),
         )?)
+    }
+
+    /// Import Lightroom / Camera Raw presets (`(file name, XMP text)` pairs) as
+    /// Safelight presets, named `Group: Name`. Presets with nothing Safelight can apply
+    /// (e.g. only a B&W mixer) are skipped.
+    pub fn import_presets(&mut self, files: &[(String, String)]) -> Result<PresetImportReport> {
+        let mut report = PresetImportReport::default();
+        for (file, xml) in files {
+            let Some(p) = crate::lightroom_develop::parse_xmp_preset(xml) else {
+                report.skipped.push(format!("{file}: not a preset"));
+                continue;
+            };
+            crate::lightroom_develop::tally(&mut report.unsupported, &p.mapped.unsupported);
+            if p.groups.is_empty() {
+                report
+                    .skipped
+                    .push(format!("{}: nothing Safelight can apply", p.name));
+                continue;
+            }
+            let name = match &p.group {
+                Some(g) if !p.name.starts_with(g.as_str()) => format!("{g}: {}", p.name),
+                _ => p.name.clone(),
+            };
+            self.save_preset(&name, &p.mapped.settings, p.groups)?;
+            report.imported.push(name);
+        }
+        Ok(report)
     }
 
     pub fn delete_preset(&mut self, id: i64) -> Result<()> {

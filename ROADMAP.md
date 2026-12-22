@@ -291,11 +291,13 @@ Remaining for Stage 3:
 - [ ] Halo control for extreme local settings against busy edges (foliage on sky):
       multi-scale base or a per-edge blend toward the global response.
 
-## Stage 5: Develop v2
+## Stage 5: Develop v2 ✅
 
-Slices, in order: crop & straighten → auto tone → sharpening & noise reduction →
-Lightroom develop settings → DCP camera profiles → lens corrections (lensfun) →
-Lightroom preset (`.xmp`) import.
+Done, in order: crop & straighten → auto tone → sharpening & noise reduction →
+Lightroom develop settings → DCP camera profiles → lens corrections (Adobe LCP) →
+Lightroom preset (`.xmp`) import. What Lightroom edits still can't carry over (counted
+on the real catalog): tone curves, HSL, clarity/texture/dehaze, masks, spot removal,
+color grading. These are candidates for Stage 6.
 
 ### Slice A: crop & straighten ✅
 
@@ -429,6 +431,21 @@ Lightroom preset (`.xmp`) import.
 - [x] Browser: GPU vs server with corrections on, mean 1.6 levels.
 - Not yet: chromatic aberration (LCP has the model), amount sliders, manual
       corrections, lensfun's database for lenses Adobe lacks.
+
+### Slice G: Lightroom / Camera Raw presets ✅
+
+- [x] `.xmp` presets parse into the same table as Lightroom catalog records
+      (`crs:` attributes, tone-curve point sequences, localized name/group) and map
+      through the same code. Groups come from the fields the preset sets, so applying
+      it leaves the rest alone (granularity is Safelight's groups: a preset setting
+      only Blacks still sets the tone group). "Convert to Grayscale" maps to full
+      desaturation; the B&W channel mixer isn't carried over.
+- [x] `safelight import-presets <files or folders>`, and "Import…" in Develop's
+      Presets panel (reads the `.xmp`s in the browser; `ImportPresets` →
+      `PresetsImported`, everyone gets `PresetsChanged`). Presets with nothing
+      applicable are skipped, and unsupported adjustments are listed. Adobe's
+      built-ins: 57 imported, 15 skipped (pure curve / grain / default presets).
+      Protocol v11.
 
 ## Stage 6: Advanced
 
