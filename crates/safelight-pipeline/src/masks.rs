@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// Most masks per photo (the GPU's fixed uniform array).
 pub const MAX_MASKS: usize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MaskShape {
     /// Full effect on the `start` side, fading to none at `end` (display fractions).
     Linear { start: [f32; 2], end: [f32; 2] },
@@ -27,6 +27,114 @@ pub enum MaskShape {
         angle: f32,
         feather: f32,
     },
+    /// Painted: strokes rasterized into an alpha map (see [`Stroke`]).
+    Brush { strokes: Vec<Stroke> },
+}
+
+/// One brush stroke: a polyline on the displayed photo (fractions), its radius
+/// (long-edge fraction) and feather (0 hard … 1 soft); erasing strokes remove mask.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stroke {
+    pub points: Vec<[f32; 2]>,
+    pub radius: f32,
+    pub feather: f32,
+    #[serde(default)]
+    pub erase: bool,
+}
+
+/// Where a pixel is for masks: display position and size (long-edge units), and
+/// the brush masks' alpha maps.
+pub type MaskAt<'a> = ([f32; 2], [f32; 2], &'a [Option<Alpha>]);
+
+/// Long edge of brush masks' alpha maps.
+pub const BRUSH_EDGE: usize = 512;
+
+/// A rasterized brush mask on the displayed photo (`width × height` covers it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alpha {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<f32>,
+}
+
+impl Alpha {
+    /// Rasterize strokes for a display of `size` (long-edge units).
+    pub fn paint(strokes: &[Stroke], size: [f32; 2]) -> Alpha {
+        let (w, h) = (
+            ((BRUSH_EDGE as f32 * size[0]).round() as usize).max(1),
+            ((BRUSH_EDGE as f32 * size[1]).round() as usize).max(1),
+        );
+        let mut data = vec![0.0f32; w * h];
+        // Long-edge units → alpha pixels.
+        let px = BRUSH_EDGE as f32;
+        for s in strokes {
+            let r = (s.radius * px).max(0.5);
+            let inner = r * (1.0 - s.feather.clamp(0.0, 1.0));
+            let pts: Vec<[f32; 2]> = s
+                .points
+                .iter()
+                .map(|p| [p[0] * size[0] * px, p[1] * size[1] * px])
+                .collect();
+            let segments: Vec<([f32; 2], [f32; 2])> = match pts.len() {
+                0 => Vec::new(),
+                1 => vec![(pts[0], pts[0])],
+                _ => pts.windows(2).map(|w| (w[0], w[1])).collect(),
+            };
+            for (a, b) in segments {
+                let (x0, x1) = (a[0].min(b[0]) - r, a[0].max(b[0]) + r);
+                let (y0, y1) = (a[1].min(b[1]) - r, a[1].max(b[1]) + r);
+                let d = [b[0] - a[0], b[1] - a[1]];
+                let len2 = d[0] * d[0] + d[1] * d[1];
+                for y in (y0.floor().max(0.0) as usize)..(y1.ceil().max(0.0) as usize).min(h) {
+                    for x in (x0.floor().max(0.0) as usize)..(x1.ceil().max(0.0) as usize).min(w) {
+                        let p = [x as f32 + 0.5, y as f32 + 0.5];
+                        let t = if len2 > 0.0 {
+                            (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / len2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let q = [a[0] + d[0] * t - p[0], a[1] + d[1] * t - p[1]];
+                        let dist = (q[0] * q[0] + q[1] * q[1]).sqrt();
+                        if dist >= r {
+                            continue;
+                        }
+                        let v = if dist <= inner {
+                            1.0
+                        } else {
+                            1.0 - smoothstep((dist - inner) / (r - inner).max(1e-6))
+                        };
+                        let cell = &mut data[y * w + x];
+                        *cell = if s.erase {
+                            cell.min(1.0 - v)
+                        } else {
+                            cell.max(v)
+                        };
+                    }
+                }
+            }
+        }
+        Alpha {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    /// Bilinear lookup at display position `p` (long-edge units) on a display of
+    /// `size`. The GPU shader does exactly this.
+    #[inline]
+    pub fn sample(&self, p: [f32; 2], size: [f32; 2]) -> f32 {
+        let (w, h) = (self.width, self.height);
+        let x = (p[0] / size[0] * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let y = (p[1] / size[1] * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let at = |x: usize, y: usize| self.data[y * w + x];
+        let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+        let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+        top + (bottom - top) * ty
+    }
 }
 
 /// What a mask changes.
@@ -42,7 +150,7 @@ pub struct LocalAdjust {
     pub saturation: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mask {
     pub shape: MaskShape,
     /// Affect the outside instead.
@@ -131,8 +239,15 @@ impl Mask {
     /// display of `size`.
     #[inline]
     pub fn weight(&self, p: [f32; 2], size: [f32; 2]) -> f32 {
-        let w = match self.shape {
-            MaskShape::Linear { start, end } => {
+        self.weight_with(p, size, None)
+    }
+
+    /// [`Mask::weight`], with a brush mask's rasterized alpha.
+    #[inline]
+    pub fn weight_with(&self, p: [f32; 2], size: [f32; 2], alpha: Option<&Alpha>) -> f32 {
+        let w = match &self.shape {
+            MaskShape::Brush { .. } => alpha.map_or(0.0, |a| a.sample(p, size)),
+            &MaskShape::Linear { start, end } => {
                 let (a, b) = (
                     [start[0] * size[0], start[1] * size[1]],
                     [end[0] * size[0], end[1] * size[1]],
@@ -146,7 +261,7 @@ impl Mask {
                     1.0 - smoothstep(t)
                 }
             }
-            MaskShape::Radial {
+            &MaskShape::Radial {
                 center,
                 radius,
                 angle,
@@ -179,6 +294,17 @@ const WB_RANGE: f32 = 0.4;
 const CONTRAST_RANGE: f32 = 0.35;
 
 impl MaskPlan {
+    /// Brush masks rasterized for a display of `size` (`None` for other shapes).
+    pub fn paint(&self, size: [f32; 2]) -> Vec<Option<Alpha>> {
+        self.masks
+            .iter()
+            .map(|(m, _)| match &m.shape {
+                MaskShape::Brush { strokes } => Some(Alpha::paint(strokes, size)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn new(masks: &[Mask]) -> Option<MaskPlan> {
         let masks: Vec<(Mask, [f32; 5])> = masks
             .iter()
@@ -187,7 +313,7 @@ impl MaskPlan {
             .map(|m| {
                 let a = m.adjust;
                 (
-                    *m,
+                    m.clone(),
                     [
                         a.exposure,
                         a.contrast / 100.0 * CONTRAST_RANGE,
@@ -209,10 +335,11 @@ impl MaskPlan {
         p: [f32; 2],
         size: [f32; 2],
         luma: [f32; 3],
+        alphas: &[Option<Alpha>],
     ) -> [f32; 3] {
         let mut acc = [0.0f32; 5];
-        for (mask, adj) in &self.masks {
-            let w = mask.weight(p, size);
+        for (i, (mask, adj)) in self.masks.iter().enumerate() {
+            let w = mask.weight_with(p, size, alphas.get(i).and_then(Option::as_ref));
             if w > 0.0 {
                 for k in 0..5 {
                     acc[k] += w * adj[k];
@@ -318,7 +445,7 @@ mod tests {
         assert_eq!(rad.weight([0.75, 0.25], size), 0.0, "outside");
         let inv = Mask {
             invert: true,
-            ..rad
+            ..rad.clone()
         };
         assert_eq!(inv.weight([0.75, 0.25], size), 1.0);
     }
@@ -338,11 +465,11 @@ mod tests {
                 ..Default::default()
             },
         };
-        let plan = MaskPlan::new(&[mask]).unwrap();
+        let plan = MaskPlan::new(std::slice::from_ref(&mask)).unwrap();
         let c = [0.3, 0.2, 0.1];
-        let left = plan.apply(c, [0.0, 0.5], [1.0, 1.0], luma);
+        let left = plan.apply(c, [0.0, 0.5], [1.0, 1.0], luma, &[]);
         assert!((left[0] - left[2]).abs() < 1e-5, "desaturated: {left:?}");
-        let right = plan.apply(c, [1.0, 0.5], [1.0, 1.0], luma);
+        let right = plan.apply(c, [1.0, 0.5], [1.0, 1.0], luma, &[]);
         assert_eq!(right, c, "no effect past the end");
         assert!(
             MaskPlan::new(&[Mask {
@@ -351,5 +478,29 @@ mod tests {
             }])
             .is_none()
         );
+    }
+    #[test]
+    fn brush_strokes_paint_and_erase() {
+        let size = [1.0, 0.5];
+        let paint = Stroke {
+            points: vec![[0.2, 0.5], [0.8, 0.5]],
+            radius: 0.05,
+            feather: 0.5,
+            erase: false,
+        };
+        let erase = Stroke {
+            points: vec![[0.5, 0.5]],
+            radius: 0.04,
+            feather: 0.0,
+            erase: true,
+        };
+        let a = Alpha::paint(std::slice::from_ref(&paint), size);
+        assert_eq!((a.width, a.height), (512, 256));
+        // On the line: full; far off it: none.
+        assert!(a.sample([0.5, 0.25], size) > 0.99);
+        assert!(a.sample([0.5, 0.45], size) < 0.01);
+        let b = Alpha::paint(&[paint, erase], size);
+        assert!(b.sample([0.5, 0.25], size) < 0.01, "erased in the middle");
+        assert!(b.sample([0.3, 0.25], size) > 0.99, "kept elsewhere");
     }
 }

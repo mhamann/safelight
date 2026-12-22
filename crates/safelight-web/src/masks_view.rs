@@ -16,6 +16,8 @@ use crate::crop_view::Framing;
 pub enum Drawing {
     Linear,
     Radial,
+    /// Painting strokes into the selected brush mask (until Done).
+    Brush,
 }
 
 /// Shared state of the masks UI.
@@ -23,6 +25,12 @@ pub enum Drawing {
 pub struct MaskUi {
     pub selected: RwSignal<Option<usize>>,
     pub drawing: RwSignal<Option<Drawing>>,
+    /// Brush settings: radius (long-edge fraction), feather (0–1), erase.
+    pub brush_radius: RwSignal<f32>,
+    pub brush_feather: RwSignal<f32>,
+    pub brush_erase: RwSignal<bool>,
+    /// Where the brush is (box pixels), for its outline.
+    pub cursor: RwSignal<Option<(f64, f64)>>,
 }
 
 impl MaskUi {
@@ -30,6 +38,10 @@ impl MaskUi {
         Self {
             selected: RwSignal::new(None),
             drawing: RwSignal::new(None),
+            brush_radius: RwSignal::new(0.04),
+            brush_feather: RwSignal::new(0.5),
+            brush_erase: RwSignal::new(false),
+            cursor: RwSignal::new(None),
         }
     }
 
@@ -43,6 +55,7 @@ fn mask_name(m: &Mask, i: usize) -> String {
     let kind = match m.shape {
         MaskShape::Linear { .. } => "Linear",
         MaskShape::Radial { .. } => "Radial",
+        MaskShape::Brush { .. } => "Brush",
     };
     format!("{} {}", kind, i + 1)
 }
@@ -58,6 +71,8 @@ enum Handle {
     Move([f64; 2]),
     RadialX,
     RadialY,
+    /// Painting a stroke (its index in the mask's strokes).
+    Paint(usize),
 }
 
 #[component]
@@ -104,6 +119,30 @@ pub fn MaskOverlay(
             .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
             .and_then(|el| el.get_attribute("data-handle"));
         let handle = match (ui.drawing.get_untracked(), target.as_deref()) {
+            (Some(Drawing::Brush), _) => {
+                let Some(i) = ui.selected.get_untracked() else {
+                    return;
+                };
+                let stroke = safelight_pipeline::masks::Stroke {
+                    points: vec![[p[0] as f32, p[1] as f32]],
+                    radius: ui.brush_radius.get_untracked(),
+                    feather: ui.brush_feather.get_untracked(),
+                    erase: ui.brush_erase.get_untracked() || ev.alt_key(),
+                };
+                let mut index = 0;
+                last_label.set("Brush".into());
+                settings.update(|s| {
+                    if let Some(Mask {
+                        shape: MaskShape::Brush { strokes },
+                        ..
+                    }) = s.masks.get_mut(i)
+                    {
+                        strokes.push(stroke.clone());
+                        index = strokes.len() - 1;
+                    }
+                });
+                Handle::Paint(index)
+            }
             (Some(kind), _) => {
                 // Start a new mask here.
                 let (u, v) = (p[0] as f32, p[1] as f32);
@@ -118,6 +157,7 @@ pub fn MaskOverlay(
                         angle: 0.0,
                         feather: 0.5,
                     },
+                    Drawing::Brush => unreachable!("handled above"),
                 };
                 let mut index = 0;
                 last_label.set("Add mask".into());
@@ -150,13 +190,47 @@ pub fn MaskOverlay(
         let mask = ui
             .selected
             .get_untracked()
-            .and_then(|i| settings.with_untracked(|s| s.masks.get(i).copied()));
+            .and_then(|i| settings.with_untracked(|s| s.masks.get(i).cloned()));
         drag.set_value(Some((handle, mask)));
     };
     let on_move = move |ev: web_sys::PointerEvent| {
+        if let Some(el) = root.get_untracked() {
+            let r = el.get_bounding_client_rect();
+            ui.cursor.set(Some((
+                ev.client_x() as f64 - r.left(),
+                ev.client_y() as f64 - r.top(),
+            )));
+        }
         let Some((handle, Some(start))) = drag.get_value() else {
             return;
         };
+        if let Handle::Paint(k) = handle {
+            let (Some(i), Some(p)) = (ui.selected.get_untracked(), to_photo(&ev)) else {
+                return;
+            };
+            ev.stop_propagation();
+            let (w, h) = photo.get_untracked();
+            let long = w.max(h);
+            settings.update(|s| {
+                if let Some(Mask {
+                    shape: MaskShape::Brush { strokes },
+                    ..
+                }) = s.masks.get_mut(i)
+                    && let Some(stroke) = strokes.get_mut(k)
+                {
+                    // Thin the points: a quarter radius apart is plenty.
+                    let last = *stroke.points.last().expect("strokes start with a point");
+                    let (dx, dy) = (
+                        (p[0] - last[0] as f64) * w / long,
+                        (p[1] - last[1] as f64) * h / long,
+                    );
+                    if (dx * dx + dy * dy).sqrt() >= stroke.radius as f64 / 4.0 {
+                        stroke.points.push([p[0] as f32, p[1] as f32]);
+                    }
+                }
+            });
+            return;
+        }
         let Some(i) = ui.selected.get_untracked() else {
             return;
         };
@@ -187,6 +261,8 @@ pub fn MaskOverlay(
                     MaskShape::Radial { center, .. } => {
                         *center = [center[0] + du, center[1] + dv];
                     }
+                    // Brush masks move by painting.
+                    MaskShape::Brush { .. } => {}
                 }
             }
             (
@@ -219,17 +295,50 @@ pub fn MaskOverlay(
         }
         ev.stop_propagation();
         drag.set_value(None);
-        ui.drawing.set(None);
+        // Painting continues stroke after stroke; shapes are drawn once.
+        if ui.drawing.get_untracked() != Some(Drawing::Brush) {
+            ui.drawing.set(None);
+        }
     };
 
     // The selected mask's outline and handles, in box pixels.
     let shapes = move || {
         let i = ui.selected.get()?;
-        let m = settings.with(|s| s.masks.get(i).copied())?;
+        let m = settings.with(|s| s.masks.get(i).cloned())?;
         let (w, h) = photo.get();
         let k = framing.get().k;
         let angle = crop.get().angle as f64;
         Some(match m.shape {
+            MaskShape::Brush { strokes } => {
+                let long = w.max(h);
+                strokes
+                    .into_iter()
+                    .map(|s| {
+                        let pts: Vec<String> = s
+                            .points
+                            .iter()
+                            .map(|p| {
+                                let (x, y) = screen(p[0] as f64, p[1] as f64);
+                                format!("{x:.1},{y:.1}")
+                            })
+                            .collect();
+                        let width = 2.0 * s.radius as f64 * long * k;
+                        let class = if s.erase {
+                            "brush-stroke erase"
+                        } else {
+                            "brush-stroke"
+                        };
+                        // A dot for single-point strokes.
+                        let d = if pts.len() == 1 {
+                            format!("M{} l0.01,0", pts[0])
+                        } else {
+                            format!("M{}", pts.join(" L"))
+                        };
+                        view! { <path class=class d=d stroke-width=width /> }
+                    })
+                    .collect_view()
+                    .into_any()
+            }
             MaskShape::Linear { start, end } => {
                 let a = screen(start[0] as f64, start[1] as f64);
                 let b = screen(end[0] as f64, end[1] as f64);
@@ -284,9 +393,22 @@ pub fn MaskOverlay(
     view! {
         <div class="mask-layer" node_ref=root
             class:drawing=move || ui.drawing.get().is_some()
+            on:pointerleave=move |_| ui.cursor.set(None)
             on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
             on:click=|ev| ev.stop_propagation()>
-            <svg class="mask-svg">{shapes}</svg>
+            <svg class="mask-svg">
+                {shapes}
+                {move || {
+                    let painting = ui.drawing.get() == Some(Drawing::Brush);
+                    let (x, y) = ui.cursor.get()?;
+                    let (w, h) = photo.get();
+                    let r = ui.brush_radius.get() as f64 * w.max(h) * framing.get().k;
+                    painting.then(|| view! {
+                        <circle class="brush-cursor" cx=x cy=y r=r />
+                        <circle class="brush-cursor inner" cx=x cy=y r=r * (1.0 - ui.brush_feather.get() as f64) />
+                    })
+                }}
+            </svg>
         </div>
     }
 }
@@ -305,7 +427,7 @@ pub fn MasksPanel(
     };
     let selected_mask = move || {
         let i = ui.selected.get()?;
-        settings.with(|s| s.masks.get(i).copied()).map(|m| (i, m))
+        settings.with(|s| s.masks.get(i).cloned()).map(|m| (i, m))
     };
     let update = move |label: &str, f: &dyn Fn(&mut Mask)| {
         let Some(i) = ui.selected.get_untracked() else {
@@ -353,6 +475,23 @@ pub fn MasksPanel(
                         disabled=move || { count() >= MAX_MASKS }
                         class:on=move || ui.drawing.get() == Some(Drawing::Linear)
                         on:click=move |ev| { ev.prevent_default(); start(Drawing::Linear) }>"+ Linear"</button>
+                    <button class="mini" title="Paint a mask with a brush (hold Alt to erase)"
+                        disabled=move || { count() >= MAX_MASKS }
+                        on:click=move |ev| {
+                            ev.prevent_default();
+                            last_label.set("Add brush mask".into());
+                            let mut index = 0;
+                            settings.update(|s| {
+                                s.masks.push(Mask {
+                                    shape: MaskShape::Brush { strokes: Vec::new() },
+                                    invert: false,
+                                    adjust: LocalAdjust { exposure: 0.5, ..Default::default() },
+                                });
+                                index = s.masks.len() - 1;
+                            });
+                            ui.selected.set(Some(index));
+                            ui.drawing.set(Some(Drawing::Brush));
+                        }>"+ Brush"</button>
                     <button class="mini" title="Draw a radial mask: drag out from the center"
                         disabled=move || { count() >= MAX_MASKS }
                         class:on=move || ui.drawing.get() == Some(Drawing::Radial)
@@ -362,6 +501,7 @@ pub fn MasksPanel(
             <Show when=move || ui.drawing.get().is_some()>
                 <p class="dev-hint">{move || match ui.drawing.get() {
                     Some(Drawing::Linear) => "Drag across the photo: full effect where you start, none where you let go.",
+                    Some(Drawing::Brush) => "Paint on the photo. Hold Alt (or check Erase) to erase.",
                     _ => "Drag out from the center of the area.",
                 }}</p>
             </Show>
@@ -395,6 +535,33 @@ pub fn MasksPanel(
                         |m| match m.shape { MaskShape::Radial { angle, .. } => angle, _ => 0.0 },
                         |m, v| if let MaskShape::Radial { angle, .. } = &mut m.shape { *angle = v })}
                 </Show>
+                <Show when=move || matches!(selected_mask(), Some((_, Mask { shape: MaskShape::Brush { .. }, .. })))>
+                    <div class="brush-options">
+                        <button class:on=move || ui.drawing.get() == Some(Drawing::Brush)
+                            on:click=move |_| ui.drawing.update(|d| *d = if *d == Some(Drawing::Brush) { None } else { Some(Drawing::Brush) })>
+                            {move || if ui.drawing.get() == Some(Drawing::Brush) { "Painting" } else { "Paint" }}
+                        </button>
+                        <label class="dev-check">
+                            <input type="checkbox" prop:checked=move || ui.brush_erase.get()
+                                on:change=move |ev| ui.brush_erase.set(event_target_checked(&ev)) />
+                            <span>"Erase"</span>
+                        </label>
+                    </div>
+                    <div class="dev-slider">
+                        <label><span>"Brush size"</span>
+                            <span class="value">{move || format!("{:.0}", ui.brush_radius.get() * 1000.0)}</span></label>
+                        <input type="range" min="5" max="200" step="1"
+                            prop:value=move || (ui.brush_radius.get() * 1000.0).to_string()
+                            on:input=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<f32>() { ui.brush_radius.set(v / 1000.0) } } />
+                    </div>
+                    <div class="dev-slider">
+                        <label><span>"Brush feather"</span>
+                            <span class="value">{move || format!("{:.0}", ui.brush_feather.get() * 100.0)}</span></label>
+                        <input type="range" min="0" max="100" step="1"
+                            prop:value=move || (ui.brush_feather.get() * 100.0).to_string()
+                            on:input=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<f32>() { ui.brush_feather.set(v / 100.0) } } />
+                    </div>
+                </Show>
                 <label class="dev-check">
                     <input type="checkbox"
                         prop:checked=move || selected_mask().is_some_and(|(_, m)| m.invert)
@@ -405,7 +572,10 @@ pub fn MasksPanel(
                     <span>"Invert"</span>
                 </label>
                 <div class="develop-actions">
-                    <button on:click=move |_| ui.selected.set(None)>"Done"</button>
+                    <button on:click=move |_| {
+                        ui.selected.set(None);
+                        ui.drawing.set(None);
+                    }>"Done"</button>
                 </div>
             </Show>
         </details>

@@ -63,6 +63,8 @@ struct Plan {
 // Profile tables: texel (hue, val * sat_divisions + sat) = (hue shift°, sat scale, val scale).
 @group(0) @binding(5) var hue_sat_table: texture_2d<f32>;
 @group(0) @binding(6) var look_table: texture_2d<f32>;
+// Brush masks' alpha maps, one layer per mask slot (`masks::Alpha`).
+@group(0) @binding(7) var alphas: texture_2d_array<f32>;
 
 // One triangle covering the viewport.
 @vertex
@@ -331,7 +333,17 @@ fn mask_weight(i: u32, p: vec2f, size: vec2f) -> f32 {
     let a = plan.masks[i * 4u];
     let g = plan.masks[i * 4u + 1u];
     var w = 0.0;
-    if (a.x < 0.5) {
+    if (a.x > 1.5) {
+        // Brush: bilinear lookup in this mask's alpha map (`Alpha::sample`).
+        let dims = plan.mask_count.yz;
+        let xy = clamp(p / size * dims - 0.5, vec2f(0.0), dims - 1.0);
+        let p0 = vec2u(xy);
+        let p1 = min(p0 + 1u, vec2u(dims) - 1u);
+        let t = xy - vec2f(p0);
+        let top = mix(textureLoad(alphas, p0, i, 0).r, textureLoad(alphas, vec2u(p1.x, p0.y), i, 0).r, t.x);
+        let bottom = mix(textureLoad(alphas, vec2u(p0.x, p1.y), i, 0).r, textureLoad(alphas, p1, i, 0).r, t.x);
+        w = mix(top, bottom, t.y);
+    } else if (a.x < 0.5) {
         let s = g.xy * size;
         let e = g.zw * size;
         let d = e - s;

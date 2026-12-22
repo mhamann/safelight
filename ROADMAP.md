@@ -521,8 +521,26 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       feather ring, with draggable handles (endpoints, move pin, radii). It maps
       through the crop framing, so it works with crops and straightening. The
       "Masks" Sync group is off by default. Protocol v15.
-- Next: brush masks, mask overlay tint, Lightroom gradient/radial mask import, more
-      local adjustments (highlights/shadows, clarity, dehaze).
+- Next: brush masks, mask overlay tint, more local adjustments (highlights/shadows,
+      clarity, dehaze). (Lightroom gradient/radial import: the real catalog's masks
+      are AI (`Mask/Image`, 9) and brush (`Mask/Paint`, 4), so that waits on those.)
+
+### Slice E: brush masks ✅
+
+- [x] `MaskShape::Brush { strokes }`. A stroke is a display-space polyline with
+      radius (long-edge fraction), feather and erase. Strokes are rasterized per
+      render into a 512 px alpha map on the display's aspect (capsule distance,
+      smoothstep feather, max for paint, min for erase) and sampled bilinearly.
+- [x] GPU: an 8-layer `r32float` texture array, one layer per mask slot, repainted
+      only when that mask's strokes change (so slider drags stay one draw call).
+      Golden within 1 level. Browser GPU vs server 0.6.
+- [x] Develop: "+ Brush" starts painting (strokes thinned to ¼ radius), with
+      Paint/Erase toggles, Alt to erase, size and feather, a cursor ring, and strokes
+      shown as translucent red (erase dashed). Protocol v16.
+- Next in Stage 6: AI subject/sky masks (needs a model choice and an inference
+      runtime: e.g. U²-Net via pure-Rust `tract`), spot removal / heal, HDR/panorama,
+      AI denoise.
+
 
 ## Later
 

@@ -826,7 +826,7 @@ impl RenderPlan {
         &self,
         cam: [f32; 3],
         guide: Option<([f32; 4], [f32; 3])>,
-        at: Option<([f32; 2], [f32; 2])>,
+        at: Option<crate::masks::MaskAt>,
     ) -> [f32; 3] {
         let Some((coeffs, atmosphere)) = guide else {
             return self.pixel_gain(cam, 1.0, at);
@@ -880,7 +880,7 @@ impl RenderPlan {
     }
 
     #[inline]
-    fn pixel_gain(&self, cam: [f32; 3], gain: f32, at: Option<([f32; 2], [f32; 2])>) -> [f32; 3] {
+    fn pixel_gain(&self, cam: [f32; 3], gain: f32, at: Option<crate::masks::MaskAt>) -> [f32; 3] {
         let unclipped = [
             cam[0] * self.wb[0],
             cam[1] * self.wb[1],
@@ -901,8 +901,8 @@ impl RenderPlan {
         if let Some(hsl) = &self.hsl {
             working = crate::adjust::apply_hsl(hsl, working);
         }
-        if let (Some(masks), Some((pos, size))) = (&self.masks, at) {
-            working = masks.apply(working, pos, size, self.luma);
+        if let (Some(masks), Some((pos, size, alphas))) = (&self.masks, at) {
+            working = masks.apply(working, pos, size, self.luma, alphas);
         }
         let out = color::apply(&self.working_to_out, working);
         [0, 1, 2].map(|c| lut_lookup3(&self.lut, c, shoulder(out[c], self.white)))
@@ -990,13 +990,23 @@ where
             img.width as f32 / (rect[2] - rect[0]).max(1e-6),
             img.height as f32 / (rect[3] - rect[1]).max(1e-6),
         );
-        crate::masks::MaskFrame::new(img.width, img.height, rect, img.orientation, full)
+        let frame =
+            crate::masks::MaskFrame::new(img.width, img.height, rect, img.orientation, full);
+        // Brush masks, rasterized once for this render.
+        let alphas = plan
+            .masks
+            .as_ref()
+            .map(|m| m.paint(frame.size))
+            .unwrap_or_default();
+        (frame, alphas)
     });
     let width = img.width.max(1);
     let mut out = vec![P::default(); img.pixels.len() * 3];
     let work = |(row, (dst, src)): (usize, (&mut [P], &[[f32; 3]]))| {
         for (x, (d, s)) in dst.chunks_exact_mut(3).zip(src).enumerate() {
-            let at = frame.as_ref().map(|f| (f.at(x, row), f.size));
+            let at = frame
+                .as_ref()
+                .map(|(f, alphas)| (f.at(x, row), f.size, &alphas[..]));
             let rgb = match &map {
                 Some((guide, m)) => {
                     let (gx, gy) = m.at(x, row);

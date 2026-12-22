@@ -320,6 +320,30 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                             ..Default::default()
                         },
                     },
+                    safelight_pipeline::masks::Mask {
+                        shape: safelight_pipeline::masks::MaskShape::Brush {
+                            strokes: vec![
+                                safelight_pipeline::masks::Stroke {
+                                    points: vec![[0.1, 0.8], [0.4, 0.7], [0.7, 0.85]],
+                                    radius: 0.06,
+                                    feather: 0.6,
+                                    erase: false,
+                                },
+                                safelight_pipeline::masks::Stroke {
+                                    points: vec![[0.4, 0.72]],
+                                    radius: 0.03,
+                                    feather: 0.3,
+                                    erase: true,
+                                },
+                            ],
+                        },
+                        invert: false,
+                        adjust: safelight_pipeline::masks::LocalAdjust {
+                            exposure: 1.2,
+                            saturation: -50.0,
+                            ..Default::default()
+                        },
+                    },
                 ],
                 ..d()
             },

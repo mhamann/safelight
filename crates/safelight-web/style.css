@@ -452,3 +452,11 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .mask-handle.end { fill: #111; stroke: #fff; }
 .mask-handle.pin { fill: var(--accent); }
 .dev-list li.current .dev-item { color: var(--accent); }
+.brush-stroke { fill: none; stroke: #ff3b3b; stroke-opacity: 0.35; stroke-linecap: round; stroke-linejoin: round; }
+.brush-stroke.erase { stroke: #fff; stroke-opacity: 0.25; stroke-dasharray: 2 4; }
+.brush-cursor { fill: none; stroke: #fff; stroke-width: 1; filter: drop-shadow(0 0 1px #000); pointer-events: none; }
+.brush-cursor.inner { stroke-dasharray: 2 3; opacity: 0.7; }
+.brush-options { display: flex; gap: 8px; align-items: center; padding: 6px 16px 0; }
+.brush-options button { padding: 3px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-2); color: var(--text); }
+.brush-options button.on { border-color: var(--accent); color: var(--accent); }
+.brush-options .dev-check { margin: 0; }

@@ -111,12 +111,18 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
     v.extend_from_slice(&frame.m[1]);
     v.push(frame.size[1]);
     let masks = plan.masks.as_ref().map_or(&[][..], |m| &m.masks[..]);
-    v.extend_from_slice(&[masks.len() as f32, 0.0, 0.0, 0.0]);
+    let alpha_size = frame_alpha_size(frame);
+    v.extend_from_slice(&[
+        masks.len() as f32,
+        alpha_size.0 as f32,
+        alpha_size.1 as f32,
+        0.0,
+    ]);
     for i in 0..safelight_pipeline::masks::MAX_MASKS {
         match masks.get(i) {
             Some((mask, adj)) => {
                 use safelight_pipeline::masks::MaskShape;
-                let (kind, feather, angle, geo) = match mask.shape {
+                let (kind, feather, angle, geo) = match mask.shape.clone() {
                     MaskShape::Linear { start, end } => {
                         (0.0, 0.0, 0.0, [start[0], start[1], end[0], end[1]])
                     }
@@ -131,6 +137,7 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
                         angle,
                         [center[0], center[1], radius[0], radius[1]],
                     ),
+                    MaskShape::Brush { .. } => (2.0, 0.0, 0.0, [0.0; 4]),
                 };
                 v.extend_from_slice(&[kind, if mask.invert { 1.0 } else { 0.0 }, feather, angle]);
                 v.extend_from_slice(&geo);
@@ -141,6 +148,15 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
         }
     }
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// Size of brush masks' alpha maps for a frame (as `masks::Alpha::paint` makes them).
+fn frame_alpha_size(frame: &MaskFrame) -> (usize, usize) {
+    use safelight_pipeline::masks::BRUSH_EDGE;
+    (
+        ((BRUSH_EDGE as f32 * frame.size[0]).round() as usize).clamp(1, BRUSH_EDGE),
+        ((BRUSH_EDGE as f32 * frame.size[1]).round() as usize).clamp(1, BRUSH_EDGE),
+    )
 }
 
 fn table_fits(t: &safelight_pipeline::dcp::HsvTable) -> bool {
@@ -216,6 +232,10 @@ pub struct Renderer {
     detail_on: std::cell::Cell<bool>,
     hue_sat_table: wgpu::Texture,
     look_table: wgpu::Texture,
+    /// Brush masks' alpha maps (one layer per mask slot), and the strokes each layer
+    /// was last painted from.
+    alphas: wgpu::Texture,
+    painted: std::cell::RefCell<Vec<Option<Vec<safelight_pipeline::masks::Stroke>>>>,
 }
 
 /// The detail pass's uniform block (3 × vec4f), laid out as `struct Detail`.
@@ -275,6 +295,16 @@ impl Renderer {
                 texture_entry(4),
                 texture_entry(5),
                 texture_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: stages,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -443,7 +473,24 @@ impl Renderer {
                 texture_binding_view_dimension: None,
             })
         };
+        let alphas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("brush masks"),
+            size: wgpu::Extent3d {
+                width: safelight_pipeline::masks::BRUSH_EDGE as u32,
+                height: safelight_pipeline::masks::BRUSH_EDGE as u32,
+                depth_or_array_layers: safelight_pipeline::masks::MAX_MASKS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+        });
         Self {
+            alphas,
+            painted: std::cell::RefCell::new(vec![None; safelight_pipeline::masks::MAX_MASKS]),
             hue_sat_table: table("hue/sat table"),
             look_table: table("look table"),
             format: target_format,
@@ -537,6 +584,8 @@ impl Renderer {
             height as f32 / (rect[3] - rect[1]).max(1e-6),
         );
         self.frame = MaskFrame::new(width as usize, height as usize, rect, 1, full);
+        // A new frame size: brush masks need repainting.
+        self.painted.borrow_mut().iter_mut().for_each(|p| *p = None);
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop"),
@@ -569,6 +618,15 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&view(&self.look_table)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.alphas.create_view(
+                        &wgpu::TextureViewDescriptor {
+                            dimension: Some(wgpu::TextureViewDimension::D2Array),
+                            ..Default::default()
+                        },
+                    )),
                 },
             ],
         });
@@ -624,6 +682,7 @@ impl Renderer {
             0,
             &uniform_bytes(plan, &self.map, &self.frame),
         );
+        self.paint_brushes(queue, plan);
         if let Some(p) = &plan.profile {
             for (table, texture) in [
                 (&p.hue_sat, &self.hue_sat_table),
@@ -655,6 +714,47 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    /// Rasterize brush masks whose strokes changed since last time into their layers.
+    fn paint_brushes(&self, queue: &wgpu::Queue, plan: &RenderPlan) {
+        use safelight_pipeline::masks::{Alpha, MaskShape};
+        let Some(masks) = &plan.masks else { return };
+        let mut painted = self.painted.borrow_mut();
+        for (i, (mask, _)) in masks.masks.iter().enumerate() {
+            let MaskShape::Brush { strokes } = &mask.shape else {
+                continue;
+            };
+            if painted[i].as_ref() == Some(strokes) {
+                continue;
+            }
+            let alpha = Alpha::paint(strokes, self.frame.size);
+            let bytes: Vec<u8> = alpha.data.iter().flat_map(|f| f.to_le_bytes()).collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.alphas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(alpha.width as u32 * 4),
+                    rows_per_image: Some(alpha.height as u32),
+                },
+                wgpu::Extent3d {
+                    width: alpha.width as u32,
+                    height: alpha.height as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            painted[i] = Some(strokes.clone());
+        }
     }
 
     /// Record the render into `target` (same size as the source). False without a source.
