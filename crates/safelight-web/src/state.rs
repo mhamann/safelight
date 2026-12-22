@@ -16,6 +16,7 @@ use crate::api::{self, Status};
 pub enum View {
     Grid,
     Loupe,
+    Develop,
 }
 
 /// What the library is showing (the sidebar selection).
@@ -52,6 +53,12 @@ pub struct App {
     /// Photo to focus once it appears in the grid (from a deep link).
     pub pending_focus: RwSignal<Option<PhotoId>>,
     pub import_open: RwSignal<bool>,
+    /// Develop: show the unedited version (`\\`).
+    pub before: RwSignal<bool>,
+    /// Copied develop settings (⌘⇧C), pasted with ⌘⇧V.
+    pub clipboard: RwSignal<Option<safelight_protocol::DevelopSettings>>,
+    /// Bumped when the focused photo's edit changes elsewhere (paste), so Develop reloads.
+    pub develop_reload: RwSignal<u32>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -77,6 +84,9 @@ impl App {
             loading: RwSignal::new(false),
             pending_focus: RwSignal::new(None),
             import_open: RwSignal::new(false),
+            before: RwSignal::new(false),
+            clipboard: RwSignal::new(None),
+            develop_reload: RwSignal::new(0),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }
@@ -253,6 +263,28 @@ impl App {
         if !ids.is_empty() && !collection.trim().is_empty() {
             api::fire(Request::AddToCollection { ids, collection });
         }
+    }
+
+    /// Paste copied develop settings onto the selection (or the focused photo).
+    pub fn paste_develop(&self) {
+        let Some(settings) = self.clipboard.get_untracked() else {
+            return;
+        };
+        let ids = self.targets();
+        if ids.is_empty() {
+            return;
+        }
+        let app = *self;
+        leptos::task::spawn_local(async move {
+            let req = Request::SetDevelop {
+                ids,
+                settings,
+                label: Some("Paste settings".into()),
+            };
+            if api::request(req).await.is_ok() {
+                app.develop_reload.update(|n| *n = n.wrapping_add(1));
+            }
+        });
     }
 
     pub fn select_all(&self) {

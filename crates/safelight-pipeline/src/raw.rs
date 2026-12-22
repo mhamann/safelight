@@ -172,6 +172,7 @@ fn camera_color(raw: &RawImage, baseline_exposure: f32) -> CameraColor {
         xyz_to_cam,
         as_shot,
         baseline_exposure,
+        display_referred: false,
     }
 }
 

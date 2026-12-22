@@ -397,7 +397,13 @@ fn process(
         return Ok((Outcome::KnownContent { hash }, Vec::new()));
     }
 
-    let made = make_previews(&found.abs, found.kind, data, opts)?;
+    let made = make_previews(
+        &found.abs,
+        found.kind,
+        data,
+        opts,
+        &safelight_pipeline::DevelopSettings::default(),
+    )?;
     Ok((
         Outcome::Probed {
             hash,
@@ -423,29 +429,47 @@ pub(crate) fn make_previews(
     kind: MediaKind,
     data: Arc<Vec<u8>>,
     opts: &ScanOptions,
+    settings: &safelight_pipeline::DevelopSettings,
 ) -> std::result::Result<MadePreviews, String> {
     let probe = safelight_decode::probe(path, kind, data.clone()).map_err(|e| e.to_string())?;
     let mut warnings = probe.warnings;
     let mut preview = probe.preview;
     let want = opts.preview_edges.iter().copied().max().unwrap_or(0);
+    let edited = !settings.is_default();
+    // Already-rendered images (JPEG...) with an edit: develop them from linear sRGB.
+    if edited
+        && !kind.is_raw()
+        && let Some(img) = preview.take()
+    {
+        let rgb = img.to_rgb8();
+        let scene = safelight_pipeline::SceneImage::from_srgb8(
+            rgb.width() as usize,
+            rgb.height() as usize,
+            rgb.as_raw(),
+            1,
+        )
+        .downscale(want as usize);
+        preview = Some(image::DynamicImage::ImageRgb8(
+            safelight_pipeline::render_srgb8(&scene, settings),
+        ));
+    }
+    // An edited raw always needs Safelight's develop: embedded previews don't show edits.
     let develop = kind.is_raw()
-        && match opts.raw_previews {
-            RawPreviews::Embedded => false,
-            RawPreviews::Always => true,
-            RawPreviews::WhenSmall => preview
-                .as_ref()
-                .is_none_or(|p| p.width().max(p.height()) < want),
-        };
+        && (edited
+            || match opts.raw_previews {
+                RawPreviews::Embedded => false,
+                RawPreviews::Always => true,
+                RawPreviews::WhenSmall => preview
+                    .as_ref()
+                    .is_none_or(|p| p.width().max(p.height()) < want),
+            });
     if develop {
         match safelight_pipeline::raw::decode(data, safelight_pipeline::raw::Demosaicing::HalfSize)
         {
             Ok(scene) => {
                 // Shrink in linear light first: develop only the pixels we'll keep.
                 let scene = scene.downscale(want as usize);
-                let rgb = safelight_pipeline::render_srgb8(
-                    &scene,
-                    &safelight_pipeline::DevelopSettings::default(),
-                );
+                let rgb = safelight_pipeline::render_srgb8(&scene, settings);
                 preview = Some(image::DynamicImage::ImageRgb8(rgb));
             }
             // Keep the embedded preview (if any) rather than failing the import.
@@ -502,51 +526,60 @@ impl Catalog {
             ids: ids.map(<[i64]>::to_vec),
             ..Default::default()
         };
-        let targets: Vec<(i64, PathBuf, MediaKind)> = self
+        let targets: Vec<(i64, PathBuf, MediaKind, safelight_pipeline::DevelopSettings)> = self
             .query(&filter)?
             .into_iter()
-            .map(|p| (p.id, PathBuf::from(p.path), p.kind))
-            .collect();
+            .map(|p| {
+                Ok((
+                    p.id,
+                    PathBuf::from(p.path),
+                    p.kind,
+                    self.develop_settings(p.id)?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         let total = targets.len();
         let mut report = RebuildReport::default();
         let (sender, receiver) = crossbeam_channel::bounded(16);
         let previews_dir = self.previews_dir.clone();
         let conn = &mut self.conn;
-        let result: Result<()> = std::thread::scope(|s| {
-            s.spawn(move || {
-                targets
-                    .into_par_iter()
-                    .for_each_with(sender, |tx, (id, path, kind)| {
-                        let made = fs::read(&path)
-                            .map_err(|e| format!("read: {e}"))
-                            .and_then(|data| make_previews(&path, kind, Arc::new(data), opts));
-                        let _ = tx.send((id, path, made));
-                    });
-            });
-            let mut done = 0;
-            for (id, path, made) in receiver {
-                done += 1;
-                match made {
-                    Ok(m) if !m.previews.is_empty() => {
-                        write_previews(&previews_dir, id, &m.previews)?;
-                        bump_preview_rev(conn, id, &m.previews)?;
-                        conn.execute(
-                            "UPDATE photos SET preview_edge = ?2 WHERE id = ?1",
-                            params![id, m.preview_edge],
-                        )?;
-                        report.rebuilt += 1;
+        let result: Result<()> =
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    targets.into_par_iter().for_each_with(
+                        sender,
+                        |tx, (id, path, kind, settings)| {
+                            let made = fs::read(&path).map_err(|e| format!("read: {e}")).and_then(
+                                |data| make_previews(&path, kind, Arc::new(data), opts, &settings),
+                            );
+                            let _ = tx.send((id, path, made));
+                        },
+                    );
+                });
+                let mut done = 0;
+                for (id, path, made) in receiver {
+                    done += 1;
+                    match made {
+                        Ok(m) if !m.previews.is_empty() => {
+                            write_previews(&previews_dir, id, &m.previews)?;
+                            bump_preview_rev(conn, id, &m.previews)?;
+                            conn.execute(
+                                "UPDATE photos SET preview_edge = ?2 WHERE id = ?1",
+                                params![id, m.preview_edge],
+                            )?;
+                            report.rebuilt += 1;
+                        }
+                        Ok(m) => report.failed.push((path, m.warnings.join("; "))),
+                        Err(e) if !path.exists() => {
+                            let _ = e;
+                            report.skipped_missing += 1;
+                        }
+                        Err(e) => report.failed.push((path, e)),
                     }
-                    Ok(m) => report.failed.push((path, m.warnings.join("; "))),
-                    Err(e) if !path.exists() => {
-                        let _ = e;
-                        report.skipped_missing += 1;
-                    }
-                    Err(e) => report.failed.push((path, e)),
+                    progress(done, total);
                 }
-                progress(done, total);
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         result?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(report)

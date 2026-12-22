@@ -282,6 +282,8 @@ pub struct GridItem {
     pub capture_time: Option<NaiveDateTime>,
     /// Changes whenever previews are regenerated; part of the preview URL for caching.
     pub preview_rev: u32,
+    /// Has develop settings (an edit).
+    pub edited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

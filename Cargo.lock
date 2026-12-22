@@ -2931,6 +2931,7 @@ dependencies = [
  "chrono",
  "postcard",
  "safelight-core",
+ "safelight-pipeline",
  "serde",
 ]
 
@@ -2947,6 +2948,8 @@ dependencies = [
  "image",
  "safelight-catalog",
  "safelight-core",
+ "safelight-decode",
+ "safelight-pipeline",
  "safelight-protocol",
  "serde",
  "serde_json",

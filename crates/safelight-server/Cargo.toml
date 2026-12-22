@@ -12,8 +12,11 @@ axum = { version = "0.8.9", features = ["ws"] }
 blake3 = "1.8.9"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 safelight-catalog = { version = "0.1.0", path = "../safelight-catalog" }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
+safelight-decode = { version = "0.1.0", path = "../safelight-decode" }
+safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline" }
 safelight-protocol = { version = "0.1.0", path = "../safelight-protocol" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

@@ -16,7 +16,7 @@ fn main() {
     let clip = args.iter().any(|a| a == "--clip");
     args.retain(|a| a != "--full" && a != "--clip");
     let settings = DevelopSettings {
-        highlights: if clip {
+        highlight_mode: if clip {
             Highlights::Clip
         } else {
             Highlights::Blend
@@ -60,7 +60,7 @@ fn main() {
         ));
         small.to_rgb8().save(&out).unwrap();
         println!(
-            "{:<22} {}x{}  read {:>6.1?}  decode+demosaic {:>7.1?}  develop {:>6.1?}  wb {:?}  baseline {:+.2} EV",
+            "{:<22} {}x{}  read {:>6.1?}  decode+demosaic {:>7.1?}  develop {:>6.1?}  wb {:?}  as shot ≈ {:.0} K / {:+.0}  baseline {:+.2} EV",
             path.file_name().unwrap().to_string_lossy(),
             scene.width,
             scene.height,
@@ -68,6 +68,8 @@ fn main() {
             decode,
             render,
             scene.color.as_shot.map(|v| (v * 100.0).round() / 100.0),
+            safelight_pipeline::wb::estimate(&scene.color.xyz_to_cam, scene.color.as_shot).0,
+            safelight_pipeline::wb::estimate(&scene.color.xyz_to_cam, scene.color.as_shot).1,
             scene.color.baseline_exposure,
         );
     }

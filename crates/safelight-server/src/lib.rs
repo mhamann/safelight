@@ -8,6 +8,7 @@
 //! All catalog work runs on Tokio's blocking pool.
 
 pub mod auth;
+mod develop;
 mod import;
 
 use std::collections::HashMap;
@@ -62,6 +63,7 @@ pub struct AppState {
     pub(crate) auth: Auth,
     /// Full-resolution develops take ~1 GB for a 45 MP raw; cap how many run at once.
     exports: tokio::sync::Semaphore,
+    scene_cache: develop::SceneCache,
 }
 
 type CatResult<T> = safelight_catalog::Result<T>;
@@ -89,6 +91,7 @@ impl AppState {
             scanning: AtomicBool::new(false),
             auth: Auth::new(secure_cookies),
             exports: tokio::sync::Semaphore::new(2),
+            scene_cache: develop::SceneCache::default(),
         }))
     }
 
@@ -181,6 +184,7 @@ impl AppState {
             state.scanning.store(false, Ordering::SeqCst);
             match result {
                 Ok(finished) => {
+                    state.scene_cache.clear();
                     state.emit(finished);
                     state.emit(Event::LibraryChanged);
                 }
@@ -366,6 +370,12 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 .import(source, destination, convert_to_dng, dry_run)
                 .await
         }
+        Request::GetDevelop { id } => state.get_develop(id).await,
+        Request::SetDevelop {
+            ids,
+            settings,
+            label,
+        } => state.set_develop(ids, settings, label).await,
     }
 }
 
@@ -556,6 +566,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/ws", get(ws_handler))
         .route("/preview/{id}/{edge}", get(preview))
         .route("/export/{id}", get(export))
+        .route("/render/{id}", get(develop::render))
         .route("/health", get(|| async { "ok" }))
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))

@@ -10,7 +10,7 @@
 //! - Re-importing the same card is a no-op: source files are recognized by content hash,
 //!   including after DNG conversion (the `import_sources` table remembers them).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -139,6 +139,25 @@ fn prepare(
     }))
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `dir/name`, or the first free `stem-N.ext` beside it.
+fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = name
+        .rsplit_once('.')
+        .map(|(s, e)| (s, format!(".{e}")))
+        .unwrap_or((name, String::new()));
+    std::iter::once(dir.join(name))
+        .chain((2..).map(|n| dir.join(format!("{stem}-{n}{ext}"))))
+        .find(|p| !p.exists())
+        .expect("some name is free")
+}
+
 /// Write `bytes` to `dir/name` (or a suffixed name if a different file is there).
 /// Returns the final path, or `None` if an identical file already exists.
 fn write_verified(
@@ -252,20 +271,58 @@ impl Catalog {
                 });
             });
 
-            let mut seen_in_batch: HashSet<[u8; 32]> = HashSet::new();
+            // Identical files on one card (e.g. copied folders) are imported once. Workers
+            // finish in any order, so the copy that keeps its name is decided by source
+            // path order, not by timing: if a later-arriving duplicate has an earlier
+            // path, the already-written library file is renamed to its name.
+            struct Winner {
+                source: PathBuf,
+                planned: usize,
+                imported: Option<usize>,
+            }
+            let mut winners: HashMap<[u8; 32], Winner> = HashMap::new();
             let mut done = 0;
             for (path, result) in receiver {
                 done += 1;
                 match result {
                     Err(e) => report.failed.push((path, e)),
                     Ok(Prepared::Known) => report.already_in_library += 1,
-                    // The same photo twice on one card (e.g. copied folders): import once.
-                    Ok(Prepared::Ready(r)) if !seen_in_batch.insert(r.source_hash) => {
-                        report.already_in_library += 1
+                    Ok(Prepared::Ready(r)) if winners.contains_key(&r.source_hash) => {
+                        report.already_in_library += 1;
+                        let w = winners.get_mut(&r.source_hash).expect("checked");
+                        if r.source < w.source {
+                            let target = dest.join(&r.dest_dir).join(&r.dest_name);
+                            let current = report.planned[w.planned].1.clone();
+                            let renamed = if opts.dry_run || current == target {
+                                Ok(target)
+                            } else {
+                                let free = free_name(&dest.join(&r.dest_dir), &r.dest_name);
+                                fs::rename(&current, &free).map(|_| free)
+                            };
+                            match renamed {
+                                Ok(target) => {
+                                    report.planned[w.planned] = (r.source.clone(), target.clone());
+                                    if let Some(i) = w.imported {
+                                        imported[i].1 = file_name(&r.source);
+                                        imported[i].2 = target;
+                                    }
+                                    w.source = r.source;
+                                }
+                                Err(e) => report.failed.push((r.source, format!("rename: {e}"))),
+                            }
+                        }
                     }
                     Ok(Prepared::Ready(r)) => {
                         let dir = dest.join(&r.dest_dir);
                         if opts.dry_run {
+                            winners.insert(
+                                r.source_hash,
+                                Winner {
+                                    source: r.source.clone(),
+                                    planned: report.planned.len(),
+                                    imported: None,
+                                },
+                            );
                             report.planned.push((r.source, dir.join(&r.dest_name)));
                             report.imported += 1;
                             report.converted += r.converted as u64;
@@ -275,13 +332,19 @@ impl Catalog {
                                     report.bytes_written += r.bytes.len() as u64;
                                     report.imported += 1;
                                     report.converted += r.converted as u64;
-                                    let name = r
-                                        .source
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    imported.push((r.source_hash, name, target.clone()));
+                                    winners.insert(
+                                        r.source_hash,
+                                        Winner {
+                                            source: r.source.clone(),
+                                            planned: report.planned.len(),
+                                            imported: Some(imported.len()),
+                                        },
+                                    );
+                                    imported.push((
+                                        r.source_hash,
+                                        file_name(&r.source),
+                                        target.clone(),
+                                    ));
                                     report.planned.push((r.source, target));
                                 }
                                 Ok(None) => report.already_in_library += 1,
@@ -397,6 +460,60 @@ mod tests {
 
         // Importing the library into itself is refused.
         assert!(cat.import_from(&library, &opts, &mut |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn duplicate_names_are_resolved_by_path_order_not_timing() {
+        for round in 0..10 {
+            let tmp = tempfile::tempdir().unwrap();
+            let card = tmp.path().join("card");
+            // Identical content under names that sort in reverse of creation order, plus
+            // other files so worker completion order varies between runs.
+            camera_jpeg(&card.join("z-last.JPG"), 7, "2025-12-25 09:00:00");
+            for i in 0..6 {
+                camera_jpeg(
+                    &card.join(format!("other-{i}.JPG")),
+                    20 + i,
+                    "2025-12-25 10:00:00",
+                );
+            }
+            fs::copy(card.join("z-last.JPG"), card.join("m-middle.JPG")).unwrap();
+            fs::copy(card.join("z-last.JPG"), card.join("a-first.JPG")).unwrap();
+            let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+            let opts = ImportOptions {
+                destination: tmp.path().join("lib"),
+                convert_to_dng: false,
+                dry_run: round % 2 == 1,
+                scan: Default::default(),
+            };
+            let r = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
+            assert_eq!(
+                (r.imported, r.already_in_library),
+                (7, 2),
+                "round {round}: {r:?}"
+            );
+            let names: Vec<String> = r.planned.iter().map(|(_, to)| file_name(to)).collect();
+            assert!(
+                names.contains(&"a-first.JPG".to_string()),
+                "round {round}: {names:?}"
+            );
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n.starts_with("z-last") || n.starts_with("m-middle")),
+                "{names:?}"
+            );
+            if !opts.dry_run {
+                let dir = tmp
+                    .path()
+                    .join("lib/2025/2025-12-25")
+                    .canonicalize()
+                    .unwrap();
+                assert!(dir.join("a-first.JPG").is_file());
+                assert!(!dir.join("z-last.JPG").exists() && !dir.join("m-middle.JPG").exists());
+                assert_eq!(cat.stats().unwrap().photos, 7);
+            }
+        }
     }
 
     /// Converts real raw files when `SAFELIGHT_SAMPLES` points at some.

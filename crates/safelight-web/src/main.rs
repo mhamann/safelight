@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod develop_view;
 mod grid;
 mod import_dialog;
 mod loupe;
@@ -141,7 +142,8 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
     };
 
     view! {
-        <div class="app" class:loupe-mode=move || app.view.get() == View::Loupe>
+        <div class="app" class:loupe-mode=move || app.view.get() == View::Loupe
+            class:develop-mode=move || app.view.get() == View::Develop>
             <Sidebar app=app />
             <main class="main">
                 <header class="toolbar">
@@ -150,6 +152,8 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                             on:click=move |_| app.view.set(View::Grid)>"▦"</button>
                         <button class:on=move || app.view.get() == View::Loupe title="Loupe (E)"
                             on:click=move |_| app.view.set(View::Loupe)>"▢"</button>
+                        <button class:on=move || app.view.get() == View::Develop title="Develop (D)"
+                            on:click=move |_| app.view.set(View::Develop)>"◐"</button>
                     </div>
                     <input
                         class="search"
@@ -211,6 +215,7 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     {move || match app.view.get() {
                         View::Grid => view! { <Grid app=app /> }.into_any(),
                         View::Loupe => view! { <Loupe app=app /> }.into_any(),
+                        View::Develop => view! { <develop_view::DevelopView app=app /> }.into_any(),
                     }}
                 </div>
                 <footer class="statusbar">
@@ -231,10 +236,12 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     <button class="signout" title="Sign out" on:click=sign_out>
                         {username.clone()} " · Sign out"
                     </button>
-                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E views"</span>
+                    <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E/D views · \\ before/after"</span>
                 </footer>
             </main>
-            <Inspector app=app />
+            <Show when=move || app.view.get() != View::Develop>
+                <Inspector app=app />
+            </Show>
             <Show when=move || app.import_open.get()>
                 <import_dialog::ImportDialog app=app />
             </Show>
@@ -252,7 +259,13 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
     let in_text_field = ev
         .target()
         .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(t).ok())
-        .is_some_and(|el| matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"));
+        .is_some_and(|el| {
+            // Sliders and checkboxes don't take typing; only real text fields keep keys.
+            let kind = el.get_attribute("type").unwrap_or_default();
+            matches!(el.tag_name().as_str(), "TEXTAREA" | "SELECT")
+                || (el.tag_name() == "INPUT"
+                    && !matches!(kind.as_str(), "range" | "checkbox" | "button"))
+        });
     if in_text_field {
         if ev.key() == "Escape"
             && let Some(el) = search_box.get_untracked()
@@ -262,10 +275,26 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
         return;
     }
     if ev.meta_key() || ev.ctrl_key() || ev.alt_key() {
-        if (ev.meta_key() || ev.ctrl_key()) && ev.code() == "KeyA" {
-            app.select_all();
-            ev.prevent_default();
+        let cmd = ev.meta_key() || ev.ctrl_key();
+        match (cmd, ev.shift_key(), ev.code().as_str()) {
+            (true, false, "KeyA") => app.select_all(),
+            (true, true, "KeyC") => {
+                // Copy the focused photo's saved edit.
+                if let Some(item) = app.focused_item() {
+                    leptos::task::spawn_local(async move {
+                        if let Ok(safelight_protocol::Response::Develop(d)) =
+                            api::request(safelight_protocol::Request::GetDevelop { id: item.id })
+                                .await
+                        {
+                            app.clipboard.set(Some(d.settings));
+                        }
+                    });
+                }
+            }
+            (true, true, "KeyV") => app.paste_develop(),
+            _ => return,
         }
+        ev.prevent_default();
         return;
     }
 
@@ -281,6 +310,8 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
         "End" => app.focus_index(app.items.with_untracked(Vec::len).saturating_sub(1)),
         "KeyG" => app.view.set(View::Grid),
         "KeyE" | "Enter" => app.view.set(View::Loupe),
+        "KeyD" => app.view.set(View::Develop),
+        "Backslash" => app.before.update(|b| *b = !*b),
         "Space" => app.view.update(|v| {
             *v = if *v == View::Grid {
                 View::Loupe

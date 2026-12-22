@@ -111,7 +111,7 @@ pub fn Grid(app: App) -> impl IntoView {
             <div class="grid-inner" style:height=total_height>
                 <For
                     each=move || visible.get()
-                    key=|c| (c.index, c.cols, c.size, c.item.id, c.item.rating, c.item.flag, c.item.color_label, c.item.preview_rev)
+                    key=|c| (c.index, c.cols, c.size, c.item.id, c.item.rating, c.item.flag, c.item.color_label, c.item.preview_rev, c.item.edited)
                     children=move |c| view! { <Thumb app=app cell=c /> }
                 />
             </div>
@@ -168,6 +168,9 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
         .map(|l| view! { <span class=format!("label-dot {}", l.as_str())></span> });
     let rating =
         (item.rating > 0).then(|| view! { <span class="stars">{stars(item.rating)}</span> });
+    let edited = item
+        .edited
+        .then(|| view! { <span class="badge edited" title="Edited">"◐"</span> });
 
     view! {
         <div
@@ -186,7 +189,7 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
             }
         >
             <img src=src decoding="async" draggable="false" alt="" />
-            <div class="thumb-meta">{flag} {rating} {label}</div>
+            <div class="thumb-meta">{flag} {rating} {edited} {label}</div>
         </div>
     }
 }

@@ -9,7 +9,9 @@ pub mod develop;
 pub mod icc;
 #[cfg(feature = "raw")]
 pub mod raw;
+pub mod wb;
 
 pub use develop::{
-    CameraColor, DevelopSettings, Highlights, SceneImage, WhiteBalance, render_srgb8, render_srgb16,
+    CameraColor, DevelopSettings, Highlights, RenderPlan, SceneImage, WhiteBalance, plan,
+    render_srgb8, render_srgb16,
 };

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
+safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 
 [lints]

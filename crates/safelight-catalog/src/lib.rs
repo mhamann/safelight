@@ -15,6 +15,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub mod auth;
+mod develop;
 mod edit;
 mod export;
 mod fts;
@@ -23,6 +24,7 @@ mod lightroom;
 mod query;
 mod scan;
 
+pub use develop::HistoryEntry;
 pub use export::{ExportFormat, ExportOptions, Exported};
 pub use import::{ImportOptions, ImportReport};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
@@ -50,6 +52,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_preview_rev.sql"),
     include_str!("../migrations/003_auth.sql"),
     include_str!("../migrations/004_import_sources.sql"),
+    include_str!("../migrations/005_develop.sql"),
 ];
 
 /// A top-level folder Safelight watches.

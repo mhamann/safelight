@@ -167,8 +167,8 @@ fn main() {
     // A harsh edit: +2.5 EV and strong contrast exposes banding and shadow noise.
     let stress = DevelopSettings {
         exposure: 2.5,
-        contrast: 0.9,
-        saturation: 1.3,
+        contrast: 100.0,
+        saturation: 16.0,
         ..Default::default()
     };
     for file in std::env::args().skip(1) {

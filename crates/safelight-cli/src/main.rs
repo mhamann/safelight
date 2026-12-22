@@ -91,7 +91,7 @@ enum Command {
         /// Write 16-bit TIFF instead of JPEG.
         #[arg(long)]
         tiff: bool,
-        /// Exposure adjustment in EV.
+        /// Exposure adjustment in EV, added to the photo's own edit.
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         exposure: f32,
     },
@@ -464,13 +464,20 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 max_edge: size,
                 jpeg_quality: quality,
-                develop: safelight_pipeline::DevelopSettings {
-                    exposure,
-                    ..Default::default()
-                },
+                develop: None,
             };
             for id in ids {
                 let started = std::time::Instant::now();
+                let opts = if exposure != 0.0 {
+                    let mut d = cat.develop_settings(id)?;
+                    d.exposure += exposure;
+                    ExportOptions {
+                        develop: Some(d),
+                        ..opts.clone()
+                    }
+                } else {
+                    opts.clone()
+                };
                 match cat.export_photo(id, &opts) {
                     Ok(out) => {
                         let path = unique_path(&to, &out.file_name);

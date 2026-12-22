@@ -11,10 +11,11 @@ use safelight_core::{
     CollectionId, CollectionInfo, ColorLabel, Flag, FolderInfo, GridItem, KeywordInfo, PhotoDetail,
     PhotoFilter, PhotoId,
 };
+pub use safelight_pipeline::{DevelopSettings, Highlights, WhiteBalance};
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -97,6 +98,18 @@ pub enum Request {
         convert_to_dng: bool,
         dry_run: bool,
     },
+    /// Current edit for a photo, plus what the sliders need (as-shot white balance).
+    /// Also warms the server's render cache for that photo.
+    GetDevelop {
+        id: PhotoId,
+    },
+    /// Save an edit to one or more photos (e.g. paste settings); previews regenerate in
+    /// the background and arrive as `PhotosChanged`.
+    SetDevelop {
+        ids: Vec<PhotoId>,
+        settings: DevelopSettings,
+        label: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -126,6 +139,60 @@ pub enum Response {
     Directory(DirListing),
     ImportPlan(ImportPlan),
     ImportStarted,
+    Develop(DevelopInfo),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DevelopInfo {
+    pub id: PhotoId,
+    pub settings: DevelopSettings,
+    /// As-shot white balance expressed as temperature/tint, for the sliders.
+    pub as_shot_kelvin: f32,
+    pub as_shot_tint: f32,
+    /// Displayed (oriented) size of the render.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// URL that renders `id` with `settings` at most `width` px wide (`settings: None` =
+/// the photo's saved edit). Served as JPEG, never cached.
+pub fn render_url(id: PhotoId, width: u32, settings: Option<&DevelopSettings>) -> String {
+    match settings {
+        Some(s) => {
+            let json = settings_query::to_query(s);
+            format!("/render/{id}?w={width}&s={json}")
+        }
+        None => format!("/render/{id}?w={width}"),
+    }
+}
+
+/// Settings travel in the query string as compact hex of their postcard encoding: no
+/// JSON dependency on either side, and safe in URLs without escaping.
+mod settings_query {
+    use super::DevelopSettings;
+
+    pub fn to_query(s: &DevelopSettings) -> String {
+        super::encode(s)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn from_query(q: &str) -> Option<DevelopSettings> {
+        if !q.len().is_multiple_of(2) {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = (0..q.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(q.get(i..i + 2)?, 16).ok())
+            .collect();
+        super::decode(&bytes?).ok()
+    }
+}
+
+/// Parse the `s` query parameter of a render URL.
+pub fn settings_from_query(q: &str) -> Option<DevelopSettings> {
+    settings_query::from_query(q)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +285,24 @@ mod tests {
     use safelight_core::{RatingFilter, SortOrder};
 
     #[test]
+    fn render_urls_round_trip_settings() {
+        let s = DevelopSettings {
+            exposure: 0.7,
+            white_balance: WhiteBalance::Temperature {
+                kelvin: 5200.0,
+                tint: 8.0,
+            },
+            ..Default::default()
+        };
+        let url = render_url(59, 1280, Some(&s));
+        let q = url.split("s=").nth(1).unwrap();
+        assert!(q.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(settings_from_query(q), Some(s));
+        assert_eq!(settings_from_query("zz"), None);
+        assert_eq!(render_url(59, 1280, None), "/render/59?w=1280");
+    }
+
+    #[test]
     fn round_trip() {
         let msg = ClientMessage {
             id: 7,
@@ -245,6 +330,7 @@ mod tests {
             color_label: None,
             capture_time: None,
             preview_rev: 1,
+            edited: false,
         };
         let msg = ServerMessage::Response {
             id: 7,

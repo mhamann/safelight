@@ -4,7 +4,7 @@ A self-hosted photo library and raw editor, written in Rust. Point it at your ph
 folders (local disk or network share); it catalogs them in seconds and never modifies
 your originals.
 
-**Status:** Stage 3 (catalog, CLI, server, web app, raw pipeline + export). See [ROADMAP.md](ROADMAP.md).
+**Status:** Stage 4 in progress (catalog, CLI, server, web app, raw pipeline, export, editing). See [ROADMAP.md](ROADMAP.md).
 
 ## Quick start
 

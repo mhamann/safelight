@@ -217,6 +217,7 @@ impl AppState {
                 })
             });
             state.scanning.store(false, Ordering::SeqCst);
+            state.scene_cache.clear();
             match result {
                 Ok(r) => {
                     tracing::info!(

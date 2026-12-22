@@ -220,7 +220,8 @@ impl Catalog {
         let w = self.build_where(filter)?;
         let sql = format!(
             "SELECT p.id, p.width, p.height, p.orientation, p.rating, p.flag, p.color_label,
-                    p.capture_time, p.preview_rev
+                    p.capture_time, p.preview_rev,
+                    EXISTS (SELECT 1 FROM develop dv WHERE dv.photo_id = p.id)
              FROM photos p
              JOIN files f ON f.id = (SELECT x.id FROM files x WHERE x.photo_id = p.id ORDER BY x.missing, x.id LIMIT 1)
              {} ORDER BY {} LIMIT {} OFFSET {}",
@@ -250,6 +251,7 @@ impl Catalog {
                 color_label: label.and_then(|l| l.parse().ok()),
                 capture_time: r.get(7)?,
                 preview_rev: r.get(8)?,
+                edited: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

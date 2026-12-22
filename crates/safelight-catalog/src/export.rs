@@ -43,7 +43,8 @@ pub struct ExportOptions {
     /// Limit the long edge; `None` = full resolution.
     pub max_edge: Option<u32>,
     pub jpeg_quality: u8,
-    pub develop: DevelopSettings,
+    /// Override the photo's stored edit (`None` = use the photo's own edit).
+    pub develop: Option<DevelopSettings>,
 }
 
 impl Default for ExportOptions {
@@ -52,7 +53,7 @@ impl Default for ExportOptions {
             format: ExportFormat::Jpeg,
             max_edge: None,
             jpeg_quality: 92,
-            develop: DevelopSettings::default(),
+            develop: None,
         }
     }
 }
@@ -73,6 +74,10 @@ impl Catalog {
                 CatalogError::NotFound(format!("photo {id}: every copy is missing"))
             })?;
         let data = Arc::new(std::fs::read(&file.path)?);
+        let develop = match &opts.develop {
+            Some(d) => d.clone(),
+            None => self.develop_settings(id)?,
+        };
         let kind = detail.summary.kind;
         let meta = &detail.metadata;
         let invalid = |e: String| CatalogError::Invalid(format!("{}: {e}", file.path));
@@ -89,13 +94,29 @@ impl Catalog {
             };
             let scene = raw::decode(data, mode).map_err(|e| invalid(e.to_string()))?;
             match opts.format {
-                ExportFormat::Jpeg => DynamicImage::ImageRgb8(render_srgb8(&scene, &opts.develop)),
-                ExportFormat::Tiff16 => {
-                    DynamicImage::ImageRgb16(render_srgb16(&scene, &opts.develop))
-                }
+                ExportFormat::Jpeg => DynamicImage::ImageRgb8(render_srgb8(&scene, &develop)),
+                ExportFormat::Tiff16 => DynamicImage::ImageRgb16(render_srgb16(&scene, &develop)),
             }
         } else {
-            image::load_from_memory(&data).map_err(|e| invalid(e.to_string()))?
+            let decoded = image::load_from_memory(&data).map_err(|e| invalid(e.to_string()))?;
+            if develop.is_default() {
+                decoded
+            } else {
+                // Edited JPEG/PNG/...: develop from linear sRGB like a raw.
+                let rgb = decoded.to_rgb8();
+                let scene = safelight_pipeline::SceneImage::from_srgb8(
+                    rgb.width() as usize,
+                    rgb.height() as usize,
+                    rgb.as_raw(),
+                    1,
+                );
+                match opts.format {
+                    ExportFormat::Jpeg => DynamicImage::ImageRgb8(render_srgb8(&scene, &develop)),
+                    ExportFormat::Tiff16 => {
+                        DynamicImage::ImageRgb16(render_srgb16(&scene, &develop))
+                    }
+                }
+            }
         };
         img = safelight_decode::apply_orientation(img, meta.orientation);
         if let Some(edge) = opts.max_edge {
@@ -182,6 +203,39 @@ mod tests {
             exif.get_field(exif::Tag::Software, exif::In::PRIMARY)
                 .is_some()
         );
+
+        // The stored edit is applied (a brighter export of the same photo).
+        let plain = image::load_from_memory(&jpg.bytes).unwrap().to_rgb8();
+        cat.set_develop(
+            &[id],
+            &DevelopSettings {
+                exposure: 1.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let edited = cat
+            .export_photo(
+                id,
+                &ExportOptions {
+                    max_edge: Some(48),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let edited = image::load_from_memory(&edited.bytes).unwrap().to_rgb8();
+        let mean = |i: &image::RgbImage| {
+            i.as_raw().iter().map(|v| *v as f64).sum::<f64>() / i.as_raw().len() as f64
+        };
+        assert!(
+            mean(&edited) > mean(&plain) + 10.0,
+            "{} vs {}",
+            mean(&edited),
+            mean(&plain)
+        );
+        cat.set_develop(&[id], &DevelopSettings::default(), None)
+            .unwrap();
 
         let tif = cat
             .export_photo(

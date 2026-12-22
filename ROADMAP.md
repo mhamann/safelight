@@ -144,12 +144,42 @@ Remaining for Stage 3:
 - [ ] Previews still reflect "as shot": Lightroom crops/edits arrive with develop-settings
       import (Stage 5).
 
-## Stage 4: Develop v1 (global, GPU)
+## Stage 4: Develop v1
 
-- WB, exposure, contrast, highlights/shadows/whites/blacks, tone curve, HSL, vibrance/saturation.
-- Live histogram, before/after (split + side by side), history & snapshots, presets,
-  copy/paste & sync settings.
-- Golden-image tests: WASM preview vs native export must match.
+### Slice A: server-rendered editing ✅
+
+- Settings (all 0 = Safelight's default look, Lightroom-like ranges): white balance as
+  temperature/tint (Kang 2002 Planckian locus, Adobe's 3000-units-per-Duv tint scale,
+  plus as-shot → K/tint estimation), exposure, contrast, highlights, shadows, whites,
+  blacks, vibrance (spares saturated colors), saturation; highlight blend/clip.
+- `RenderPlan`: per pixel `wb → clip/blend → cam→working(·gain) → vibrance →
+  working→sRGB(·saturation) → shoulder → tone LUT`. Every tone control is baked into one
+  4096-entry LUT built by shared Rust code: the GPU path will sample the same table, so
+  tone rendering can't drift between CPU and GPU.
+- JPEG/PNG sources develop too (decoded to linear sRGB); the default look leaves them
+  unchanged (±1 level).
+- Catalog: `develop` (current edit) + append-only `develop_history`; previews and exports
+  use each photo's edit; grid items carry `edited`.
+- Server: `GetDevelop`/`SetDevelop` (protocol v3), `GET /render/{id}?w=&s=` with an LRU of
+  decoded scenes (2560 + 1280 px). R5 45 MP: 309 ms cold, **15 ms** warm at 1280 px,
+  53 ms at 2560 px. Saving regenerates previews in the background.
+- Web: Develop view (`D`), live sliders (latest-wins rendering: 1280 px while dragging,
+  2560 px when settled, auto-save after 700 ms of rest), mired-spaced Kelvin slider,
+  As Shot, double-click a label to reset, before/after (`\`), copy/paste settings
+  (⌘⇧C/⌘⇧V, onto the selection), edited badge in the grid. Verified in headless Chrome.
+
+### Slice B: GPU editing in the browser (next)
+
+- [ ] log10 proxies (JPEG + zstd residual) generated on demand, LRU-capped on disk.
+- [ ] `wgpu` (WebGPU) render of `RenderPlan` in WGSL; tone LUT uploaded as a texture.
+- [ ] Golden tests: WGSL (native wgpu) vs CPU `RenderPlan::pixel` within ±1 level.
+- [ ] Fall back to server rendering when WebGPU is unavailable or the link is slow.
+
+### Then
+
+- [ ] Live histogram; history panel (data exists) and snapshots; undo/redo.
+- [ ] Presets; sync settings to selection from the Develop panel.
+- [ ] Local tone mapping for highlights/shadows (v1 sliders are global curves).
 
 ## Stage 5: Develop v2
 
@@ -169,6 +199,9 @@ Remaining for Stage 3:
 - **rawler's DNG decoder ignores `dummy`** and decompresses the full sensor image just to
   report dimensions. Reading `DefaultCropSize` from the raw IFD instead made import ~6×
   faster (28 s → 4.3 s for the test library). Other decoders honor `dummy`.
+- Import ran files in parallel, so which of two identical card files kept its name
+  depended on timing. Now decided by source path order (a later-arriving duplicate with
+  an earlier path renames the written file), covered by a 10-round test.
 - Rotating previews *after* downscaling (not before) saves ~200 ms per rotated 45 MP image.
 - DNG `BaselineExposure` lives in the root IFD; rawler's `RawImage::dng_tags` only holds
   raw-IFD tags, so read it via `decoder.ifd(WellKnownIFD::Root)`.
