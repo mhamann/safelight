@@ -97,10 +97,13 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
     renderer.set_source(
         &gpu.device,
         &gpu.queue,
-        info.width,
-        info.height,
-        &rgba,
-        &guide,
+        &safelight_gpu::Source {
+            width: info.width,
+            height: info.height,
+            rgba_f16: &rgba,
+            guide: &guide,
+            rect: safelight_gpu::Source::WHOLE,
+        },
     );
     let mut worst_overall = 0;
     for (case, settings) in cases {

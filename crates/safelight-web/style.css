@@ -344,7 +344,8 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
   position: absolute; inset: 0; overflow: hidden; background: #111; cursor: grab; touch-action: none; z-index: 1;
 }
 .zoom-view:active { cursor: grabbing; }
-.zoom-view img { position: absolute; max-width: none; user-select: none; -webkit-user-drag: none; }
+.zoom-view canvas.hidden { display: none; }
+.zoom-view img, .zoom-view canvas { position: absolute; max-width: none; user-select: none; -webkit-user-drag: none; }
 .zoom-badge {
   position: absolute; top: 24px; right: 24px; z-index: 2; background: #000b; color: var(--text);
   padding: 3px 10px; border-radius: 6px; font-size: 12px; font-variant-numeric: tabular-nums;

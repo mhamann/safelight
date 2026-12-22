@@ -231,6 +231,13 @@ pub fn region_url(id: PhotoId, region: (f64, f64, f64, f64), settings: &DevelopS
     )
 }
 
+/// URL of a region of `id` at full resolution as an editing proxy (fractions of the
+/// displayed photo), for 100% zoom on the GPU.
+pub fn region_proxy_url(id: PhotoId, region: (f64, f64, f64, f64)) -> String {
+    let (x, y, w, h) = region;
+    format!("/proxy/{id}/region?r={x:.6},{y:.6},{w:.6},{h:.6}")
+}
+
 /// URL that renders `id` with `settings` at most `width` px wide (`settings: None` =
 /// the photo's saved edit). Served as JPEG, never cached.
 pub fn render_url(id: PhotoId, width: u32, settings: Option<&DevelopSettings>) -> String {

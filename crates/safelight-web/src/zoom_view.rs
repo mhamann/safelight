@@ -1,13 +1,24 @@
-//! 100% zoom in Develop: the part of the photo under the viewport, rendered by the
-//! server at full resolution (one image pixel per device pixel). Drag to pan; click
-//! without dragging to go back to the whole photo. Edits re-render the visible region.
+//! 100% zoom in Develop: the part of the photo under the viewport at full resolution
+//! (one image pixel per device pixel). Drag to pan; click without dragging to go back
+//! to the whole photo.
+//!
+//! With the GPU in use, the server sends the visible region as a proxy tile (scene-
+//! linear, like the whole-photo proxy) and edits redraw it on the GPU, every frame, with
+//! the whole photo's tone guide so it matches the fitted view. Otherwise (or if a tile
+//! fails) the server renders the region as a JPEG on every change.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use leptos::prelude::*;
 use safelight_protocol::{DevelopInfo, DevelopSettings, region_url};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 
 use crate::develop_view::{Loader, OnLoad};
+use crate::gpu::{self, CanvasRenderer};
+
+type Shared = Option<Rc<RefCell<CanvasRenderer>>>;
 
 /// A region `(x, y, w, h)` (fractions of the photo) and its clamped center.
 type Region = ((f64, f64, f64, f64), (f64, f64));
@@ -35,8 +46,21 @@ pub fn ZoomView(
     zoom: RwSignal<Option<(f64, f64)>>,
     /// What to render (the edit, or the default look for "before").
     render_settings: Memo<DevelopSettings>,
+    /// The fitted view's GPU renderer (its tone guide is the whole photo's), and
+    /// whether it's showing this photo.
+    main: StoredValue<Shared, LocalStorage>,
+    gpu_ready: Signal<bool>,
 ) -> impl IntoView {
     let container = NodeRef::<leptos::html::Div>::new();
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let tile_renderer: StoredValue<Shared, LocalStorage> = StoredValue::new_local(None);
+    // The region whose tile is on the GPU (None: server rendering).
+    let tile = RwSignal::new(None::<(f64, f64, f64, f64)>);
+    // A tile failed for this zoom: render on the server until zoom closes.
+    let tile_failed = RwSignal::new(false);
+    let tile_ticket = StoredValue::new(0u32);
+    let frame_pending = StoredValue::new_local(Rc::new(Cell::new(false)));
+    let use_gpu = move || gpu_ready.get() && !tile_failed.get();
     let loader = StoredValue::new_local(Loader::default());
     let shown = RwSignal::new(String::new());
     // Region of the image currently shown, and how far it's dragged (CSS px).
@@ -57,14 +81,20 @@ pub fn ZoomView(
         })
     };
 
-    // Render whatever is under the viewport whenever the view or the edit changes.
+    // Server: render whatever is under the viewport whenever the view or the edit
+    // changes.
     Effect::new(move |_| {
         let Some(center) = zoom.get() else {
             shown.set(String::new());
             shown_region.set(None);
+            tile.set(None);
+            tile_failed.set(false);
             return;
         };
         let settings = render_settings.get();
+        if use_gpu() {
+            return;
+        }
         let Some(id) = info.with(|i| i.as_ref().map(|d| d.id)) else {
             return;
         };
@@ -77,10 +107,126 @@ pub fn ZoomView(
         let dpr = device_pixel_ratio();
         let (region, _) = region_for(center, (cw * dpr, ch * dpr), full);
         let on_load: OnLoad = Rc::new(move |_| {
-            shown_region.set(Some(region));
-            offset.set((0.0, 0.0));
+            if !use_gpu() {
+                shown_region.set(Some(region));
+                offset.set((0.0, 0.0));
+            }
         });
         loader.with_value(|l| l.request(region_url(id, region, &settings), shown, on_load));
+    });
+
+    // GPU: draw the tile with the current settings (on the next animation frame,
+    // coalescing every change before it).
+    let draw_tile = move || {
+        let pending = frame_pending.get_value();
+        if pending.replace(true) {
+            return;
+        }
+        let cb = Closure::once_into_js(move || {
+            pending.set(false);
+            let (Some(renderer), Some(settings)) = (
+                tile_renderer.try_get_value().flatten(),
+                render_settings.try_get_untracked(),
+            ) else {
+                return;
+            };
+            if let Err(e) = renderer.borrow().draw(&settings) {
+                web_sys::console::warn_1(&format!("zoom tile draw failed: {e}").into());
+                tile_failed.set(true);
+            }
+        });
+        if let Some(w) = web_sys::window() {
+            let _ = w.request_animation_frame(cb.unchecked_ref());
+        }
+    };
+    Effect::new(move |_| {
+        render_settings.track();
+        if tile.get().is_some() && use_gpu() {
+            draw_tile();
+        }
+    });
+
+    // GPU: fetch the tile under the viewport whenever the view moves (latest wins).
+    Effect::new(move |_| {
+        let Some(center) = zoom.get() else { return };
+        if !use_gpu() {
+            return;
+        }
+        let Some(id) = info.with(|i| i.as_ref().map(|d| d.id)) else {
+            return;
+        };
+        let (Some(full), (cw, ch)) = (full_size(), view_size()) else {
+            return;
+        };
+        if cw <= 0.0 {
+            return;
+        }
+        let dpr = device_pixel_ratio();
+        let (region, _) = region_for(center, (cw * dpr, ch * dpr), full);
+        let ticket = tile_ticket.get_value().wrapping_add(1);
+        tile_ticket.set_value(ticket);
+        leptos::task::spawn_local(async move {
+            let current = move || tile_ticket.try_get_value() == Some(ticket);
+            let renderer = match tile_renderer.try_get_value().flatten() {
+                Some(r) => r,
+                None => {
+                    let Some(el) = canvas_ref.get_untracked() else {
+                        return;
+                    };
+                    match CanvasRenderer::new(el).await {
+                        Ok(r) => {
+                            let r = Rc::new(RefCell::new(r));
+                            tile_renderer.set_value(Some(r.clone()));
+                            r
+                        }
+                        Err(e) => {
+                            web_sys::console::warn_1(
+                                &format!("zoom on the GPU unavailable: {e}").into(),
+                            );
+                            tile_failed.set(true);
+                            return;
+                        }
+                    }
+                }
+            };
+            let started = js_sys::Date::now();
+            let loaded = gpu::load_region_proxy(id, region).await;
+            if !current() {
+                return;
+            }
+            let guide = main
+                .try_get_value()
+                .flatten()
+                .filter(|m| m.borrow().photo() == Some(id))
+                .and_then(|m| m.borrow().guide().cloned());
+            match (loaded, guide) {
+                (Ok(t), Some(guide)) => {
+                    web_sys::console::log_1(
+                        &format!(
+                            "zoom tile {}×{} ready in {:.0} ms",
+                            t.info.width,
+                            t.info.height,
+                            js_sys::Date::now() - started
+                        )
+                        .into(),
+                    );
+                    let (x, y, w, h) = region;
+                    let rect = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
+                    renderer.borrow_mut().load_region(t, guide, rect);
+                    tile.set(Some(region));
+                    shown_region.set(Some(region));
+                    offset.set((0.0, 0.0));
+                    draw_tile();
+                }
+                (Err(e), _) => {
+                    web_sys::console::warn_1(
+                        &format!("zoom tile failed, rendering on the server: {e}").into(),
+                    );
+                    tile_failed.set(true);
+                }
+                (_, None) => tile_failed.set(true),
+            }
+        });
     });
 
     // Where the shown region sits in the viewport (CSS px).
@@ -131,14 +277,19 @@ pub fn ZoomView(
         <div class="zoom-view" node_ref=container
             on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
             on:pointercancel=move |_| { drag_start.set_value(None); offset.set((0.0, 0.0)); }>
+            <canvas node_ref=canvas_ref
+                class:hidden=move || !(use_gpu() && tile.with(Option::is_some))
+                style=move || placement()
+                    .map(|(l, t, w, h)| format!("left:{l}px;top:{t}px;width:{w}px;height:{h}px"))
+                    .unwrap_or_default()></canvas>
             {move || {
                 let src = shown.get();
-                placement().filter(|_| !src.is_empty()).map(|(l, t, w, h)| view! {
+                placement().filter(|_| !src.is_empty() && !use_gpu()).map(|(l, t, w, h)| view! {
                     <img src=src alt="" draggable="false"
                         style=format!("left:{l}px;top:{t}px;width:{w}px;height:{h}px") />
                 })
             }}
-            <Show when=move || shown.with(String::is_empty)>
+            <Show when=move || shown_region.with(Option::is_none)>
                 <div class="develop-loading">"Loading 100%…"</div>
             </Show>
         </div>

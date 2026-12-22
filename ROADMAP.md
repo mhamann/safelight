@@ -273,9 +273,21 @@ Remaining for Stage 3:
       halos. It flattened textured highlights (lit foliage) more than it helped.
 - Also: Develop has a deep link (`#/develop/{id}`) like Loupe's.
 
-### Then
+### Slice F: 100% zoom on the GPU ✅
 
-- [ ] GPU-rendered 100% zoom (full-res tiles; today zoom renders on the server).
+- [x] `GET /proxy/{id}/region?r=x,y,w,h`: the visible region of the cached
+      full-resolution decode, as a proxy tile (scene-linear, orientation baked in). The
+      zoom view loads it through the proxy worker into its own GPU canvas and renders
+      it with the whole photo's tone guide (`Source.rect`), so local tone matches the
+      fitted view. Edits while zoomed are GPU frames with no server work (18 exposure
+      steps: 0 requests). Server JPEG rendering remains the fallback (no WebGPU, or a
+      tile fails).
+- [x] Timing, 18 MP DNG at DPR 2 (2120×1620 tile): first zoom 0.53 s, including the
+      full-resolution decode; pan 0.34 s. Same framing as server zoom (best alignment
+      at 0 px offset). Pixels differ by 2–4 levels on average, from compression noise
+      in the two transports at 1:1.
+
+### Then
 - [ ] Halo control for extreme local settings against busy edges (foliage on sky):
       multi-scale base or a per-edge blend toward the global response.
 

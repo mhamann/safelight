@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use safelight_core::PhotoId;
-use safelight_gpu::{Renderer, wgpu};
+use safelight_gpu::{Renderer, Source, wgpu};
 use safelight_pipeline::DevelopSettings;
 use safelight_pipeline::histogram::Histogram;
 use safelight_pipeline::proxy::{self, ProxyInfo};
@@ -72,13 +72,16 @@ async fn shared() -> Result<Rc<Shared>, String> {
 
 /// Download a photo's editing proxy.
 pub async fn fetch_proxy(id: PhotoId) -> Result<Vec<u8>, String> {
+    fetch_url(&format!("/proxy/{id}")).await
+}
+
+async fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("no window")?;
-    let response: web_sys::Response =
-        JsFuture::from(window.fetch_with_str(&format!("/proxy/{id}")))
-            .await
-            .map_err(|e| format!("{e:?}"))?
-            .dyn_into()
-            .map_err(|_| "not a Response")?;
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_str(url))
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .dyn_into()
+        .map_err(|_| "not a Response")?;
     if !response.ok() {
         return Err(format!("proxy: HTTP {}", response.status()));
     }
@@ -123,13 +126,27 @@ pub fn decode(id: PhotoId, bytes: &[u8]) -> Result<Decoded, String> {
 /// main-thread pause, and the decode's scratch memory stays out of the app's heap),
 /// otherwise right here.
 pub async fn load_proxy(id: PhotoId) -> Result<Decoded, String> {
-    if let Some(rx) = worker::request(id) {
+    load_url(id, format!("/proxy/{id}")).await
+}
+
+/// A region of a photo at full resolution (fractions of the displayed photo), as a
+/// proxy, for 100% zoom. Its `guide` is the tile's own; render it with the whole
+/// photo's (see [`CanvasRenderer::load_region`]).
+pub async fn load_region_proxy(
+    id: PhotoId,
+    region: (f64, f64, f64, f64),
+) -> Result<Decoded, String> {
+    load_url(id, safelight_protocol::region_proxy_url(id, region)).await
+}
+
+async fn load_url(id: PhotoId, url: String) -> Result<Decoded, String> {
+    if let Some(rx) = worker::request(id, &url) {
         match rx.await {
             Ok(result) => return result,
             Err(_) => web_sys::console::warn_1(&"proxy worker went away; decoding here".into()),
         }
     }
-    let bytes = fetch_proxy(id).await?;
+    let bytes = fetch_url(&url).await?;
     decode(id, &bytes)
 }
 
@@ -270,7 +287,7 @@ mod worker {
     }
 
     /// Ask the worker for a photo's proxy; `None` if there's no usable worker.
-    pub fn request(id: PhotoId) -> Option<oneshot::Receiver<Result<Decoded, String>>> {
+    pub fn request(id: PhotoId, url: &str) -> Option<oneshot::Receiver<Result<Decoded, String>>> {
         let state = WORKER.with(|w| {
             let mut slot = w.borrow_mut();
             match &*slot {
@@ -295,7 +312,7 @@ mod worker {
         s.pending.insert(req, (id, tx));
         let msg = Object::new();
         let _ = Reflect::set(&msg, &"req".into(), &req.into());
-        let _ = Reflect::set(&msg, &"id".into(), &(id as f64).into());
+        let _ = Reflect::set(&msg, &"url".into(), &url.into());
         if s.ready {
             let _ = s.worker.post_message(&msg);
         } else {
@@ -331,7 +348,14 @@ pub struct CanvasRenderer {
     surface: wgpu::Surface<'static>,
     format: wgpu::TextureFormat,
     renderer: Renderer,
-    loaded: Option<(PhotoId, ProxyInfo)>,
+    loaded: Option<Loaded>,
+}
+
+struct Loaded {
+    id: PhotoId,
+    info: ProxyInfo,
+    /// The whole photo's tone guide (also for its zoom tiles).
+    guide: safelight_pipeline::ToneGuide,
 }
 
 impl CanvasRenderer {
@@ -364,10 +388,36 @@ impl CanvasRenderer {
 
     /// The photo whose proxy is on the GPU.
     pub fn photo(&self) -> Option<PhotoId> {
-        self.loaded.as_ref().map(|(id, _)| *id)
+        self.loaded.as_ref().map(|l| l.id)
     }
 
+    /// The loaded photo's tone guide.
+    pub fn guide(&self) -> Option<&safelight_pipeline::ToneGuide> {
+        self.loaded.as_ref().map(|l| &l.guide)
+    }
+
+    /// Show a whole photo's proxy.
     pub fn load(&mut self, proxy: Decoded) {
+        self.load_part(proxy, None);
+    }
+
+    /// Show a 100% zoom tile: `rect` is the part of the photo it covers (`[x0, y0, x1,
+    /// y1]` fractions) and `guide` the whole photo's, so local tone matches the fit view.
+    pub fn load_region(
+        &mut self,
+        tile: Decoded,
+        guide: safelight_pipeline::ToneGuide,
+        rect: [f32; 4],
+    ) {
+        self.load_part(tile, Some((guide, rect)));
+    }
+
+    fn load_part(
+        &mut self,
+        proxy: Decoded,
+        whole: Option<(safelight_pipeline::ToneGuide, [f32; 4])>,
+    ) {
+        let (guide, rect) = whole.unwrap_or((proxy.guide, Source::WHOLE));
         let (w, h) = (proxy.info.width, proxy.info.height);
         self.canvas.set_width(w);
         self.canvas.set_height(h);
@@ -389,12 +439,19 @@ impl CanvasRenderer {
         self.renderer.set_source(
             &self.shared.device,
             &self.shared.queue,
-            w,
-            h,
-            &proxy.rgba_f16,
-            &proxy.guide,
+            &Source {
+                width: w,
+                height: h,
+                rgba_f16: &proxy.rgba_f16,
+                guide: &guide,
+                rect,
+            },
         );
-        self.loaded = Some((proxy.id, proxy.info));
+        self.loaded = Some(Loaded {
+            id: proxy.id,
+            info: proxy.info,
+            guide,
+        });
     }
 
     /// Histogram of the last draw, computed on the GPU; see
@@ -413,7 +470,7 @@ impl CanvasRenderer {
 
     /// Render `settings` to the canvas.
     pub fn draw(&self, settings: &DevelopSettings) -> Result<(), String> {
-        let Some((_, info)) = &self.loaded else {
+        let Some(Loaded { info, .. }) = &self.loaded else {
             return Err("nothing loaded".into());
         };
         let frame = match self.surface.get_current_texture() {

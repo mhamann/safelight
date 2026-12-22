@@ -370,8 +370,24 @@ async fn regions_render_at_full_resolution() {
         "{p:?}"
     );
 
+    // The same region as a proxy tile, for zooming on the GPU: same pixels, linear.
+    let (status, tile) = get_bytes(
+        addr,
+        &safelight_protocol::region_proxy_url(id, (0.5, 0.25, 0.25, 0.5)),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let scene = safelight_pipeline::proxy::decode(&tile).expect("valid proxy");
+    assert_eq!((scene.width, scene.height), (24, 32));
+    let at = |x: usize, y: usize| scene.pixels[y * scene.width + x];
+    assert!(at(20, 2)[1] > at(2, 2)[1], "green grows with x");
+    assert!(at(2, 28)[2] > at(2, 2)[2], "blue grows with y");
+
     for bad in ["1,2", "0,0,0,0.5", "0,0,2,1", "x,0,1,1"] {
         let path = format!("/render/{id}?region={bad}");
+        assert_eq!(get_bytes(addr, &path, &cookie).await.0, 400, "{bad}");
+        let path = format!("/proxy/{id}/region?r={bad}");
         assert_eq!(get_bytes(addr, &path, &cookie).await.0, 400, "{bad}");
     }
 }

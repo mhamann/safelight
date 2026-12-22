@@ -50,7 +50,7 @@ Develop (`D`) edits on your device's GPU when the browser has WebGPU (current Ch
 Edge, Safari 26+): the photo's editing proxy (~8 MB) downloads once and every slider move
 is rendered locally. Until it arrives, or without WebGPU, the server renders instead;
 the "Rendering:" line under the sliders shows which, and clicking it switches. Click
-the photo (or press `Z`) for 100%, ⌘Z / ⌘⇧Z to undo/redo, `\` for before/after; the
+the photo (or press `Z`) for 100% (also rendered on the GPU), ⌘Z / ⌘⇧Z to undo/redo, `\` for before/after; the
 panel has a live histogram, presets, sync to the selection, snapshots and history. Proxies
 are cached next to the catalog (`catalog.proxies/`, 4 GB by default;
 `safelight serve --proxy-cache-mb N`).

@@ -664,7 +664,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         .then(|| view! { <img src=src alt="" draggable="false" /> })
                 }}
                 <Show when=move || zoom.with(Option::is_some)>
-                    <ZoomView info=info zoom=zoom render_settings=render_settings />
+                    <ZoomView info=info zoom=zoom render_settings=render_settings
+                        main=canvas gpu_ready=Signal::derive(on_gpu) />
                 </Show>
                 <Show when=move || app.before.get()>
                     <div class="before-badge">"Before"</div>

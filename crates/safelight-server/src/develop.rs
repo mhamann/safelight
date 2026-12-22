@@ -413,7 +413,7 @@ pub async fn render(
 /// Largest region rendered at 100% (pixels): a 6K display's worth.
 const MAX_REGION_PIXELS: usize = 6144 * 3456;
 
-fn parse_region(s: &str) -> Option<(f64, f64, f64, f64)> {
+pub(crate) fn parse_region(s: &str) -> Option<(f64, f64, f64, f64)> {
     let v: Vec<f64> = s
         .split(',')
         .map(|p| p.parse().ok())
@@ -421,6 +421,34 @@ fn parse_region(s: &str) -> Option<(f64, f64, f64, f64)> {
     let [x, y, w, h] = v[..] else { return None };
     let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
     (ok(x) && ok(y) && ok(w) && ok(h) && w > 0.0 && h > 0.0).then_some((x, y, w, h))
+}
+
+/// The source-pixel rectangle `(x, y, w, h)` for a region given in fractions of the
+/// *displayed* (oriented) photo, clamped to it and limited to [`MAX_REGION_PIXELS`].
+pub(crate) fn region_source_rect(
+    scene: &SceneImage,
+    orientation: Option<u16>,
+    (x, y, w, h): (f64, f64, f64, f64),
+) -> Result<(usize, usize, usize, usize), String> {
+    let orientation = orientation.unwrap_or(1);
+    let (dw, dh) = if (5..=8).contains(&orientation) {
+        (scene.height, scene.width)
+    } else {
+        (scene.width, scene.height)
+    };
+    // Pixel rectangle in the displayed image, clamped.
+    let px = |f: f64, n: usize| ((f * n as f64).round() as usize).min(n);
+    let (rx, ry) = (px(x, dw).min(dw - 1), px(y, dh).min(dh - 1));
+    let (rw, rh) = (px(w, dw).clamp(1, dw - rx), px(h, dh).clamp(1, dh - ry));
+    if rw * rh > MAX_REGION_PIXELS {
+        return Err("region too large".to_owned());
+    }
+    Ok(safelight_pipeline::proxy::display_rect_to_source(
+        (rx, ry, rw, rh),
+        scene.width,
+        scene.height,
+        orientation,
+    ))
 }
 
 /// `GET /render/{id}?s=...&region=x,y,w,h`: part of the photo at full resolution
@@ -446,25 +474,7 @@ async fn render_region(
     };
     let jpeg = tokio::task::spawn_blocking(move || {
         let scene = &full.scene;
-        let orientation = full.orientation.unwrap_or(1);
-        let (dw, dh) = if (5..=8).contains(&orientation) {
-            (scene.height, scene.width)
-        } else {
-            (scene.width, scene.height)
-        };
-        // Pixel rectangle in the displayed image, clamped.
-        let px = |f: f64, n: usize| ((f * n as f64).round() as usize).min(n);
-        let (rx, ry) = (px(x, dw).min(dw - 1), px(y, dh).min(dh - 1));
-        let (rw, rh) = (px(w, dw).clamp(1, dw - rx), px(h, dh).clamp(1, dh - ry));
-        if rw * rh > MAX_REGION_PIXELS {
-            return Err("region too large".to_owned());
-        }
-        let source = safelight_pipeline::proxy::display_rect_to_source(
-            (rx, ry, rw, rh),
-            scene.width,
-            scene.height,
-            orientation,
-        );
+        let source = region_source_rect(scene, full.orientation, (x, y, w, h))?;
         let (sw, sh) = (scene.width as f32, scene.height as f32);
         let rect = [
             source.0 as f32 / sw,
@@ -483,7 +493,7 @@ async fn render_region(
         JpegEncoder::new_with_quality(&mut out, 90)
             .encode_image(&img.to_rgb8())
             .map_err(|e| e.to_string())?;
-        Ok(out)
+        Ok::<_, String>(out)
     })
     .await;
     match jpeg {

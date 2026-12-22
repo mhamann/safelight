@@ -158,3 +158,50 @@ pub async fn get_proxy(
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
+
+/// `GET /proxy/{id}/region?r=x,y,w,h`: part of the photo at full resolution, as a proxy
+/// (fractions of the displayed photo, like `/render?region=`), so 100% zoom renders on
+/// the GPU too. Not cached: tiles follow the viewport.
+pub async fn get_region_proxy(
+    _user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<PhotoId>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> HttpResponse {
+    let Some(region) = query.get("r").and_then(|r| crate::develop::parse_region(r)) else {
+        return (StatusCode::BAD_REQUEST, "bad region").into_response();
+    };
+    let full = match state.full_scene(id).await {
+        Ok(f) => f,
+        Err(e) if e.contains("not found") => return (StatusCode::NOT_FOUND, e).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let bytes = tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let source = crate::develop::region_source_rect(&full.scene, full.orientation, region)?;
+        let tile = full.scene.crop(source);
+        let bytes =
+            proxy::encode(&tile, full.orientation.unwrap_or(1)).map_err(|e| e.to_string())?;
+        tracing::debug!(
+            "region proxy for photo {id}: {}×{} in {:?}",
+            tile.width,
+            tile.height,
+            started.elapsed()
+        );
+        Ok::<_, String>(bytes)
+    })
+    .await;
+    match bytes {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, CONTENT_TYPE),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) if e.contains("too large") => (StatusCode::BAD_REQUEST, e).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}

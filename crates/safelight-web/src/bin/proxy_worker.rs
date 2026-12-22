@@ -1,6 +1,6 @@
 //! Web Worker that downloads and decodes editing proxies off the main thread.
 //!
-//! Message in: `{ req, id }` (request number, photo id). Message out, with the pixel
+//! Message in: `{ req, url }` (request number, proxy URL: a photo's or a region's). Message out, with the pixel
 //! buffer transferred (not copied): `{ req, width, height, color, displayReferred, rgba }`
 //! where `color` is `xyz_to_cam` (9, row-major), `as_shot` (3), `baseline_exposure` (1)
 //! and `rgba` holds RGBA half floats, plus the tone guide for local highlights/shadows
@@ -18,8 +18,8 @@ fn set(obj: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(obj, &key.into(), value);
 }
 
-async fn fetch(scope: &DedicatedWorkerGlobalScope, id: f64) -> Result<Vec<u8>, String> {
-    let response: web_sys::Response = JsFuture::from(scope.fetch_with_str(&format!("/proxy/{id}")))
+async fn fetch(scope: &DedicatedWorkerGlobalScope, url: &str) -> Result<Vec<u8>, String> {
+    let response: web_sys::Response = JsFuture::from(scope.fetch_with_str(url))
         .await
         .map_err(|e| format!("{e:?}"))?
         .dyn_into()
@@ -33,12 +33,12 @@ async fn fetch(scope: &DedicatedWorkerGlobalScope, id: f64) -> Result<Vec<u8>, S
     Ok(Uint8Array::new(&buffer).to_vec())
 }
 
-async fn handle(scope: DedicatedWorkerGlobalScope, req: JsValue, id: f64) {
+async fn handle(scope: DedicatedWorkerGlobalScope, req: JsValue, url: String) {
     let reply = Object::new();
     set(&reply, "req", &req);
     let transfer = Array::new();
     let result = async {
-        let bytes = fetch(&scope, id).await?;
+        let bytes = fetch(&scope, &url).await?;
         let (info, rgba) = proxy::decode_rgba_f16(&bytes).map_err(|e| e.to_string())?;
         let guide = proxy::guide_from_rgba_f16(&info, &rgba);
         Ok::<_, String>((info, rgba, guide))
@@ -83,11 +83,11 @@ fn main() {
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
         let data = ev.data();
         let req = Reflect::get(&data, &"req".into()).unwrap_or(JsValue::NULL);
-        let id = Reflect::get(&data, &"id".into())
+        let url = Reflect::get(&data, &"url".into())
             .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(-1.0);
-        wasm_bindgen_futures::spawn_local(handle(worker_scope.clone(), req, id));
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        wasm_bindgen_futures::spawn_local(handle(worker_scope.clone(), req, url));
     });
     scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     on_message.forget();

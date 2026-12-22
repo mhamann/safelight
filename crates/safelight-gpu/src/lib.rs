@@ -71,6 +71,26 @@ fn lut_bytes(lut: &[f32]) -> Vec<u8> {
     lut.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+/// An image to develop.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA half floats (little-endian bytes), scene-linear camera RGB, as from
+    /// [`safelight_pipeline::proxy::decode_rgba_f16`].
+    pub rgba_f16: &'a [u8],
+    /// The whole photo's tone guide ([`ToneGuide::compute`]), for local
+    /// highlights/shadows...
+    pub guide: &'a ToneGuide,
+    /// ...and which part of the photo this image is (`[x0, y0, x1, y1]` fractions):
+    /// [`Source::WHOLE`], or a 100% zoom tile's rectangle.
+    pub rect: [f32; 4],
+}
+
+impl Source<'_> {
+    pub const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+}
+
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     histogram_pipeline: wgpu::ComputePipeline,
@@ -222,19 +242,16 @@ impl Renderer {
         }
     }
 
-    /// Upload the image to develop: RGBA half floats (little-endian bytes), scene-linear
-    /// camera RGB, as from [`safelight_pipeline::proxy::decode_rgba_f16`], and its tone
-    /// guide ([`ToneGuide::compute`] of the same image) for local highlights/shadows.
-    /// Call [`Renderer::set_plan`] again afterwards.
-    pub fn set_source(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgba_f16: &[u8],
-        guide: &ToneGuide,
-    ) {
+    /// Upload the image to develop (see [`Source`]). Call [`Renderer::set_plan`] again
+    /// afterwards.
+    pub fn set_source(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, source: &Source) {
+        let Source {
+            width,
+            height,
+            rgba_f16,
+            guide,
+            rect,
+        } = *source;
         assert_eq!(rgba_f16.len(), width as usize * height as usize * 8);
         let size = wgpu::Extent3d {
             width,
@@ -282,7 +299,7 @@ impl Renderer {
             guide_size.width * 8,
             guide_size,
         );
-        self.map = guide.map(width as usize, height as usize, [0.0, 0.0, 1.0, 1.0]);
+        self.map = guide.map(width as usize, height as usize, rect);
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop"),
