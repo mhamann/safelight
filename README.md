@@ -55,6 +55,10 @@ panel has a live histogram, presets, sync to the selection, snapshots and histor
 are cached next to the catalog (`catalog.proxies/`, 4 GB by default;
 `safelight serve --proxy-cache-mb N`).
 
+Highlights and Shadows act locally (process version 2): bright skies come down and
+shadows open up without flattening their detail. Edits made before this keep the
+older global curves until you click "Update to v2".
+
 Loupe and Develop have a filmstrip of the current scope along the bottom: click to
 switch photos, ⌘-click to add photos to the selection (for Sync), wheel to scroll, `F6`
 to hide it. Develop preloads the photos on either side, so stepping through a shoot
@@ -66,7 +70,7 @@ with ←/→ stays quick.
 |---|---|
 | `safelight-core` | Shared types (WASM-safe): photos, filters, flags, labels |
 | `safelight-decode` | Metadata + embedded previews from raw/DNG/JPEG/TIFF/PNG/WebP |
-| `safelight-pipeline` | Raw decode, color, the develop pipeline (CPU reference), editing proxies |
+| `safelight-pipeline` | Raw decode, color, the develop pipeline (CPU reference), local tone mapping, editing proxies |
 | `safelight-gpu` | The develop pipeline in WGSL (wgpu), golden-tested against the CPU |
 | `safelight-catalog` | SQLite catalog, scanner, search, keywords, collections, Lightroom import |
 | `safelight-protocol` | Wire types shared by server and browser (postcard over WebSocket) |

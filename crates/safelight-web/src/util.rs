@@ -89,7 +89,10 @@ mod tests {
         assert_eq!(keep_in_view(500.0, 100.0, 0.0, 1000.0, 100.0), None);
         assert_eq!(keep_in_view(100.0, 100.0, 0.0, 1000.0, 100.0), None);
         assert_eq!(keep_in_view(850.0, 100.0, 0.0, 1000.0, 100.0), Some(400.0));
-        assert_eq!(keep_in_view(5000.0, 100.0, 0.0, 1000.0, 100.0), Some(4550.0));
+        assert_eq!(
+            keep_in_view(5000.0, 100.0, 0.0, 1000.0, 100.0),
+            Some(4550.0)
+        );
         assert_eq!(keep_in_view(50.0, 100.0, 0.0, 1000.0, 100.0), Some(0.0));
         assert_eq!(keep_in_view(300.0, 100.0, 1000.0, 1000.0, 100.0), Some(0.0));
         // A viewport narrower than the margins shrinks them.

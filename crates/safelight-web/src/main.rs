@@ -53,16 +53,22 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
     let app = App::new();
     let search_box = NodeRef::<Input>::new();
 
-    // Deep links: `#/photo/59` opens that photo in the loupe; the hash follows along.
-    if let Some(id) = read_hash() {
+    // Deep links: `#/photo/59` opens that photo in the loupe, `#/develop/59` in Develop;
+    // the hash follows along.
+    if let Some((view, id)) = read_hash() {
         app.pending_focus.set(Some(id));
-        app.view.set(View::Loupe);
+        app.view.set(view);
     }
     Effect::new(move |_| {
-        let hash = match (app.view.get(), app.focus.get()) {
-            (View::Loupe, Some(i)) => app
+        let prefix = match app.view.get() {
+            View::Loupe => "photo",
+            View::Develop => "develop",
+            View::Grid => "",
+        };
+        let hash = match app.focus.get() {
+            Some(i) if !prefix.is_empty() => app
                 .items
-                .with_untracked(|v| v.get(i).map(|it| format!("#/photo/{}", it.id))),
+                .with_untracked(|v| v.get(i).map(|it| format!("#/{prefix}/{}", it.id))),
             _ => None,
         }
         .unwrap_or_else(|| "#/".to_owned());
@@ -257,9 +263,15 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
     }
 }
 
-fn read_hash() -> Option<safelight_core::PhotoId> {
+fn read_hash() -> Option<(View, safelight_core::PhotoId)> {
     let hash = web_sys::window()?.location().hash().ok()?;
-    hash.strip_prefix("#/photo/")?.parse().ok()
+    if let Some(id) = hash.strip_prefix("#/photo/") {
+        return Some((View::Loupe, id.parse().ok()?));
+    }
+    Some((
+        View::Develop,
+        hash.strip_prefix("#/develop/")?.parse().ok()?,
+    ))
 }
 
 fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {

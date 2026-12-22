@@ -9,7 +9,7 @@
 use safelight_gpu::Renderer;
 use safelight_pipeline::develop::{CameraColor, Highlights, SceneImage, WhiteBalance};
 use safelight_pipeline::histogram::Histogram;
-use safelight_pipeline::{DevelopSettings, plan, proxy, render_srgb8};
+use safelight_pipeline::{DevelopSettings, plan, proxy, render_srgb8_guided};
 
 struct Gpu {
     device: wgpu::Device,
@@ -93,10 +93,22 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
     let (info, rgba) = proxy::decode_rgba_f16(&bytes).expect("decode proxy");
     let reference_scene = proxy::scene_from_rgba_f16(&info, &rgba);
     let mut renderer = Renderer::new(&gpu.device, TARGET);
-    renderer.set_source(&gpu.device, &gpu.queue, info.width, info.height, &rgba);
+    let guide = safelight_pipeline::ToneGuide::compute(&reference_scene);
+    renderer.set_source(
+        &gpu.device,
+        &gpu.queue,
+        info.width,
+        info.height,
+        &rgba,
+        &guide,
+    );
     let mut worst_overall = 0;
     for (case, settings) in cases {
-        let cpu = render_srgb8(&reference_scene, settings);
+        let cpu = render_srgb8_guided(
+            &reference_scene,
+            settings,
+            Some(safelight_pipeline::Guided::whole(&guide)),
+        );
         let gpu_rgb = render_gpu(gpu, &mut renderer, &info, settings);
         assert_eq!(cpu.as_raw().len(), gpu_rgb.len());
         let diffs: Vec<u8> = cpu
@@ -179,6 +191,35 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                 shadows: 100.0,
                 whites: 60.0,
                 blacks: -80.0,
+                ..d()
+            },
+        ),
+        (
+            "tone extremes, process 1",
+            DevelopSettings {
+                highlights: -100.0,
+                shadows: 100.0,
+                whites: 60.0,
+                blacks: -80.0,
+                process: 1,
+                ..d()
+            },
+        ),
+        (
+            "local, pushed",
+            DevelopSettings {
+                exposure: 1.5,
+                highlights: -100.0,
+                shadows: 60.0,
+                ..d()
+            },
+        ),
+        (
+            "local, reversed",
+            DevelopSettings {
+                exposure: -1.0,
+                highlights: 70.0,
+                shadows: -100.0,
                 ..d()
             },
         ),

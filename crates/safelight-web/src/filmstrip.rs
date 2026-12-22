@@ -5,10 +5,10 @@
 
 use leptos::html::Div;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
 use safelight_core::{Flag, PhotoId};
 use safelight_protocol::{GRID_EDGE, Request, preview_url};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 
 use crate::grid::ThumbMeta;
 use crate::state::{App, Source, View};
@@ -122,8 +122,12 @@ pub fn Filmstrip(app: App) -> impl IntoView {
                 .collect::<Vec<_>>()
         })
     });
-    let total_width =
-        move || format!("{}px", app.items.with(Vec::len) as f64 * CELL + 2.0 * PADDING);
+    let total_width = move || {
+        format!(
+            "{}px",
+            app.items.with(Vec::len) as f64 * CELL + 2.0 * PADDING
+        )
+    };
 
     // Keep the focused photo in view, re-centering only when it nears an edge.
     Effect::new(move |_| {

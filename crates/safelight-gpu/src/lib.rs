@@ -21,18 +21,20 @@ use safelight_pipeline::RenderPlan;
 use safelight_pipeline::color::REC2020_TO_XYZ;
 use safelight_pipeline::develop::{Highlights, LUT_SIZE, SHOULDER_START};
 use safelight_pipeline::histogram::Histogram;
+use safelight_pipeline::local::{GuideMap, ToneGuide};
 
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 9 * 16;
+const UNIFORM_LEN: usize = 12 * 16;
 /// The histogram samples every `HISTOGRAM_STRIDE`-th pixel in both directions (keep in
 /// sync with the shader).
 pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (9 × vec4f).
-pub fn uniform_bytes(plan: &RenderPlan) -> Vec<u8> {
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (12 × vec4f).
+/// `map` places the source's pixels in its tone guide.
+pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
     for row in plan.cam_to_working.iter().chain(&plan.working_to_out) {
         v.extend_from_slice(row);
@@ -52,6 +54,16 @@ pub fn uniform_bytes(plan: &RenderPlan) -> Vec<u8> {
         },
         0.0,
     ]);
+    match &plan.local {
+        Some(lt) => {
+            v.extend_from_slice(&lt.luma);
+            v.push(lt.log_gain);
+            v.extend_from_slice(&[lt.shadows, lt.highlights, 1.0, 0.0]);
+        }
+        None => v.extend_from_slice(&[0.0; 8]),
+    }
+    v.extend_from_slice(&map.scale);
+    v.extend_from_slice(&map.offset);
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -70,6 +82,8 @@ pub struct Renderer {
     /// A histogram readback is in flight (the readback buffer is mapped or pending).
     reading: Arc<AtomicBool>,
     source: Option<(wgpu::BindGroup, u32, u32)>,
+    /// Where the source's pixels fall in its tone guide.
+    map: GuideMap,
 }
 
 impl Renderer {
@@ -105,6 +119,7 @@ impl Renderer {
                 },
                 texture_entry(1),
                 texture_entry(2),
+                texture_entry(4),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -200,11 +215,17 @@ impl Renderer {
             readback,
             reading: Arc::new(AtomicBool::new(false)),
             source: None,
+            map: GuideMap {
+                scale: [0.0; 2],
+                offset: [0.0; 2],
+            },
         }
     }
 
     /// Upload the image to develop: RGBA half floats (little-endian bytes), scene-linear
-    /// camera RGB, as from [`safelight_pipeline::proxy::decode_rgba_f16`].
+    /// camera RGB, as from [`safelight_pipeline::proxy::decode_rgba_f16`], and its tone
+    /// guide ([`ToneGuide::compute`] of the same image) for local highlights/shadows.
+    /// Call [`Renderer::set_plan`] again afterwards.
     pub fn set_source(
         &mut self,
         device: &wgpu::Device,
@@ -212,6 +233,7 @@ impl Renderer {
         width: u32,
         height: u32,
         rgba_f16: &[u8],
+        guide: &ToneGuide,
     ) {
         assert_eq!(rgba_f16.len(), width as usize * height as usize * 8);
         let size = wgpu::Extent3d {
@@ -231,6 +253,36 @@ impl Renderer {
             texture_binding_view_dimension: None,
         });
         write_2d(queue, &texture, rgba_f16, width * 8, size);
+        let guide_size = wgpu::Extent3d {
+            width: guide.width as u32,
+            height: guide.height as u32,
+            depth_or_array_layers: 1,
+        };
+        let guide_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tone guide"),
+            size: guide_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let guide_bytes: Vec<u8> = guide
+            .coeffs
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        write_2d(
+            queue,
+            &guide_texture,
+            &guide_bytes,
+            guide_size.width * 8,
+            guide_size,
+        );
+        self.map = guide.map(width as usize, height as usize, [0.0, 0.0, 1.0, 1.0]);
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("develop"),
@@ -252,6 +304,10 @@ impl Renderer {
                     binding: 3,
                     resource: self.bins.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&view(&guide_texture)),
+                },
             ],
         });
         self.source = Some((bind_group, width, height));
@@ -262,9 +318,9 @@ impl Renderer {
         self.source.as_ref().map(|(_, w, h)| (*w, *h))
     }
 
-    /// Upload the edit to render. Cheap (144 bytes + a 16 KB curve): call per frame.
+    /// Upload the edit to render. Cheap (192 bytes + a 16 KB curve): call per frame.
     pub fn set_plan(&self, queue: &wgpu::Queue, plan: &RenderPlan) {
-        queue.write_buffer(&self.uniforms, 0, &uniform_bytes(plan));
+        queue.write_buffer(&self.uniforms, 0, &uniform_bytes(plan, &self.map));
         write_2d(
             queue,
             &self.lut,

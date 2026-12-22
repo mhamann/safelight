@@ -10,12 +10,14 @@ pub mod color;
 pub mod develop;
 pub mod histogram;
 pub mod icc;
+pub mod local;
 pub mod proxy;
 #[cfg(feature = "raw")]
 pub mod raw;
 pub mod wb;
 
 pub use develop::{
-    CameraColor, DevelopSettings, Highlights, RenderPlan, SceneImage, SettingGroups, WhiteBalance,
-    plan, render_srgb8, render_srgb16,
+    CURRENT_PROCESS, CameraColor, DevelopSettings, Guided, Highlights, RenderPlan, SceneImage,
+    SettingGroups, WhiteBalance, plan, render_srgb8, render_srgb8_guided, render_srgb16,
 };
+pub use local::ToneGuide;

@@ -17,11 +17,20 @@ struct Plan {
     luma_vibrance: vec4f,
     // x: shoulder knee; y: last LUT index; z: 1 = blend highlights, 0 = clip.
     misc: vec4f,
+    // Local highlights/shadows (process version 2). xyz: camera → guide luminance;
+    // w: log2 of the exposure gain.
+    local_luma: vec4f,
+    // x: shadows EV at full weight; y: highlights EV; z: 1 = on.
+    local_amount: vec4f,
+    // Pixel → guide coordinates: (x + 0.5) * xy + zw.
+    guide_map: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var lut: texture_2d<f32>;
+// Guided-filter coefficients (a, b) for the base layer: base = a * log2(Y) + b.
+@group(0) @binding(4) var guide: texture_2d<f32>;
 
 // One triangle covering the viewport.
 @vertex
@@ -102,8 +111,51 @@ fn lut_lookup(x: f32) -> f32 {
     return a + (b - a) * t;
 }
 
+fn srgb_encode(x: f32) -> f32 {
+    if (x <= 0.0031308) {
+        return 12.92 * x;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+// Bilinear lookup of the guide, clamped at the borders (`ToneGuide::sample`).
+fn guide_sample(pixel: vec2u) -> vec2f {
+    let size = textureDimensions(guide);
+    let g = (vec2f(pixel) + 0.5) * plan.guide_map.xy + plan.guide_map.zw;
+    let p = clamp(g, vec2f(0.0), vec2f(size - 1u));
+    let p0 = vec2u(p);
+    let p1 = min(p0 + 1u, size - 1u);
+    let t = p - vec2f(p0);
+    let top = mix(textureLoad(guide, p0, 0).rg, textureLoad(guide, vec2u(p1.x, p0.y), 0).rg, t.x);
+    let bottom = mix(textureLoad(guide, vec2u(p0.x, p1.y), 0).rg, textureLoad(guide, p1, 0).rg, t.x);
+    return mix(top, bottom, t.y);
+}
+
+fn smoothstep_(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// `RenderPlan::local_gain`: scale by the neighborhood's brightness.
+fn local_gain(cam: vec3f, pixel: vec2u) -> f32 {
+    if (plan.local_amount.z < 0.5) {
+        return 1.0;
+    }
+    let ab = guide_sample(pixel);
+    let y = dot(plan.local_luma.xyz, cam);
+    var l = -20.0;
+    if (y > 0.0) {
+        l = max(log2(y), -20.0);
+    }
+    let base = ab.x * l + ab.y + plan.local_luma.w;
+    let t = clamp(srgb_encode(shoulder(exp2(base), plan.wb_white.w)), 0.0, 1.0);
+    let shadows = 1.0 - smoothstep_(0.05, 0.6, t);
+    let highlights = smoothstep_(0.4, 0.95, t);
+    return exp2(plan.local_amount.x * shadows + plan.local_amount.y * highlights);
+}
+
 // The whole pipeline for one pixel: camera RGB → encoded output 0..1.
-fn develop(cam: vec3f) -> vec3f {
+fn develop(cam: vec3f, pixel: vec2u) -> vec3f {
     let unclipped = cam * plan.wb_white.xyz;
     let clipped = min(unclipped, vec3f(1.0));
     var balanced = clipped;
@@ -111,7 +163,7 @@ fn develop(cam: vec3f) -> vec3f {
         balanced = blend_highlight(unclipped, clipped);
     }
     let working = apply_vibrance(
-        rows(plan.cam0, plan.cam1, plan.cam2, balanced),
+        rows(plan.cam0, plan.cam1, plan.cam2, balanced) * local_gain(cam, pixel),
         plan.luma_vibrance.w,
     );
     let out = rows(plan.out0, plan.out1, plan.out2, working);
@@ -125,7 +177,8 @@ fn develop(cam: vec3f) -> vec3f {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    return vec4f(develop(textureLoad(scene, vec2u(pos.xy), 0).rgb), 1.0);
+    let p = vec2u(pos.xy);
+    return vec4f(develop(textureLoad(scene, p, 0).rgb, p), 1.0);
 }
 
 // ---- Histogram: every HISTOGRAM_STRIDE-th pixel in each direction, binned exactly as
@@ -149,7 +202,7 @@ fn cs_histogram(
     let size = textureDimensions(scene);
     let p = gid.xy * HISTOGRAM_STRIDE;
     if (p.x < size.x && p.y < size.y) {
-        let rgb = develop(textureLoad(scene, p, 0).rgb);
+        let rgb = develop(textureLoad(scene, p, 0).rgb, p);
         let b = vec3u(min(rgb * 255.0 + 0.5, vec3f(255.0)));
         atomicAdd(&local_bins[b.r], 1u);
         atomicAdd(&local_bins[256u + b.g], 1u);

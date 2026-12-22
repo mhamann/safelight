@@ -104,11 +104,19 @@ pub struct Decoded {
     pub id: PhotoId,
     pub info: ProxyInfo,
     pub rgba_f16: Vec<u8>,
+    /// For local highlights/shadows.
+    pub guide: safelight_pipeline::ToneGuide,
 }
 
 pub fn decode(id: PhotoId, bytes: &[u8]) -> Result<Decoded, String> {
     let (info, rgba_f16) = proxy::decode_rgba_f16(bytes).map_err(|e| e.to_string())?;
-    Ok(Decoded { id, info, rgba_f16 })
+    let guide = proxy::guide_from_rgba_f16(&info, &rgba_f16);
+    Ok(Decoded {
+        id,
+        info,
+        rgba_f16,
+        guide,
+    })
 }
 
 /// Download and decode a photo's proxy: in the proxy worker when it's available (no
@@ -189,10 +197,20 @@ mod worker {
                 display_referred: get("displayReferred", data).as_bool().unwrap_or(false),
             },
         };
+        let (gw, gh) = (num("guideWidth")? as usize, num("guideHeight")? as usize);
+        let g = Float32Array::new(&get("guide", data)).to_vec();
+        if gw == 0 || gh == 0 || g.len() != gw * gh * 2 {
+            return Err("proxy worker: bad tone guide".into());
+        }
         Ok(Decoded {
             id,
             info,
             rgba_f16: Uint8Array::new(&get("rgba", data)).to_vec(),
+            guide: safelight_pipeline::ToneGuide {
+                width: gw,
+                height: gh,
+                coeffs: g.chunks_exact(2).map(|c| [c[0], c[1]]).collect(),
+            },
         })
     }
 
@@ -374,6 +392,7 @@ impl CanvasRenderer {
             w,
             h,
             &proxy.rgba_f16,
+            &proxy.guide,
         );
         self.loaded = Some((proxy.id, proxy.info));
     }

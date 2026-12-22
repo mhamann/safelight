@@ -3,7 +3,9 @@
 //! Message in: `{ req, id }` (request number, photo id). Message out, with the pixel
 //! buffer transferred (not copied): `{ req, width, height, color, displayReferred, rgba }`
 //! where `color` is `xyz_to_cam` (9, row-major), `as_shot` (3), `baseline_exposure` (1)
-//! and `rgba` holds RGBA half floats; or `{ req, error }`.
+//! and `rgba` holds RGBA half floats, plus the tone guide for local highlights/shadows
+//! as `guideWidth`, `guideHeight` and `guide` (interleaved a, b floats); or
+//! `{ req, error }`.
 
 use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array};
 use safelight_pipeline::proxy;
@@ -37,11 +39,13 @@ async fn handle(scope: DedicatedWorkerGlobalScope, req: JsValue, id: f64) {
     let transfer = Array::new();
     let result = async {
         let bytes = fetch(&scope, id).await?;
-        proxy::decode_rgba_f16(&bytes).map_err(|e| e.to_string())
+        let (info, rgba) = proxy::decode_rgba_f16(&bytes).map_err(|e| e.to_string())?;
+        let guide = proxy::guide_from_rgba_f16(&info, &rgba);
+        Ok::<_, String>((info, rgba, guide))
     }
     .await;
     match result {
-        Ok((info, rgba)) => {
+        Ok((info, rgba, guide)) => {
             let c = &info.color;
             let color: Vec<f32> = c
                 .xyz_to_cam
@@ -55,6 +59,12 @@ async fn handle(scope: DedicatedWorkerGlobalScope, req: JsValue, id: f64) {
             set(&reply, "height", &info.height.into());
             set(&reply, "color", &Float32Array::from(&color[..]));
             set(&reply, "displayReferred", &c.display_referred.into());
+            let coeffs: Vec<f32> = guide.coeffs.iter().flatten().copied().collect();
+            let coeffs = Float32Array::from(&coeffs[..]);
+            set(&reply, "guideWidth", &(guide.width as u32).into());
+            set(&reply, "guideHeight", &(guide.height as u32).into());
+            set(&reply, "guide", &coeffs.buffer());
+            transfer.push(&coeffs.buffer());
             let pixels = Uint8Array::from(&rgba[..]);
             set(&reply, "rgba", &pixels.buffer());
             transfer.push(&pixels.buffer());

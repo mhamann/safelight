@@ -18,6 +18,7 @@ use image::{ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{self, Mat3};
+use crate::local::{self, ToneGuide};
 
 /// Demosaiced, scene-linear camera RGB. Not white-balanced, not rotated.
 #[derive(Debug, Clone)]
@@ -45,16 +46,27 @@ impl SceneImage {
             ((self.width as f64 * scale).round() as usize).max(1),
             ((self.height as f64 * scale).round() as usize).max(1),
         );
-        let horizontal = area_resample_rows(&self.pixels, self.width, self.height, w);
-        let transposed = transpose(&horizontal, w, self.height);
-        let vertical = area_resample_rows(&transposed, self.height, w, h);
         SceneImage {
             width: w,
             height: h,
-            pixels: transpose(&vertical, h, w),
+            pixels: area_resample(&self.pixels, self.width, self.height, w, h),
             ..self
         }
     }
+}
+
+/// Shrink a `w × h` image to `dw × dh` (each no larger) by exact area averaging.
+pub(crate) fn area_resample<const C: usize>(
+    src: &[[f32; C]],
+    w: usize,
+    h: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<[f32; C]> {
+    let horizontal = area_resample_rows(src, w, h, dw);
+    let transposed = transpose(&horizontal, dw, h);
+    let vertical = area_resample_rows(&transposed, h, dw, dh);
+    transpose(&vertical, dh, dw)
 }
 
 impl SceneImage {
@@ -77,7 +89,12 @@ impl SceneImage {
 }
 
 /// Resample each row from `src_w` to `dst_w` pixels by exact area averaging (dst ≤ src).
-fn area_resample_rows(src: &[[f32; 3]], src_w: usize, rows: usize, dst_w: usize) -> Vec<[f32; 3]> {
+fn area_resample_rows<const C: usize>(
+    src: &[[f32; C]],
+    src_w: usize,
+    rows: usize,
+    dst_w: usize,
+) -> Vec<[f32; C]> {
     let ratio = src_w as f64 / dst_w as f64;
     // Per output column: (first source pixel, weights of the covered source pixels).
     let spans: Vec<(usize, Vec<f32>)> = (0..dst_w)
@@ -91,16 +108,16 @@ fn area_resample_rows(src: &[[f32; 3]], src_w: usize, rows: usize, dst_w: usize)
             (first, weights)
         })
         .collect();
-    let mut out = vec![[0.0f32; 3]; dst_w * rows];
-    let work = |(y, dst_row): (usize, &mut [[f32; 3]])| {
+    let mut out = vec![[0.0f32; C]; dst_w * rows];
+    let work = |(y, dst_row): (usize, &mut [[f32; C]])| {
         let src_row = &src[y * src_w..(y + 1) * src_w];
         for (dst, (first, weights)) in dst_row.iter_mut().zip(&spans) {
-            let mut acc = [0.0f32; 3];
+            let mut acc = [0.0f32; C];
             for (k, w) in weights.iter().enumerate() {
                 let p = src_row[first + k];
-                acc[0] += p[0] * w;
-                acc[1] += p[1] * w;
-                acc[2] += p[2] * w;
+                for c in 0..C {
+                    acc[c] += p[c] * w;
+                }
             }
             *dst = acc;
         }
@@ -115,8 +132,8 @@ fn area_resample_rows(src: &[[f32; 3]], src_w: usize, rows: usize, dst_w: usize)
     out
 }
 
-fn transpose(src: &[[f32; 3]], w: usize, h: usize) -> Vec<[f32; 3]> {
-    let mut out = vec![[0.0f32; 3]; w * h];
+fn transpose<const C: usize>(src: &[[f32; C]], w: usize, h: usize) -> Vec<[f32; C]> {
+    let mut out = vec![[0.0f32; C]; w * h];
     const BLOCK: usize = 32;
     for by in (0..h).step_by(BLOCK) {
         for bx in (0..w).step_by(BLOCK) {
@@ -203,6 +220,19 @@ pub struct DevelopSettings {
     pub vibrance: f32,
     pub saturation: f32,
     pub highlight_mode: Highlights,
+    /// Process version: which math the sliders mean. 1: Highlights and Shadows bend
+    /// the global tone curve. 2: they adjust by neighborhood brightness (local tone
+    /// mapping, see [`crate::local`]). New edits get [`CURRENT_PROCESS`]; edits saved
+    /// before the field existed read as 1 so they keep their look.
+    #[serde(default = "legacy_process")]
+    pub process: u32,
+}
+
+/// The process version new edits use.
+pub const CURRENT_PROCESS: u32 = 2;
+
+fn legacy_process() -> u32 {
+    1
 }
 
 impl Default for DevelopSettings {
@@ -218,13 +248,25 @@ impl Default for DevelopSettings {
             vibrance: 0.0,
             saturation: 0.0,
             highlight_mode: Highlights::Blend,
+            process: CURRENT_PROCESS,
         }
     }
 }
 
 impl DevelopSettings {
+    /// No adjustments. (The process version doesn't count: with every slider at 0,
+    /// all versions render the same.)
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        let defaults = Self::default();
+        Self {
+            process: defaults.process,
+            ..self.clone()
+        } == defaults
+    }
+
+    /// Highlights and Shadows act locally (process version 2 and later).
+    pub fn local_tone(&self) -> bool {
+        self.process >= 2
     }
 }
 
@@ -235,7 +277,8 @@ impl DevelopSettings {
 pub struct SettingGroups {
     pub white_balance: bool,
     pub exposure: bool,
-    /// Contrast, highlights, shadows, whites, blacks.
+    /// Contrast, highlights, shadows, whites, blacks (and the process version, which
+    /// says what highlights and shadows mean).
     pub tone: bool,
     /// Vibrance, saturation.
     pub presence: bool,
@@ -283,6 +326,7 @@ impl SettingGroups {
             out.shadows = from.shadows;
             out.whites = from.whites;
             out.blacks = from.blacks;
+            out.process = from.process;
         }
         if self.presence {
             out.vibrance = from.vibrance;
@@ -346,7 +390,14 @@ fn s_curve(y: f32, strength: f32) -> f32 {
 /// The tone controls, in encoded (perceptual) units. Each slider moves a smooth band
 /// of tones: blacks the very bottom, shadows the lower third, highlights the upper
 /// third, whites the very top.
+/// In process version 2, highlights and shadows are local (see [`crate::local`]) and
+/// not part of the curve.
 fn tone(x: f32, s: &DevelopSettings, contrast_strength: f32) -> f32 {
+    let (shadows_amount, highlights_amount) = if s.local_tone() {
+        (0.0, 0.0)
+    } else {
+        (s.shadows, s.highlights)
+    };
     let inv = 1.0 - x;
     let blacks = inv.powi(4);
     let shadows = 6.75 * x * inv * inv; // peak 1 at x = 1/3
@@ -354,8 +405,8 @@ fn tone(x: f32, s: &DevelopSettings, contrast_strength: f32) -> f32 {
     let whites = x.powi(4);
     let x = x + TONE_RANGE
         * (s.blacks / 100.0 * blacks
-            + s.shadows / 100.0 * shadows
-            + s.highlights / 100.0 * highlights
+            + shadows_amount / 100.0 * shadows
+            + highlights_amount / 100.0 * highlights
             + s.whites / 100.0 * whites);
     s_curve(x, contrast_strength)
 }
@@ -425,7 +476,37 @@ pub struct RenderPlan {
     /// Linear value where the shoulder reaches white.
     pub white: f32,
     pub lut: Vec<f32>,
+    /// Local highlights/shadows (process version 2 with either slider moved). Needs the
+    /// image's [`ToneGuide`].
+    pub local: Option<LocalTone>,
 }
+
+/// Shadows at +100 brighten the darkest neighborhoods by this many EV.
+const SHADOWS_EV: f32 = 2.0;
+/// Highlights at −100 darken the brightest neighborhoods by this many EV.
+const HIGHLIGHTS_EV: f32 = 1.5;
+
+/// The per-render constants of local tone mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalTone {
+    /// Camera RGB → guide luminance ([`local::guide_luma`]).
+    pub luma: [f32; 3],
+    /// log₂ of the exposure gain (the guide is computed without it).
+    pub log_gain: f32,
+    /// EV added at full shadow / highlight weight.
+    pub shadows: f32,
+    pub highlights: f32,
+    /// [`RenderPlan::local_gain_exact`] tabulated over base log luminance
+    /// `GAIN_LO..=gain_hi` (the gain depends on nothing else), so the CPU renderer
+    /// skips a `pow` and two `exp2`s per pixel. The GPU computes it exactly.
+    pub table: Vec<f32>,
+    pub gain_hi: f32,
+}
+
+/// Darkest base (log₂ luminance) in the gain table: every darker neighborhood gets
+/// the full shadow weight anyway.
+const GAIN_LO: f32 = -16.0;
+const GAIN_TABLE: usize = 2048;
 
 /// White balance multipliers (green = 1) these settings resolve to for this camera.
 pub fn resolve_white_balance(color: &CameraColor, wb: WhiteBalance) -> [f32; 3] {
@@ -483,7 +564,32 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         working_to_out,
         white,
         lut: tone_lut(s, color.display_referred),
+        local: (s.local_tone() && (s.shadows != 0.0 || s.highlights != 0.0)).then(|| {
+            let shadows = s.shadows / 100.0 * SHADOWS_EV;
+            let highlights = s.highlights / 100.0 * HIGHLIGHTS_EV;
+            // Above white the shoulder is flat, so the gain is too.
+            let gain_hi = white.max(1.0).log2() + 0.25;
+            let step = (gain_hi - GAIN_LO) / (GAIN_TABLE - 1) as f32;
+            let table = (0..GAIN_TABLE)
+                .map(|i| gain_at(GAIN_LO + i as f32 * step, white, shadows, highlights))
+                .collect();
+            LocalTone {
+                luma: local::guide_luma(color),
+                log_gain: s.exposure + color.baseline_exposure,
+                shadows,
+                highlights,
+                table,
+                gain_hi,
+            }
+        }),
     }
+}
+
+/// Local gain for a neighborhood whose base log₂ luminance (after exposure) is `base`.
+#[inline]
+fn gain_at(base: f32, white: f32, shadows: f32, highlights: f32) -> f32 {
+    let t = color::srgb_encode(shoulder(base.exp2(), white)).clamp(0.0, 1.0);
+    (shadows * local::shadow_weight(t) + highlights * local::highlight_weight(t)).exp2()
 }
 
 /// Boost (or cut) saturation more for muted colors than for already-vivid ones.
@@ -501,9 +607,45 @@ pub fn apply_vibrance(w: [f32; 3], vibrance: f32) -> [f32; 3] {
 }
 
 impl RenderPlan {
-    /// One pixel, camera RGB → encoded output RGB in 0..1.
+    /// One pixel, camera RGB → encoded output RGB in 0..1 (without local tone mapping;
+    /// see [`RenderPlan::pixel_local`]).
     #[inline]
     pub fn pixel(&self, cam: [f32; 3]) -> [f32; 3] {
+        self.pixel_gain(cam, 1.0)
+    }
+
+    /// One pixel with local highlights/shadows: `coeffs` is the [`ToneGuide`] sampled
+    /// at this pixel.
+    #[inline]
+    pub fn pixel_local(&self, cam: [f32; 3], coeffs: [f32; 2]) -> [f32; 3] {
+        let gain = match &self.local {
+            Some(lt) => self.local_gain(lt, cam, coeffs),
+            None => 1.0,
+        };
+        self.pixel_gain(cam, gain)
+    }
+
+    /// The local gain for one pixel: from its neighborhood's brightness (the base
+    /// layer, after exposure and the highlight shoulder, encoded like the output).
+    #[inline]
+    pub fn local_gain(&self, lt: &LocalTone, cam: [f32; 3], coeffs: [f32; 2]) -> f32 {
+        let base = coeffs[0] * local::log_luma(lt.luma, cam) + coeffs[1] + lt.log_gain;
+        let pos =
+            ((base - GAIN_LO) / (lt.gain_hi - GAIN_LO)).clamp(0.0, 1.0) * (GAIN_TABLE - 1) as f32;
+        let i = pos as usize;
+        let j = (i + 1).min(GAIN_TABLE - 1);
+        lt.table[i] + (lt.table[j] - lt.table[i]) * (pos - i as f32)
+    }
+
+    /// [`RenderPlan::local_gain`] without the table: the definition (and what the GPU
+    /// shader computes).
+    pub fn local_gain_exact(&self, lt: &LocalTone, cam: [f32; 3], coeffs: [f32; 2]) -> f32 {
+        let base = coeffs[0] * local::log_luma(lt.luma, cam) + coeffs[1] + lt.log_gain;
+        gain_at(base, self.white, lt.shadows, lt.highlights)
+    }
+
+    #[inline]
+    fn pixel_gain(&self, cam: [f32; 3], gain: f32) -> [f32; 3] {
         let unclipped = [
             cam[0] * self.wb[0],
             cam[1] * self.wb[1],
@@ -516,7 +658,10 @@ impl RenderPlan {
             } else {
                 clipped
             };
-        let working = apply_vibrance(color::apply(&self.cam_to_working, balanced), self.vibrance);
+        let working = apply_vibrance(
+            color::apply(&self.cam_to_working, balanced).map(|c| c * gain),
+            self.vibrance,
+        );
         color::apply(&self.working_to_out, working)
             .map(|c| lut_lookup(&self.lut, shoulder(c, self.white)))
     }
@@ -554,36 +699,92 @@ pub fn blend_highlight(unclipped: [f32; 3], clipped: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn render<P, F>(img: &SceneImage, settings: &DevelopSettings, to_subpixel: F) -> Vec<P>
+/// The tone guide a render uses for local highlights/shadows, and which part of the
+/// guide's image the render shows (`[x0, y0, x1, y1]` fractions; see
+/// [`ToneGuide::map`]). Renders of a crop pass the whole image's guide so the crop
+/// looks exactly like that part of the whole.
+#[derive(Debug, Clone, Copy)]
+pub struct Guided<'a> {
+    pub guide: &'a ToneGuide,
+    pub rect: [f32; 4],
+}
+
+impl<'a> Guided<'a> {
+    pub fn whole(guide: &'a ToneGuide) -> Self {
+        Self {
+            guide,
+            rect: [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+}
+
+fn render<P, F>(
+    img: &SceneImage,
+    settings: &DevelopSettings,
+    guided: Option<Guided>,
+    to_subpixel: F,
+) -> Vec<P>
 where
     P: Copy + Default + Send + Sync,
     F: Fn(f32) -> P + Sync,
 {
     let plan = plan(&img.color, settings);
+    // Local tone mapping needs a guide: the caller's (cached, or the whole image's for
+    // a crop), else computed here from this image.
+    let computed;
+    let guided = match (&plan.local, guided) {
+        (None, _) => None,
+        (Some(_), Some(g)) => Some(g),
+        (Some(_), None) => {
+            computed = ToneGuide::compute(img);
+            Some(Guided::whole(&computed))
+        }
+    };
+    let map = guided.map(|g| (g.guide, g.guide.map(img.width, img.height, g.rect)));
+    let width = img.width.max(1);
     let mut out = vec![P::default(); img.pixels.len() * 3];
-    let work = |(dst, src): (&mut [P], &[f32; 3])| {
-        let rgb = plan.pixel(*src);
-        dst[0] = to_subpixel(rgb[0]);
-        dst[1] = to_subpixel(rgb[1]);
-        dst[2] = to_subpixel(rgb[2]);
+    let work = |(row, (dst, src)): (usize, (&mut [P], &[[f32; 3]]))| {
+        for (x, (d, s)) in dst.chunks_exact_mut(3).zip(src).enumerate() {
+            let rgb = match &map {
+                Some((guide, m)) => {
+                    let (gx, gy) = m.at(x, row);
+                    plan.pixel_local(*s, guide.sample(gx, gy))
+                }
+                None => plan.pixel(*s),
+            };
+            d[0] = to_subpixel(rgb[0]);
+            d[1] = to_subpixel(rgb[1]);
+            d[2] = to_subpixel(rgb[2]);
+        }
     };
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        out.par_chunks_exact_mut(3)
-            .zip(img.pixels.par_iter())
+        out.par_chunks_exact_mut(width * 3)
+            .zip(img.pixels.par_chunks_exact(width))
+            .enumerate()
             .for_each(work);
     }
     #[cfg(not(feature = "parallel"))]
-    out.chunks_exact_mut(3)
-        .zip(img.pixels.iter())
+    out.chunks_exact_mut(width * 3)
+        .zip(img.pixels.chunks_exact(width))
+        .enumerate()
         .for_each(work);
     out
 }
 
 /// Render to 8-bit sRGB (not yet rotated; see [`SceneImage::orientation`]).
 pub fn render_srgb8(img: &SceneImage, settings: &DevelopSettings) -> RgbImage {
-    let buf = render(img, settings, |v| (v * 255.0 + 0.5) as u8);
+    render_srgb8_guided(img, settings, None)
+}
+
+/// [`render_srgb8`] with a precomputed tone guide (see [`Guided`]).
+pub fn render_srgb8_guided(
+    img: &SceneImage,
+    settings: &DevelopSettings,
+    guided: Option<Guided>,
+) -> RgbImage {
+    let buf = render(img, settings, guided, |v| (v * 255.0 + 0.5) as u8);
     ImageBuffer::from_raw(img.width as u32, img.height as u32, buf)
         .expect("buffer matches dimensions")
 }
@@ -593,7 +794,7 @@ pub fn render_srgb16(
     img: &SceneImage,
     settings: &DevelopSettings,
 ) -> ImageBuffer<Rgb<u16>, Vec<u16>> {
-    let buf = render(img, settings, |v| (v * 65535.0 + 0.5) as u16);
+    let buf = render(img, settings, None, |v| (v * 65535.0 + 0.5) as u16);
     ImageBuffer::from_raw(img.width as u32, img.height as u32, buf)
         .expect("buffer matches dimensions")
 }
@@ -1043,5 +1244,184 @@ mod tests {
             (ratio - 2.0).abs() < 0.02,
             "one stop should double linear light, got {ratio}"
         );
+    }
+
+    #[test]
+    fn old_edits_keep_process_1_and_new_ones_get_the_current_version() {
+        let old: DevelopSettings =
+            serde_json::from_str(r#"{"exposure":0.5,"highlights":-40.0}"#).unwrap();
+        assert_eq!(old.process, 1);
+        assert_eq!(DevelopSettings::default().process, CURRENT_PROCESS);
+        // A v1 edit with nothing moved is still "no edit".
+        let blank_v1 = DevelopSettings {
+            process: 1,
+            ..Default::default()
+        };
+        assert!(blank_v1.is_default());
+        // Without highlights/shadows, versions render identically.
+        let scene = textured_bright_scene();
+        let s2 = DevelopSettings {
+            exposure: 0.7,
+            contrast: 30.0,
+            whites: -20.0,
+            ..Default::default()
+        };
+        let s1 = DevelopSettings {
+            process: 1,
+            ..s2.clone()
+        };
+        assert_eq!(render_srgb8(&scene, &s1), render_srgb8(&scene, &s2));
+        // Sync/presets carry the process version with the tone group.
+        let merged = SettingGroups::default().apply(&blank_v1, &DevelopSettings::default());
+        assert_eq!(merged.process, 1);
+    }
+
+    /// Left half dark, right half bright, both with fine texture.
+    fn textured_bright_scene() -> SceneImage {
+        let (w, h) = (240, 120);
+        let pixels = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let level = if x < w / 2 { 0.03 } else { 0.7 };
+                let texture = if (x / 3 + y / 3) % 2 == 0 { 1.15 } else { 0.87 };
+                [level * texture; 3]
+            })
+            .collect();
+        SceneImage {
+            width: w,
+            height: h,
+            pixels,
+            color: color_with([1.0; 3]),
+            orientation: 1,
+        }
+    }
+
+    #[test]
+    fn local_highlights_darken_bright_regions_but_keep_their_texture() {
+        let scene = textured_bright_scene();
+        let luma = |img: &RgbImage, x: u32, y: u32| img.get_pixel(x, y).0[1] as f32;
+        let base = render_srgb8(&scene, &DevelopSettings::default());
+        let v2 = render_srgb8(
+            &scene,
+            &DevelopSettings {
+                highlights: -100.0,
+                ..Default::default()
+            },
+        );
+        let v1 = render_srgb8(
+            &scene,
+            &DevelopSettings {
+                highlights: -100.0,
+                process: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            luma(&v2, 200, 60) < luma(&base, 200, 60) - 20.0,
+            "bright side darkens"
+        );
+        assert!(
+            (luma(&v2, 40, 60) - luma(&base, 40, 60)).abs() <= 2.0,
+            "dark side untouched"
+        );
+        // v1 bends the curve; v2 scales whole neighborhoods: the gain on the light and
+        // dark squares of the bright side's texture is (nearly) the same, so the texture's
+        // ratios survive.
+        assert_ne!(v1, v2);
+        let s = DevelopSettings {
+            highlights: -100.0,
+            ..Default::default()
+        };
+        let plan = plan(&scene.color, &s);
+        let lt = plan.local.clone().expect("local tone on");
+        let guide = ToneGuide::compute(&scene);
+        let map = guide.map(scene.width, scene.height, [0.0, 0.0, 1.0, 1.0]);
+        let gain = |x: usize, y: usize| {
+            let (gx, gy) = map.at(x, y);
+            plan.local_gain(&lt, scene.pixels[y * scene.width + x], guide.sample(gx, gy))
+        };
+        let (light, dark) = (gain(180, 60), gain(180, 63));
+        assert!(light < 0.6 && dark < 0.6, "darkened: {light}, {dark}");
+        assert!(
+            (light / dark - 1.0).abs() < 0.05,
+            "texture squares get different gains: {light} vs {dark}"
+        );
+        // Shadows +100 opens the dark side and leaves the bright side alone.
+        let open = render_srgb8(
+            &scene,
+            &DevelopSettings {
+                shadows: 100.0,
+                ..Default::default()
+            },
+        );
+        assert!(luma(&open, 40, 60) > luma(&base, 40, 60) + 15.0);
+        assert!((luma(&open, 200, 60) - luma(&base, 200, 60)).abs() <= 2.0);
+    }
+
+    #[test]
+    fn a_crop_rendered_with_the_whole_guide_matches_the_whole_render() {
+        let scene = textured_bright_scene();
+        let s = DevelopSettings {
+            highlights: -80.0,
+            shadows: 70.0,
+            ..Default::default()
+        };
+        let guide = ToneGuide::compute(&scene);
+        let whole = render_srgb8_guided(&scene, &s, Some(Guided::whole(&guide)));
+        let (x, y, w, h) = (100, 30, 60, 40);
+        let rect = [
+            x as f32 / 240.0,
+            y as f32 / 120.0,
+            (x + w) as f32 / 240.0,
+            (y + h) as f32 / 120.0,
+        ];
+        let part = render_srgb8_guided(
+            &scene.crop((x, y, w, h)),
+            &s,
+            Some(Guided {
+                guide: &guide,
+                rect,
+            }),
+        );
+        for py in 0..h as u32 {
+            for px in 0..w as u32 {
+                let (a, b) = (
+                    part.get_pixel(px, py).0,
+                    whole.get_pixel(px + x as u32, py + y as u32).0,
+                );
+                assert!(
+                    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "({px}, {py}): {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tabulated_local_gain_matches_the_definition() {
+        for (exposure, highlights, shadows) in [
+            (0.0, -100.0, 100.0),
+            (2.5, 60.0, -100.0),
+            (-3.0, -40.0, 30.0),
+        ] {
+            let s = DevelopSettings {
+                exposure,
+                highlights,
+                shadows,
+                ..Default::default()
+            };
+            let plan = plan(&color_with([2.0, 1.0, 1.5]), &s);
+            let lt = plan.local.clone().unwrap();
+            for i in 0..4000 {
+                let cam = [((i as f32 / 4000.0) * 26.0 - 22.0).exp2(); 3];
+                for coeffs in [[1.0, 0.0], [0.3, -2.0], [0.8, 0.5]] {
+                    let (a, b) = (
+                        plan.local_gain(&lt, cam, coeffs),
+                        plan.local_gain_exact(&lt, cam, coeffs),
+                    );
+                    assert!((a / b - 1.0).abs() < 2e-4, "{cam:?} {coeffs:?}: {a} vs {b}");
+                }
+            }
+        }
     }
 }

@@ -29,6 +29,7 @@ use crate::histogram_view::HistogramView;
 use crate::state::App;
 use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
+use safelight_pipeline::CURRENT_PROCESS;
 use safelight_pipeline::histogram::Histogram;
 use safelight_protocol::{PresetInfo, SettingGroups};
 
@@ -711,7 +712,15 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         } />
                 </div>
 
-                <h3>"Tone"</h3>
+                <h3>"Tone"
+                    <Show when=move || settings.with(|s| s.process < CURRENT_PROCESS)>
+                        <button class="mini" title="This edit uses process version 1, where Highlights and Shadows bend the global tone curve. Version 2 adjusts them by neighborhood brightness, recovering skies and opening shadows without flattening detail. Updating may change how this photo looks."
+                            on:click=move |_| {
+                                last_label.set("Process version 2".into());
+                                settings.update(|s| s.process = CURRENT_PROCESS);
+                            }>"Update to v2"</button>
+                    </Show>
+                </h3>
                 {slider("Exposure", -5.0, 5.0, 0.05, |s| s.exposure, |s, v| s.exposure = v, |v| format!("{v:+.2}"))}
                 {slider("Contrast", -100.0, 100.0, 1.0, |s| s.contrast, |s, v| s.contrast = v, signed)}
                 {slider("Highlights", -100.0, 100.0, 1.0, |s| s.highlights, |s, v| s.highlights = v, signed)}

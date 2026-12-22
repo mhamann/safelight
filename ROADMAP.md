@@ -249,12 +249,35 @@ Remaining for Stage 3:
 - Later, on the same strip: compare and survey views (side-by-side culling), dragging
       photos onto collections.
 
+### Slice E: local tone mapping (process version 2) ✅
+
+- [x] `DevelopSettings.process`: edits saved before it existed read as version 1 and
+      keep their look; new edits are version 2. With Highlights and Shadows at 0 the
+      versions render identically, so unedited photos and v1 edits are untouched.
+      Develop shows "Update to v2" on v1 edits. Presets and Sync carry the version with
+      the tone group. Protocol v5.
+- [x] Version 2 Highlights/Shadows scale each pixel by a gain chosen from its
+      neighborhood's brightness (`pipeline::local`): a self-guided filter on a 256 px
+      copy of log luminance (radius 12, ε 0.16 EV²) gives per-pixel coefficients that
+      are upsampled and applied to every full-resolution pixel (fast guided filter), so
+      edges stay sharp at any size and texture keeps its ratios. Shadows +100 = up to
+      +2 EV in the darkest neighborhoods; Highlights −100 = −1.5 EV at the top.
+- [x] Same math everywhere: the CPU tabulates the gain (2048 entries, < 0.02% off);
+      the WGSL shader computes it exactly from an `rg32float` coefficient texture.
+      Golden tests: within 1 level on 10 real raws for new local cases plus a v1 case.
+      The browser's proxy worker computes the guide (~2 ms); the server caches one per
+      photo and uses it for 100% zoom regions, so a zoomed crop matches the fit view
+      (tested: crop vs whole within 1 level). 2560 px server render 17–19 ms (v1:
+      11 ms).
+- Tried and rejected: weighing highlights by max(pixel, neighborhood) to suppress
+      halos. It flattened textured highlights (lit foliage) more than it helped.
+- Also: Develop has a deep link (`#/develop/{id}`) like Loupe's.
+
 ### Then
 
-- [ ] Local tone mapping for highlights/shadows (v1 sliders are global curves). This
-      changes how existing edits look, so it ships as a new process version (see
-      Stage 5), with old edits keeping the v1 curves.
 - [ ] GPU-rendered 100% zoom (full-res tiles; today zoom renders on the server).
+- [ ] Halo control for extreme local settings against busy edges (foliage on sky):
+      multi-scale base or a per-edge blend toward the global response.
 
 ## Stage 5: Develop v2
 

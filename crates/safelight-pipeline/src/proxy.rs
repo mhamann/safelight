@@ -237,6 +237,18 @@ pub fn scene_from_rgba_f16(info: &ProxyInfo, rgba: &[u8]) -> SceneImage {
     }
 }
 
+/// The tone guide of [`scene_from_rgba_f16`]'s scene, without building it.
+pub fn guide_from_rgba_f16(info: &ProxyInfo, rgba: &[u8]) -> crate::local::ToneGuide {
+    let f = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+    crate::local::ToneGuide::from_pixels(
+        info.width as usize,
+        info.height as usize,
+        &info.color,
+        rgba.chunks_exact(8)
+            .map(|p| [f(&p[0..2]), f(&p[2..4]), f(&p[4..6])]),
+    )
+}
+
 /// Rotate/flip row-major pixels from EXIF `orientation` (1–8) to display orientation.
 pub fn orient<T: Copy>(
     pixels: &[T],

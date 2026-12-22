@@ -16,7 +16,7 @@ use image::codecs::jpeg::JpegEncoder;
 use safelight_core::PhotoId;
 use safelight_pipeline::SettingGroups;
 use safelight_pipeline::raw::{self, Demosaicing};
-use safelight_pipeline::{DevelopSettings, SceneImage, render_srgb8};
+use safelight_pipeline::{DevelopSettings, Guided, SceneImage, ToneGuide, render_srgb8_guided};
 use safelight_protocol::{DevelopInfo, Event, HistoryItem, PresetInfo, Response, SnapshotInfo};
 
 use crate::AppState;
@@ -31,6 +31,9 @@ const HISTORY_LIMIT: u32 = 200;
 pub struct Scenes {
     pub full: SceneImage,
     pub small: SceneImage,
+    /// Local tone mapping's guide (from `full`; also used for 100% zoom regions, so
+    /// they match the fitted view).
+    pub guide: ToneGuide,
     /// EXIF orientation of the source (applied when encoding the render).
     pub orientation: Option<u16>,
 }
@@ -134,9 +137,11 @@ impl AppState {
         let scenes = tokio::task::spawn_blocking(move || {
             let full = decode_scene(&path, is_raw)?;
             let small = full.clone().downscale(SMALL_EDGE);
+            let guide = ToneGuide::compute(&full);
             Ok::<_, String>(Scenes {
                 full,
                 small,
+                guide,
                 orientation,
             })
         })
@@ -377,10 +382,11 @@ pub async fn render(
             &scenes.full
         };
         let long = source.width.max(source.height);
+        let guided = Some(Guided::whole(&scenes.guide));
         let rgb = if long > width {
-            render_srgb8(&source.clone().downscale(width), &settings)
+            render_srgb8_guided(&source.clone().downscale(width), &settings, guided)
         } else {
-            render_srgb8(source, &settings)
+            render_srgb8_guided(source, &settings, guided)
         };
         let img =
             safelight_decode::apply_orientation(DynamicImage::ImageRgb8(rgb), scenes.orientation);
@@ -433,6 +439,11 @@ async fn render_region(
         Err(e) if e.contains("not found") => return (StatusCode::NOT_FOUND, e).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
+    // The whole photo's tone guide, so a zoomed region looks like that part of the whole.
+    let scenes = match state.scenes(id).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
     let jpeg = tokio::task::spawn_blocking(move || {
         let scene = &full.scene;
         let orientation = full.orientation.unwrap_or(1);
@@ -454,7 +465,18 @@ async fn render_region(
             scene.height,
             orientation,
         );
-        let rgb = render_srgb8(&scene.crop(source), &settings);
+        let (sw, sh) = (scene.width as f32, scene.height as f32);
+        let rect = [
+            source.0 as f32 / sw,
+            source.1 as f32 / sh,
+            (source.0 + source.2) as f32 / sw,
+            (source.1 + source.3) as f32 / sh,
+        ];
+        let guided = Guided {
+            guide: &scenes.guide,
+            rect,
+        };
+        let rgb = render_srgb8_guided(&scene.crop(source), &settings, Some(guided));
         let img =
             safelight_decode::apply_orientation(DynamicImage::ImageRgb8(rgb), full.orientation);
         let mut out = Vec::with_capacity(1 << 20);
