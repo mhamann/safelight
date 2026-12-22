@@ -23,8 +23,14 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::api;
+use crate::develop_panels::{GroupForm, HistoryPanel, PhotoHistory, PresetsPanel, load_history};
 use crate::gpu::{self, CanvasRenderer};
+use crate::histogram_view::HistogramView;
 use crate::state::App;
+use crate::state::DevelopCommand;
+use crate::zoom_view::ZoomView;
+use safelight_pipeline::histogram::Histogram;
+use safelight_protocol::{PresetInfo, SettingGroups};
 
 const DRAG_WIDTH: u32 = 1280;
 const FULL_WIDTH: u32 = 2560;
@@ -87,22 +93,25 @@ fn pos_to_kelvin(p: f32) -> f32 {
 
 /// Loads images one at a time, always jumping to the newest requested URL.
 #[derive(Clone, Default)]
-struct Loader {
+pub(crate) struct Loader {
     inner: Rc<RefCell<LoaderState>>,
 }
 
 #[derive(Default)]
 struct LoaderState {
     busy: bool,
-    next: Option<String>,
+    next: Option<(String, OnLoad)>,
 }
 
+/// Called with each image as it finishes loading (with its own request's callback).
+pub(crate) type OnLoad = Rc<dyn Fn(&web_sys::HtmlImageElement)>;
+
 impl Loader {
-    fn request(&self, url: String, shown: RwSignal<String>) {
+    pub(crate) fn request(&self, url: String, shown: RwSignal<String>, on_load: OnLoad) {
         {
             let mut s = self.inner.borrow_mut();
             if s.busy {
-                s.next = Some(url);
+                s.next = Some((url, on_load));
                 return;
             }
             s.busy = true;
@@ -112,20 +121,45 @@ impl Loader {
         };
         let loader = self.clone();
         let done_url = url.clone();
+        let loaded = img.clone();
         let done = Closure::once_into_js(move || {
             shown.set(done_url);
+            if loaded.complete() && loaded.natural_width() > 0 {
+                on_load(&loaded);
+            }
             let next = {
                 let mut s = loader.inner.borrow_mut();
                 s.busy = false;
                 s.next.take()
             };
-            if let Some(next) = next {
-                loader.request(next, shown);
+            if let Some((next, next_on_load)) = next {
+                loader.request(next, shown, next_on_load);
             }
         });
         img.set_onload(Some(done.unchecked_ref()));
         img.set_onerror(Some(done.unchecked_ref()));
         img.set_src(&url);
+    }
+}
+
+/// Ask the GPU for a histogram of what it last drew. If one is already being read back,
+/// ask again when it arrives (the edit has moved on since).
+fn request_gpu_histogram(
+    renderer: Rc<RefCell<CanvasRenderer>>,
+    out: RwSignal<Option<Histogram>>,
+    again: Rc<Cell<bool>>,
+) {
+    let (r, a) = (renderer.clone(), again.clone());
+    let started = renderer.borrow().request_histogram(move |h| {
+        if let Some(h) = h {
+            out.set(Some(h));
+        }
+        if a.replace(false) {
+            request_gpu_histogram(r, out, a);
+        }
+    });
+    if !started {
+        again.set(true);
     }
 }
 
@@ -152,6 +186,24 @@ pub fn DevelopView(app: App) -> impl IntoView {
     let canvas: StoredValue<Option<Rc<RefCell<CanvasRenderer>>>, LocalStorage> =
         StoredValue::new_local(None);
     let frame_pending = StoredValue::new_local(Rc::new(Cell::new(false)));
+    let histogram = RwSignal::new(None::<Histogram>);
+    let history = RwSignal::new(None::<PhotoHistory>);
+    // Undo/redo: saved states of this photo's edit in this session.
+    let undo_stack = StoredValue::new(Vec::<DevelopSettings>::new());
+    let redo_stack = StoredValue::new(Vec::<DevelopSettings>::new());
+    let restoring = StoredValue::new(false);
+    let syncing = RwSignal::new(false);
+    // 100% zoom: center of the view (fractions of the photo).
+    let zoom = RwSignal::new(None::<(f64, f64)>);
+    let render_settings = Memo::new(move |_| {
+        if app.before.get() {
+            DevelopSettings::default()
+        } else {
+            settings.get()
+        }
+    });
+    let sync_status = RwSignal::new(None::<String>);
+    let histogram_again = StoredValue::new_local(Rc::new(Cell::new(false)));
     let gpu_ready_for = move |id: PhotoId| gpu_state.with_untracked(|g| *g == Gpu::Ready(id));
 
     let current_settings = move || {
@@ -179,9 +231,13 @@ pub fn DevelopView(app: App) -> impl IntoView {
             if !gpu_ready_for(id) || renderer.borrow().photo() != Some(id) {
                 return;
             }
-            if let Err(e) = renderer.borrow().draw(&current_settings()) {
-                log(&format!("GPU draw failed, using server rendering: {e}"));
-                gpu_state.set(Gpu::Failed(id, e));
+            let drawn = renderer.borrow().draw(&current_settings());
+            match drawn {
+                Ok(()) => request_gpu_histogram(renderer, histogram, histogram_again.get_value()),
+                Err(e) => {
+                    log(&format!("GPU draw failed, using server rendering: {e}"));
+                    gpu_state.set(Gpu::Failed(id, e));
+                }
             }
         });
         if let Some(w) = web_sys::window() {
@@ -225,20 +281,15 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 }
             };
             let started = now_ms();
-            let proxy = match gpu::fetch_proxy(id).await {
-                Ok(bytes) => {
-                    let fetched = now_ms();
-                    let decoded = gpu::decode(id, &bytes);
-                    log(&format!(
-                        "proxy {id}: {:.1} MB, download {:.0} ms, decode {:.0} ms",
-                        bytes.len() as f64 / 1e6,
-                        fetched - started,
-                        now_ms() - fetched
-                    ));
-                    decoded
-                }
-                Err(e) => Err(e),
-            };
+            let proxy = gpu::load_proxy(id).await;
+            if let Ok(p) = &proxy {
+                log(&format!(
+                    "proxy {id}: {}×{} ready in {:.0} ms",
+                    p.info.width,
+                    p.info.height,
+                    now_ms() - started
+                ));
+            }
             if photo.get_untracked() != Some(id) || gpu_state.get_untracked() != Gpu::Loading(id) {
                 return; // moved on (or turned off) meanwhile
             }
@@ -269,16 +320,29 @@ pub fn DevelopView(app: App) -> impl IntoView {
             {
                 settings.set(d.settings.clone());
                 saved.set(d.settings.clone());
+                zoom.set(None);
+                undo_stack.set_value(Vec::new());
+                redo_stack.set_value(Vec::new());
+                restoring.set_value(false);
                 let id = d.id;
                 info.set(Some(d));
                 load_gpu(id);
+                load_history(id, history, photo);
             }
         });
     });
 
     let render = move |id: PhotoId, width: u32| {
         let s = current_settings();
-        loader.with_value(|l| l.request(render_url(id, width, Some(&s)), shown));
+        // Server renders feed the histogram only while the GPU isn't showing the photo.
+        let on_load: OnLoad = Rc::new(move |img: &web_sys::HtmlImageElement| {
+            if !gpu_ready_for(id)
+                && let Some(h) = crate::histogram_view::from_image(img)
+            {
+                histogram.set(Some(h));
+            }
+        });
+        loader.with_value(|l| l.request(render_url(id, width, Some(&s)), shown, on_load));
     };
 
     // Re-render on every change (GPU: next frame; server: small now, full size once
@@ -302,15 +366,32 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let ticket = save_ticket.get_untracked().wrapping_add(1);
         save_ticket.set(ticket);
         crate::util::set_timeout(SAVE_MS, move || {
-            let current = settings.get_untracked();
-            if save_ticket.get_untracked() == ticket && current != saved.get_untracked() {
-                saved.set(current.clone());
-                api::fire(Request::SetDevelop {
-                    ids: vec![d.id],
-                    settings: current,
-                    label: Some(last_label.get_untracked()),
-                });
+            if save_ticket.get_untracked() != ticket {
+                return;
             }
+            // Undo/redo manage the stacks themselves.
+            let was_restoring = restoring.get_value();
+            restoring.set_value(false);
+            let current = settings.get_untracked();
+            let previous = saved.get_untracked();
+            if current == previous {
+                return;
+            }
+            if !was_restoring {
+                undo_stack.update_value(|u| u.push(previous));
+                redo_stack.update_value(Vec::clear);
+            }
+            saved.set(current.clone());
+            let req = Request::SetDevelop {
+                ids: vec![d.id],
+                settings: current,
+                label: Some(last_label.get_untracked()),
+            };
+            leptos::task::spawn_local(async move {
+                if api::request(req).await.is_ok() {
+                    load_history(d.id, history, photo);
+                }
+            });
         });
     });
 
@@ -328,6 +409,129 @@ pub fn DevelopView(app: App) -> impl IntoView {
         }
         on_gpu
     });
+
+    let undo = move || {
+        let current = settings.get_untracked();
+        let base = saved.get_untracked();
+        // Unsaved changes undo to the last saved state first (but a pending undo/redo
+        // isn't "unsaved changes": it's already a step in the stacks).
+        let target = if current != base && !restoring.get_value() {
+            Some(base)
+        } else {
+            undo_stack.try_update_value(Vec::pop).flatten()
+        };
+        if let Some(target) = target {
+            redo_stack.update_value(|r| r.push(current));
+            restoring.set_value(true);
+            last_label.set("Undo".into());
+            settings.set(target);
+        }
+    };
+    let redo = move || {
+        if let Some(target) = redo_stack.try_update_value(Vec::pop).flatten() {
+            undo_stack.update_value(|u| u.push(settings.get_untracked()));
+            restoring.set_value(true);
+            last_label.set("Redo".into());
+            settings.set(target);
+        }
+    };
+    Effect::new(move |prev: Option<u32>| {
+        let (n, command) = app.develop_command.get();
+        if prev.is_some_and(|p| p != n) {
+            match command {
+                DevelopCommand::Undo => undo(),
+                DevelopCommand::Redo => redo(),
+                DevelopCommand::ToggleZoom => {
+                    zoom.update(|z| *z = if z.is_some() { None } else { Some((0.5, 0.5)) })
+                }
+            }
+        }
+        n
+    });
+    let can_undo = move || {
+        settings.track();
+        saved.track();
+        settings.get_untracked() != saved.get_untracked()
+            || undo_stack.with_value(|u| !u.is_empty())
+    };
+    let can_redo = move || {
+        settings.track();
+        redo_stack.with_value(|r| !r.is_empty())
+    };
+    let restore = Callback::new(move |(target, label): (DevelopSettings, String)| {
+        last_label.set(label);
+        settings.set(target);
+    });
+    let apply_preset = Callback::new(move |(preset, label): (PresetInfo, String)| {
+        last_label.set(label);
+        settings.update(|s| *s = preset.groups.apply(&preset.settings, s));
+    });
+    // Other selected photos (Sync applies the current settings to them).
+    let sync_targets = move || {
+        let current = photo.get();
+        app.selection.with(|sel| {
+            sel.iter()
+                .copied()
+                .filter(|id| Some(*id) != current)
+                .collect::<Vec<_>>()
+        })
+    };
+    let sync = Callback::new(move |(_, groups): (String, SettingGroups)| {
+        syncing.set(false);
+        let ids = sync_targets();
+        let n = ids.len();
+        let req = Request::ApplyDevelop {
+            ids,
+            settings: settings.get_untracked(),
+            groups,
+            label: Some("Sync settings".into()),
+        };
+        leptos::task::spawn_local(async move {
+            let msg = match api::request(req).await {
+                Ok(Response::Changed { count }) => format!(
+                    "Synced: {count} of {n} photo{} changed",
+                    if n == 1 { "" } else { "s" }
+                ),
+                Ok(_) => "Synced".to_owned(),
+                Err(e) => format!("Sync failed: {e}"),
+            };
+            sync_status.set(Some(msg));
+            crate::util::set_timeout(3000, move || sync_status.set(None));
+        });
+    });
+
+    // Click the photo to see that spot at 100%.
+    let zoom_at = move |ev: web_sys::MouseEvent| {
+        if zoom.get_untracked().is_some() {
+            return; // the zoom view handles its own clicks
+        }
+        let Some((fw, fh)) =
+            info.with_untracked(|i| i.as_ref().map(|d| (d.width as f64, d.height as f64)))
+        else {
+            return;
+        };
+        let Some(el) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok())
+        else {
+            return;
+        };
+        // The photo is drawn "contain"-fitted inside the 16 px padding.
+        let r = el.get_bounding_client_rect();
+        const PAD: f64 = 16.0;
+        let (bw, bh) = (r.width() - 2.0 * PAD, r.height() - 2.0 * PAD);
+        let scale = (bw / fw).min(bh / fh);
+        let (dw, dh) = (fw * scale, fh * scale);
+        let (left, top) = (
+            r.left() + PAD + (bw - dw) / 2.0,
+            r.top() + PAD + (bh - dh) / 2.0,
+        );
+        let u = (ev.client_x() as f64 - left) / dw;
+        let v = (ev.client_y() as f64 - top) / dh;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            zoom.set(Some((u, v)));
+        }
+    };
 
     let toggle_gpu = move |_| {
         let on = matches!(gpu_state.get_untracked(), Gpu::Off);
@@ -426,21 +630,28 @@ pub fn DevelopView(app: App) -> impl IntoView {
 
     view! {
         <div class="develop">
-            <div class="develop-image">
+            <div class="develop-image" class:zoomable=move || zoom.with(Option::is_none) on:click=zoom_at>
                 <canvas node_ref=canvas_ref class:hidden=move || !on_gpu()></canvas>
                 {move || {
                     let src = shown.get();
                     (!src.is_empty() && !on_gpu())
                         .then(|| view! { <img src=src alt="" draggable="false" /> })
                 }}
+                <Show when=move || zoom.with(Option::is_some)>
+                    <ZoomView info=info zoom=zoom render_settings=render_settings />
+                </Show>
                 <Show when=move || app.before.get()>
                     <div class="before-badge">"Before"</div>
+                </Show>
+                <Show when=move || zoom.with(Option::is_some)>
+                    <div class="zoom-badge">"100%"</div>
                 </Show>
                 <Show when=move || info.with(Option::is_none)>
                     <div class="develop-loading">"Loading…"</div>
                 </Show>
             </div>
             <aside class="develop-panel">
+                <HistogramView histogram=histogram />
                 <h3>"White balance"
                     <button class="mini" title="Use the camera's white balance"
                         on:click=move |_| {
@@ -498,6 +709,26 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         settings.set(DevelopSettings::default());
                     }>"Reset"</button>
                 </div>
+                <div class="develop-actions">
+                    <button title="Undo (⌘Z)" disabled=move || !can_undo() on:click=move |_| undo()>"Undo"</button>
+                    <button title="Redo (⌘⇧Z)" disabled=move || !can_redo() on:click=move |_| redo()>"Redo"</button>
+                    <button title="Apply these settings to the other selected photos"
+                        disabled=move || sync_targets().is_empty()
+                        class:on=move || syncing.get()
+                        on:click=move |_| syncing.update(|s| *s = !*s)>
+                        {move || match sync_targets().len() {
+                            0 => "Sync…".to_owned(),
+                            n => format!("Sync to {n}…"),
+                        }}
+                    </button>
+                </div>
+                <Show when=move || syncing.get()>
+                    <GroupForm submit_label="Sync" initial=SettingGroups::ALL with_name=false
+                        on_submit=sync on_cancel=Callback::new(move |_| syncing.set(false)) />
+                </Show>
+                {move || sync_status.get().map(|m| view! { <div class="dev-status">{m}</div> })}
+                <PresetsPanel app=app settings=settings apply=apply_preset />
+                <HistoryPanel photo=photo history=history settings=settings restore=restore />
                 <button class="dev-renderer" class:gpu=on_gpu
                     title=move || renderer_status().1
                     on:click=toggle_gpu>

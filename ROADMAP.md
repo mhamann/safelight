@@ -82,7 +82,7 @@ Remaining for Stage 2:
       and password changes revoke open WebSockets; `Secure` cookies behind HTTPS proxies.
 - [ ] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor).
 - [ ] Embed the built web app in the server binary (single-file deploy).
-- [ ] Filmstrip in loupe; compare/survey views (side-by-side culling).
+- [ ] Filmstrip: planned in Stage 4, Slice D. Compare/survey views (side-by-side culling) build on it.
 - [ ] Page grid results for very large libraries (>100k) instead of one response.
 - [ ] Phone layout (the panels currently just hide under 900 px).
 - [ ] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`).
@@ -196,13 +196,83 @@ Remaining for Stage 3:
   (the server image is a q88 JPEG).
 - WASM grew 1.15 → 1.7 MB (wgpu, zune-jpeg, ruzstd).
 
+### Slice C: the rest of the Develop panel ✅
+
+- [x] Live histogram (RGB, additive like a camera's) with shadow/highlight clipping
+      warnings. GPU path: a compute shader runs the same `develop()` as the fragment
+      shader over every 2nd pixel with workgroup-local atomic bins, read back
+      asynchronously (latest-wins). Golden-tested against a CPU histogram of the
+      reference render (distance < 0.1%). Server path: from the displayed image.
+- [x] Undo/redo (⌘Z / ⌘⇧Z, buttons): per-session stack of saved states; unsaved
+      changes undo to the last save first. History panel (server's append-only
+      history, newest first, current step highlighted; click to go back) and named
+      snapshots per photo (protocol v4, migration 006).
+- [x] Presets: saved settings + which groups to apply (white balance, exposure,
+      tone, presence, highlight mode; default leaves WB and exposure alone), shared
+      by all clients (`PresetsChanged`). Sync: apply chosen groups of the current
+      settings to the other selected photos (`ApplyDevelop`, merges per photo, one
+      transaction). Only photos that actually change get history entries and preview
+      rebuilds.
+- [x] Proxy decode in a Web Worker (`proxy-worker`, 475 KB): no main-thread long
+      tasks while a photo loads (was one ~250 ms task); pixels are transferred, not
+      copied. Falls back to main-thread decode if the worker can't start.
+- [x] 100% zoom: click a spot (or `Z` for the center), drag to pan, click to return.
+      The server decodes the photo at full resolution (PPG; one photo cached, freed
+      on the next) and renders just the visible region at one image pixel per device
+      pixel, so edits stay live while zoomed. 18 MP DNG: first zoom 0.5 s, pan
+      ~0.27 s, re-render after a slider move ~0.13 s.
+
+### Slice D: filmstrip (next)
+
+A strip of thumbnails along the bottom of Loupe and Develop for moving through the
+photos in the current scope without going back to the grid.
+
+- **Scope:** exactly what the grid shows (`app.items`: the selected folder,
+  collection, search, rating filter and sort order), in the same order. A label at the
+  start reads e.g. "2026-05-03 · 18 / 110".
+- **Layout:** a new bottom row (~100 px) in the main column under the image (and under
+  the Develop panel, like Lightroom), above the status bar. It can be collapsed and the
+  state is remembered; the toggle key is TBD (Lightroom uses F6). The Develop canvas and
+  zoom view shrink to fit and don't overlap it.
+- **Rendering:** horizontal virtualization: fixed cell width, and only cells near the
+  viewport (plus overscan) exist in the DOM, so 100k photos cost the same as 100.
+  Factor the visible-range math out of `grid.rs` so both views share it. Thumbnails use
+  the existing 512 px previews (`preview_url(id, GRID_EDGE, rev)`), which are already
+  cached as immutable, so the strip adds no server work. Badges (flag, rating, color
+  label, edited) come from a meta component shared with the grid.
+- **Interaction:**
+  - Click focuses a photo, so Loupe and Develop follow it.
+  - ⌘-click and ⇧-click change the selection exactly as in the grid, so Sync, Paste
+    and ratings apply to it.
+  - The mouse wheel scrolls the strip horizontally.
+  - The existing ←/→ keys move focus, and the strip auto-scrolls to keep the focused
+    cell in view (re-centering only when it nears an edge, so it doesn't jitter).
+  - Live updates (`PhotosChanged`: new ratings, edits, preview revisions) patch cells in
+    place, as in the grid.
+- **Fast stepping in Develop:** after focus settles on a photo, prefetch its neighbors:
+  `GetDevelop` warms the server's scene cache, and the proxy worker fetches the next
+  photo's proxy into the HTTP cache. Arrowing through a shoot then reaches the GPU in
+  ~0.2 s instead of ~0.6 s.
+- **Bug to fix first:** an edit made less than 700 ms before switching photos is dropped
+  today, because the pending save is cancelled rather than sent. That's rare with the
+  grid but routine with a filmstrip. Flush the pending save, with the old photo's id and
+  settings, when focus changes.
+- **Done when:** a headless-Chrome check confirms each of these.
+  - With 1,215 photos, fewer than 60 strip cells are in the DOM.
+  - Clicking navigates Loupe and Develop.
+  - Arrow keys keep the focused cell visible.
+  - ⌘-click changes the "Sync to N…" count.
+  - An edit made right before switching photos is saved.
+  - Scrolling stays at 60 fps.
+- **Later, on the same strip:** compare and survey views (two or more selected photos side
+  by side for culling), and dragging photos onto collections.
+
 ### Then
 
-- [ ] Decode proxies in a Web Worker (the ~200 ms decode blocks the UI once per photo).
-- [ ] Zoom to 100% in Develop (GPU proxy is 2560 px; 1:1 needs a full-res tile path).
-- [ ] Live histogram; history panel (data exists) and snapshots; undo/redo.
-- [ ] Presets; sync settings to selection from the Develop panel.
-- [ ] Local tone mapping for highlights/shadows (v1 sliders are global curves).
+- [ ] Local tone mapping for highlights/shadows (v1 sliders are global curves). This
+      changes how existing edits look, so it ships as a new process version (see
+      Stage 5), with old edits keeping the v1 curves.
+- [ ] GPU-rendered 100% zoom (full-res tiles; today zoom renders on the server).
 
 ## Stage 5: Develop v2
 

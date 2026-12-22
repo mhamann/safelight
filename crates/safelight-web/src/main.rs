@@ -2,14 +2,17 @@
 
 mod api;
 mod auth;
+mod develop_panels;
 mod develop_view;
 mod gpu;
 mod grid;
+mod histogram_view;
 mod import_dialog;
 mod loupe;
 mod panels;
 mod state;
 mod util;
+mod zoom_view;
 
 use leptos::html::Input;
 use leptos::prelude::*;
@@ -293,6 +296,12 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
                 }
             }
             (true, true, "KeyV") => app.paste_develop(),
+            (true, shift, "KeyZ") if app.view.get_untracked() == View::Develop => app
+                .send_develop_command(if shift {
+                    state::DevelopCommand::Redo
+                } else {
+                    state::DevelopCommand::Undo
+                }),
             _ => return,
         }
         ev.prevent_default();
@@ -312,6 +321,9 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
         "KeyG" => app.view.set(View::Grid),
         "KeyE" | "Enter" => app.view.set(View::Loupe),
         "KeyD" => app.view.set(View::Develop),
+        "KeyZ" if app.view.get_untracked() == View::Develop => {
+            app.send_develop_command(state::DevelopCommand::ToggleZoom)
+        }
         "Backslash" => app.before.update(|b| *b = !*b),
         "Space" => app.view.update(|v| {
             *v = if *v == View::Grid {

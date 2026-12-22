@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use safelight_core::PhotoId;
-use safelight_pipeline::DevelopSettings;
+use safelight_pipeline::{DevelopSettings, SettingGroups};
 
 use crate::{Catalog, CatalogError, Result, now};
 
@@ -12,6 +12,26 @@ pub struct HistoryEntry {
     pub label: Option<String>,
     pub created_at: String,
     pub settings: DevelopSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    pub id: i64,
+    pub name: String,
+    pub created_at: String,
+    pub settings: DevelopSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Preset {
+    pub id: i64,
+    pub name: String,
+    pub settings: DevelopSettings,
+    pub groups: SettingGroups,
+}
+
+fn to_json(settings: &DevelopSettings) -> Result<String> {
+    serde_json::to_string(settings).map_err(|e| CatalogError::Invalid(e.to_string()))
 }
 
 fn parse(json: &str) -> Result<DevelopSettings> {
@@ -59,19 +79,40 @@ impl Catalog {
     }
 
     /// Set the edit for each photo and record it in history. Default settings remove the
-    /// edit (the photo goes back to "unedited"). Returns how many photos changed.
+    /// edit (the photo goes back to "unedited"). Returns the photos that changed.
     /// Previews are *not* regenerated here; call [`Catalog::rebuild_previews`].
     pub fn set_develop(
         &mut self,
         ids: &[PhotoId],
         settings: &DevelopSettings,
         label: Option<&str>,
-    ) -> Result<u64> {
-        let json =
-            serde_json::to_string(settings).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+    ) -> Result<Vec<PhotoId>> {
+        self.update_develop(ids, label, |_| settings.clone())
+    }
+
+    /// Apply some groups of `settings` to each photo, keeping the rest of each photo's
+    /// own edit (presets, sync). Recorded in history like any edit. Returns the photos
+    /// that changed.
+    pub fn apply_develop(
+        &mut self,
+        ids: &[PhotoId],
+        settings: &DevelopSettings,
+        groups: SettingGroups,
+        label: Option<&str>,
+    ) -> Result<Vec<PhotoId>> {
+        self.update_develop(ids, label, |current| groups.apply(settings, current))
+    }
+
+    /// Replace each photo's edit with `edit(current)`, in one transaction.
+    fn update_develop(
+        &mut self,
+        ids: &[PhotoId],
+        label: Option<&str>,
+        edit: impl Fn(&DevelopSettings) -> DevelopSettings,
+    ) -> Result<Vec<PhotoId>> {
         let tx = self.conn.transaction()?;
         let ts = now();
-        let mut changed = 0;
+        let mut changed = Vec::new();
         for id in ids {
             if !crate::photo_exists(&tx, *id)? {
                 return Err(CatalogError::NotFound(format!("photo {id}")));
@@ -83,13 +124,12 @@ impl Catalog {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let same = match &current {
-                Some(c) => parse(c)? == *settings,
-                None => settings.is_default(),
-            };
-            if same {
+            let current = current.map(|c| parse(&c)).transpose()?.unwrap_or_default();
+            let settings = edit(&current);
+            if settings == current {
                 continue;
             }
+            let json = to_json(&settings)?;
             if settings.is_default() {
                 tx.execute("DELETE FROM develop WHERE photo_id = ?1", [id])?;
             } else {
@@ -107,10 +147,135 @@ impl Catalog {
                 "UPDATE photos SET updated_at = ?2 WHERE id = ?1",
                 params![id, ts],
             )?;
-            changed += 1;
+            changed.push(*id);
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// A photo's snapshots, oldest first.
+    pub fn snapshots(&self, id: PhotoId) -> Result<Vec<Snapshot>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at, settings FROM develop_snapshots WHERE photo_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, name, created_at, json) = row?;
+            Ok(Snapshot {
+                id,
+                name,
+                created_at,
+                settings: parse(&json)?,
+            })
+        })
+        .collect()
+    }
+
+    /// Save a named state of a photo's edit. Returns the snapshot id.
+    pub fn save_snapshot(
+        &mut self,
+        id: PhotoId,
+        name: &str,
+        settings: &DevelopSettings,
+    ) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CatalogError::Invalid("snapshot name is empty".into()));
+        }
+        if !crate::photo_exists(&self.conn, id)? {
+            return Err(CatalogError::NotFound(format!("photo {id}")));
+        }
+        self.conn.execute(
+            "INSERT INTO develop_snapshots (photo_id, name, settings, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, to_json(settings)?, now()],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Delete a snapshot; returns the photo it belonged to.
+    pub fn delete_snapshot(&mut self, snapshot: i64) -> Result<PhotoId> {
+        let photo: Option<PhotoId> = self
+            .conn
+            .query_row(
+                "DELETE FROM develop_snapshots WHERE id = ?1 RETURNING photo_id",
+                [snapshot],
+                |r| r.get(0),
+            )
+            .optional()?;
+        photo.ok_or_else(|| CatalogError::NotFound(format!("snapshot {snapshot}")))
+    }
+
+    /// All presets, by name.
+    pub fn presets(&self) -> Result<Vec<Preset>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, settings, groups FROM develop_presets ORDER BY name")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, name, settings, groups) = row?;
+            Ok(Preset {
+                id,
+                name,
+                settings: parse(&settings)?,
+                groups: serde_json::from_str(&groups)
+                    .map_err(|e| CatalogError::Invalid(format!("bad preset groups: {e}")))?,
+            })
+        })
+        .collect()
+    }
+
+    /// Create a preset, or replace the one with the same name (case-insensitive).
+    pub fn save_preset(
+        &mut self,
+        name: &str,
+        settings: &DevelopSettings,
+        groups: SettingGroups,
+    ) -> Result<i64> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(CatalogError::Invalid("preset name is empty".into()));
+        }
+        if groups.is_empty() {
+            return Err(CatalogError::Invalid(
+                "a preset needs at least one group".into(),
+            ));
+        }
+        let groups =
+            serde_json::to_string(&groups).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+        let ts = now();
+        Ok(self.conn.query_row(
+            "INSERT INTO develop_presets (name, settings, groups, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT (name) DO UPDATE SET name = excluded.name, settings = excluded.settings,
+                 groups = excluded.groups, updated_at = excluded.updated_at
+             RETURNING id",
+            params![name, to_json(settings)?, groups, ts],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn delete_preset(&mut self, id: i64) -> Result<()> {
+        match self
+            .conn
+            .execute("DELETE FROM develop_presets WHERE id = ?1", [id])?
+        {
+            0 => Err(CatalogError::NotFound(format!("preset {id}"))),
+            _ => Ok(()),
+        }
     }
 
     /// Newest first.
@@ -166,11 +331,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            cat.set_develop(&ids, &brighter, Some("Exposure")).unwrap(),
+            cat.set_develop(&ids, &brighter, Some("Exposure"))
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(
-            cat.set_develop(&ids, &brighter, None).unwrap(),
+            cat.set_develop(&ids, &brighter, None).unwrap().len(),
             0,
             "no-op edits aren't recorded"
         );
@@ -196,5 +363,76 @@ mod tests {
         );
         assert_eq!(history[1].settings, brighter);
         assert!(cat.set_develop(&[999_999], &brighter, None).is_err());
+    }
+
+    #[test]
+    fn presets_apply_their_groups_and_snapshots_belong_to_a_photo() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_jpeg(&tmp.path().join("lib/a.jpg"), 1);
+        write_jpeg(&tmp.path().join("lib/b.jpg"), 2);
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&tmp.path().join("lib"), &Default::default(), &mut |_| {})
+            .unwrap();
+        let ids: Vec<i64> = cat
+            .query(&Default::default())
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        let own = DevelopSettings {
+            exposure: 0.8,
+            ..Default::default()
+        };
+        cat.set_develop(&ids[..1], &own, Some("Exposure")).unwrap();
+
+        let look = DevelopSettings {
+            exposure: -2.0,
+            contrast: 35.0,
+            saturation: -20.0,
+            ..Default::default()
+        };
+        let preset = cat
+            .save_preset("Punchy", &look, SettingGroups::default())
+            .unwrap();
+        // Same name (any case) replaces.
+        let again = cat
+            .save_preset("punchy", &look, SettingGroups::default())
+            .unwrap();
+        assert_eq!(preset, again);
+        assert_eq!(cat.presets().unwrap().len(), 1);
+        assert!(
+            cat.save_preset("  ", &look, SettingGroups::default())
+                .is_err()
+        );
+
+        let p = &cat.presets().unwrap()[0];
+        assert_eq!(
+            cat.apply_develop(&ids, &p.settings, p.groups, Some("Preset: Punchy"))
+                .unwrap()
+                .len(),
+            2
+        );
+        let first = cat.develop_settings(ids[0]).unwrap();
+        assert_eq!(first.exposure, 0.8, "each photo keeps its exposure");
+        assert_eq!((first.contrast, first.saturation), (35.0, -20.0));
+        assert_eq!(cat.develop_settings(ids[1]).unwrap().exposure, 0.0);
+        assert_eq!(
+            cat.develop_history(ids[0], 1).unwrap()[0].label.as_deref(),
+            Some("Preset: Punchy")
+        );
+        cat.delete_preset(preset).unwrap();
+        assert!(cat.delete_preset(preset).is_err());
+
+        let snap = cat.save_snapshot(ids[0], "Before crop", &first).unwrap();
+        cat.save_snapshot(ids[0], "Moody", &look).unwrap();
+        let snaps = cat.snapshots(ids[0]).unwrap();
+        assert_eq!(
+            snaps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["Before crop", "Moody"]
+        );
+        assert_eq!(snaps[0].settings, first);
+        assert!(cat.snapshots(ids[1]).unwrap().is_empty());
+        assert_eq!(cat.delete_snapshot(snap).unwrap(), ids[0]);
+        assert_eq!(cat.snapshots(ids[0]).unwrap().len(), 1);
     }
 }

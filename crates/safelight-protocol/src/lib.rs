@@ -11,11 +11,11 @@ use safelight_core::{
     CollectionId, CollectionInfo, ColorLabel, Flag, FolderInfo, GridItem, KeywordInfo, PhotoDetail,
     PhotoFilter, PhotoId,
 };
-pub use safelight_pipeline::{DevelopSettings, Highlights, WhiteBalance};
+pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBalance};
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -110,6 +110,38 @@ pub enum Request {
         settings: DevelopSettings,
         label: Option<String>,
     },
+    /// Apply some groups of `settings` onto each photo's own edit (presets, sync).
+    ApplyDevelop {
+        ids: Vec<PhotoId>,
+        settings: DevelopSettings,
+        groups: SettingGroups,
+        label: Option<String>,
+    },
+    /// A photo's edit history (newest first) and snapshots.
+    GetHistory {
+        id: PhotoId,
+    },
+    /// Save `settings` as a named snapshot of photo `id`; answers with its `History`.
+    SaveSnapshot {
+        id: PhotoId,
+        name: String,
+        settings: DevelopSettings,
+    },
+    /// Answers with the owning photo's `History`.
+    DeleteSnapshot {
+        snapshot: i64,
+    },
+    Presets,
+    /// Create or (same name) replace a preset; answers with `Presets`. Everyone else
+    /// gets `PresetsChanged`.
+    SavePreset {
+        name: String,
+        settings: DevelopSettings,
+        groups: SettingGroups,
+    },
+    DeletePreset {
+        preset: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +172,37 @@ pub enum Response {
     ImportPlan(ImportPlan),
     ImportStarted,
     Develop(DevelopInfo),
+    History {
+        id: PhotoId,
+        entries: Vec<HistoryItem>,
+        snapshots: Vec<SnapshotInfo>,
+    },
+    Presets(Vec<PresetInfo>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryItem {
+    pub id: i64,
+    pub label: Option<String>,
+    /// RFC 3339, UTC.
+    pub created_at: String,
+    pub settings: DevelopSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub id: i64,
+    pub name: String,
+    pub created_at: String,
+    pub settings: DevelopSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresetInfo {
+    pub id: i64,
+    pub name: String,
+    pub settings: DevelopSettings,
+    pub groups: SettingGroups,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +215,20 @@ pub struct DevelopInfo {
     /// Displayed (oriented) size of the render.
     pub width: u32,
     pub height: u32,
+    /// Displayed size of the original at full resolution (for 100% zoom; from the
+    /// catalog, so it can be off by a few pixels from the decoded size).
+    pub full_width: u32,
+    pub full_height: u32,
+}
+
+/// URL for a 100% (full-resolution) render of part of a photo: `region` is
+/// `(x, y, w, h)` as fractions of the displayed image.
+pub fn region_url(id: PhotoId, region: (f64, f64, f64, f64), settings: &DevelopSettings) -> String {
+    let (x, y, w, h) = region;
+    format!(
+        "{}&region={x:.6},{y:.6},{w:.6},{h:.6}",
+        render_url(id, 0, Some(settings))
+    )
 }
 
 /// URL that renders `id` with `settings` at most `width` px wide (`settings: None` =
@@ -269,6 +346,7 @@ pub enum Event {
         failed: u64,
         error: Option<String>,
     },
+    PresetsChanged(Vec<PresetInfo>),
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {

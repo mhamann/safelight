@@ -266,6 +266,36 @@ pub fn orient<T: Copy>(
     (out, ow, oh)
 }
 
+/// Map a pixel rectangle `(x, y, w, h)` in display orientation (after applying EXIF
+/// `orientation` to a `w0`×`h0` source) back to the source rectangle it came from.
+/// Cropping the source there and orienting the crop equals cropping the oriented image.
+pub fn display_rect_to_source(
+    rect: (usize, usize, usize, usize),
+    w0: usize,
+    h0: usize,
+    orientation: u16,
+) -> (usize, usize, usize, usize) {
+    let (x, y, w, h) = rect;
+    if w == 0 || h == 0 {
+        return (0, 0, 0, 0);
+    }
+    // Same mapping as `orient`, applied to the rectangle's two corner pixels.
+    let map = |x: usize, y: usize| match orientation {
+        2 => (w0 - 1 - x, y),
+        3 => (w0 - 1 - x, h0 - 1 - y),
+        4 => (x, h0 - 1 - y),
+        5 => (y, x),
+        6 => (y, h0 - 1 - x),
+        7 => (w0 - 1 - y, h0 - 1 - x),
+        8 => (w0 - 1 - y, x),
+        _ => (x, y),
+    };
+    let (ax, ay) = map(x, y);
+    let (bx, by) = map(x + w - 1, y + h - 1);
+    let (sx, sy) = (ax.min(bx), ay.min(by));
+    (sx, sy, ax.max(bx) - sx + 1, ay.max(by) - sy + 1)
+}
+
 /// Encode a scene (any size; downscale first) as a proxy, rotated by the EXIF
 /// `orientation` (the scene's own field is ignored: it's usually set by the caller).
 #[cfg(feature = "proxy-encode")]
@@ -434,6 +464,28 @@ mod tests {
         }
         let rotated = decode(&encode(&test_scene(40, 30), 6).unwrap()).unwrap();
         assert_eq!((rotated.width, rotated.height), (30, 40));
+    }
+
+    #[test]
+    fn display_rects_map_back_to_the_source() {
+        let (w, h) = (7usize, 4usize);
+        let px: Vec<u32> = (0..(w * h) as u32).collect();
+        for o in 1..=8u16 {
+            let (shown, sw, _) = orient(&px, w, h, o);
+            let rect = (1, 2, 2, 1.max(if (5..=8).contains(&o) { 4 } else { 2 }));
+            let (rx, ry, rw, rh) = rect;
+            let expected: Vec<u32> = (ry..ry + rh)
+                .flat_map(|y| (rx..rx + rw).map(move |x| (x, y)))
+                .map(|(x, y)| shown[y * sw + x])
+                .collect();
+            let (sx, sy, cw, ch) = display_rect_to_source(rect, w, h, o);
+            let crop: Vec<u32> = (sy..sy + ch)
+                .flat_map(|y| (sx..sx + cw).map(move |x| (x, y)))
+                .map(|(x, y)| px[y * w + x])
+                .collect();
+            let (got, _, _) = orient(&crop, cw, ch, o);
+            assert_eq!(got, expected, "orientation {o}");
+        }
     }
 
     #[test]

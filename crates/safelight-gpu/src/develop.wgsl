@@ -102,9 +102,8 @@ fn lut_lookup(x: f32) -> f32 {
     return a + (b - a) * t;
 }
 
-@fragment
-fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let cam = textureLoad(scene, vec2u(pos.xy), 0).rgb;
+// The whole pipeline for one pixel: camera RGB → encoded output 0..1.
+fn develop(cam: vec3f) -> vec3f {
     let unclipped = cam * plan.wb_white.xyz;
     let clipped = min(unclipped, vec3f(1.0));
     var balanced = clipped;
@@ -117,10 +116,50 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     );
     let out = rows(plan.out0, plan.out1, plan.out2, working);
     let white = plan.wb_white.w;
-    return vec4f(
+    return vec3f(
         lut_lookup(shoulder(out.r, white)),
         lut_lookup(shoulder(out.g, white)),
         lut_lookup(shoulder(out.b, white)),
-        1.0,
     );
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return vec4f(develop(textureLoad(scene, vec2u(pos.xy), 0).rgb), 1.0);
+}
+
+// ---- Histogram: every HISTOGRAM_STRIDE-th pixel in each direction, binned exactly as
+// the 8-bit output rounds (v * 255 + 0.5), into 3 × 256 counters (red, green, blue).
+
+const HISTOGRAM_STRIDE: u32 = 2u;
+
+@group(0) @binding(3) var<storage, read_write> bins: array<atomic<u32>, 768>;
+var<workgroup> local_bins: array<atomic<u32>, 768>;
+
+@compute @workgroup_size(16, 16)
+fn cs_histogram(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_index) li: u32,
+) {
+    // Count per workgroup first: 256 threads hammering 768 global atomics is slow.
+    for (var i = li; i < 768u; i += 256u) {
+        atomicStore(&local_bins[i], 0u);
+    }
+    workgroupBarrier();
+    let size = textureDimensions(scene);
+    let p = gid.xy * HISTOGRAM_STRIDE;
+    if (p.x < size.x && p.y < size.y) {
+        let rgb = develop(textureLoad(scene, p, 0).rgb);
+        let b = vec3u(min(rgb * 255.0 + 0.5, vec3f(255.0)));
+        atomicAdd(&local_bins[b.r], 1u);
+        atomicAdd(&local_bins[256u + b.g], 1u);
+        atomicAdd(&local_bins[512u + b.b], 1u);
+    }
+    workgroupBarrier();
+    for (var i = li; i < 768u; i += 256u) {
+        let v = atomicLoad(&local_bins[i]);
+        if (v > 0u) {
+            atomicAdd(&bins[i], v);
+        }
+    }
 }

@@ -17,7 +17,16 @@ safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline", defaul
 safelight-protocol = { version = "0.1.0", path = "../safelight-protocol" }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "KeyboardEvent", "MouseEvent", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "Window", "Location", "Document", "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "History", "Request", "RequestInit", "Response", "Headers", "HtmlFormElement", "SubmitEvent", "HtmlCanvasElement", "Storage", "console", "Navigator"] }
+web-sys = { version = "0.3.107", features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "KeyboardEvent", "MouseEvent", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "Window", "Location", "Document", "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "History", "Request", "RequestInit", "Response", "Headers", "HtmlFormElement", "SubmitEvent", "HtmlCanvasElement", "Storage", "console", "Navigator", "CanvasRenderingContext2d", "ImageData", "Worker", "WorkerOptions", "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "ErrorEvent", "PointerEvent"] }
+
+[[bin]]
+name = "safelight-web"
+path = "src/main.rs"
+
+# Decodes editing proxies off the main thread (trunk builds it as a Web Worker).
+[[bin]]
+name = "proxy-worker"
+path = "src/bin/proxy_worker.rs"
 
 [lints]
 workspace = true

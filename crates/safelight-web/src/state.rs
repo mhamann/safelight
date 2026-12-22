@@ -31,6 +31,14 @@ pub enum Source {
     Keyword(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevelopCommand {
+    Undo,
+    Redo,
+    /// 100% zoom on/off (centered).
+    ToggleZoom,
+}
+
 #[derive(Clone, Copy)]
 pub struct App {
     pub items: RwSignal<Vec<GridItem>>,
@@ -59,6 +67,10 @@ pub struct App {
     pub clipboard: RwSignal<Option<safelight_protocol::DevelopSettings>>,
     /// Bumped when the focused photo's edit changes elsewhere (paste), so Develop reloads.
     pub develop_reload: RwSignal<u32>,
+    /// Develop presets (None until first loaded); kept current by `PresetsChanged`.
+    pub presets: RwSignal<Option<Vec<safelight_protocol::PresetInfo>>>,
+    /// Undo/redo requests for the Develop view (counter, so repeats register).
+    pub develop_command: RwSignal<(u32, DevelopCommand)>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -87,6 +99,8 @@ impl App {
             before: RwSignal::new(false),
             clipboard: RwSignal::new(None),
             develop_reload: RwSignal::new(0),
+            presets: RwSignal::new(None),
+            develop_command: RwSignal::new((0, DevelopCommand::Undo)),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }
@@ -310,8 +324,14 @@ impl App {
         });
     }
 
+    pub fn send_develop_command(&self, command: DevelopCommand) {
+        self.develop_command
+            .update(|(n, c)| (*n, *c) = (n.wrapping_add(1), command));
+    }
+
     pub fn handle_event(&self, event: Event) {
         match event {
+            Event::PresetsChanged(list) => self.presets.set(Some(list)),
             Event::PhotosChanged(changed) => {
                 let by_id: HashMap<PhotoId, GridItem> =
                     changed.into_iter().map(|i| (i.id, i)).collect();

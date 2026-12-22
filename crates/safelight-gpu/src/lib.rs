@@ -14,13 +14,22 @@
 
 pub use wgpu;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use safelight_pipeline::RenderPlan;
 use safelight_pipeline::color::REC2020_TO_XYZ;
 use safelight_pipeline::develop::{Highlights, LUT_SIZE, SHOULDER_START};
+use safelight_pipeline::histogram::Histogram;
 
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const UNIFORM_LEN: usize = 9 * 16;
+/// The histogram samples every `HISTOGRAM_STRIDE`-th pixel in both directions (keep in
+/// sync with the shader).
+pub const HISTOGRAM_STRIDE: u32 = 2;
+const HISTOGRAM_BYTES: u64 = 768 * 4;
+const WORKGROUP: u32 = 16;
 
 /// The uniform block for a plan, laid out as `struct Plan` in the shader (9 × vec4f).
 pub fn uniform_bytes(plan: &RenderPlan) -> Vec<u8> {
@@ -52,9 +61,14 @@ fn lut_bytes(lut: &[f32]) -> Vec<u8> {
 
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    histogram_pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     lut: wgpu::Texture,
+    bins: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    /// A histogram readback is in flight (the readback buffer is mapped or pending).
+    reading: Arc<AtomicBool>,
     source: Option<(wgpu::BindGroup, u32, u32)>,
 }
 
@@ -65,9 +79,10 @@ impl Renderer {
             label: Some("develop"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
+        let stages = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: stages,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 view_dimension: wgpu::TextureViewDimension::D2,
@@ -80,7 +95,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: stages,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -90,6 +105,16 @@ impl Renderer {
                 },
                 texture_entry(1),
                 texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -122,6 +147,28 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let histogram_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("histogram"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("cs_histogram"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bins = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("histogram bins"),
+            size: HISTOGRAM_BYTES,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("histogram readback"),
+            size: HISTOGRAM_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("develop plan"),
             size: UNIFORM_LEN as u64,
@@ -145,9 +192,13 @@ impl Renderer {
         });
         Self {
             pipeline,
+            histogram_pipeline,
             layout,
             uniforms,
             lut,
+            bins,
+            readback,
+            reading: Arc::new(AtomicBool::new(false)),
             source: None,
         }
     }
@@ -196,6 +247,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&view(&self.lut)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.bins.as_entire_binding(),
                 },
             ],
         });
@@ -247,6 +302,59 @@ impl Renderer {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
+        true
+    }
+}
+
+impl Renderer {
+    /// Histogram of the image as currently planned (what [`Renderer::draw`] shows),
+    /// computed on the GPU and delivered to `done` once read back (`None` on failure).
+    /// Returns false, without calling `done`, while a previous readback is in flight or
+    /// with no source; callers should ask again after `done` if the edit has changed.
+    ///
+    /// Natively the callback runs during `Device::poll`; in browsers, from the event loop.
+    pub fn request_histogram(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        done: impl FnOnce(Option<Histogram>) + wgpu::WasmNotSend + 'static,
+    ) -> bool {
+        let Some((bind_group, w, h)) = &self.source else {
+            return false;
+        };
+        if self.reading.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&self.bins, 0, None);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("histogram"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.histogram_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            let groups = |n: u32| n.div_ceil(HISTOGRAM_STRIDE).div_ceil(WORKGROUP);
+            pass.dispatch_workgroups(groups(*w), groups(*h), 1);
+        }
+        encoder.copy_buffer_to_buffer(&self.bins, 0, &self.readback, 0, HISTOGRAM_BYTES);
+        queue.submit([encoder.finish()]);
+        let readback = self.readback.clone();
+        let reading = self.reading.clone();
+        self.readback
+            .map_async(wgpu::MapMode::Read, .., move |result| {
+                let histogram = result.ok().and_then(|_| {
+                    let view = readback.get_mapped_range(..).ok()?;
+                    let bins: Vec<u32> = view
+                        .chunks_exact(4)
+                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    Some(Histogram::from_bins(&bins))
+                });
+                readback.unmap();
+                reading.store(false, Ordering::Release);
+                done(histogram);
+            });
         true
     }
 }

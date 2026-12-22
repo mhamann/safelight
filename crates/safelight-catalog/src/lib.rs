@@ -24,7 +24,7 @@ mod lightroom;
 mod query;
 mod scan;
 
-pub use develop::HistoryEntry;
+pub use develop::{HistoryEntry, Preset, Snapshot};
 pub use export::{ExportFormat, ExportOptions, Exported};
 pub use import::{ImportOptions, ImportReport};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
@@ -53,6 +53,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/003_auth.sql"),
     include_str!("../migrations/004_import_sources.sql"),
     include_str!("../migrations/005_develop.sql"),
+    include_str!("../migrations/006_snapshots_presets.sql"),
 ];
 
 /// A top-level folder Safelight watches.

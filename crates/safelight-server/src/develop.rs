@@ -14,9 +14,10 @@ use axum::response::{IntoResponse, Response as HttpResponse};
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use safelight_core::PhotoId;
+use safelight_pipeline::SettingGroups;
 use safelight_pipeline::raw::{self, Demosaicing};
 use safelight_pipeline::{DevelopSettings, SceneImage, render_srgb8};
-use safelight_protocol::{DevelopInfo, Event, Response};
+use safelight_protocol::{DevelopInfo, Event, HistoryItem, PresetInfo, Response, SnapshotInfo};
 
 use crate::AppState;
 use crate::auth::AuthUser;
@@ -24,6 +25,8 @@ use crate::auth::AuthUser;
 const FULL_EDGE: usize = 2560;
 const SMALL_EDGE: usize = 1280;
 const CACHE_PHOTOS: usize = 6;
+/// History entries sent to the Develop panel.
+const HISTORY_LIMIT: u32 = 200;
 
 pub struct Scenes {
     pub full: SceneImage,
@@ -32,11 +35,20 @@ pub struct Scenes {
     pub orientation: Option<u16>,
 }
 
+/// One photo at full resolution, for 100% zoom (a 45 MP raw is ~540 MB as f32).
+pub struct FullScene {
+    pub scene: SceneImage,
+    pub orientation: Option<u16>,
+}
+
 #[derive(Default)]
 pub struct SceneCache {
     entries: Mutex<VecDeque<(PhotoId, Arc<Scenes>)>>,
     /// Serializes decodes so a burst of requests for one photo decodes it once.
     loading: tokio::sync::Mutex<()>,
+    /// The last photo zoomed to 100% (only one: they're big).
+    full: Mutex<Option<(PhotoId, Arc<FullScene>)>>,
+    full_loading: tokio::sync::Mutex<()>,
 }
 
 impl SceneCache {
@@ -62,20 +74,34 @@ impl SceneCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        *self.full.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn get_full(&self, id: PhotoId) -> Option<Arc<FullScene>> {
+        self.full
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, f)| f.clone())
     }
 }
 
 fn decode_scene(path: &str, is_raw: bool) -> Result<SceneImage, String> {
+    Ok(decode_at(path, is_raw, Demosaicing::HalfSize)?.downscale(FULL_EDGE))
+}
+
+fn decode_at(path: &str, is_raw: bool, demosaic: Demosaicing) -> Result<SceneImage, String> {
     let data = Arc::new(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?);
     let scene = if is_raw {
-        raw::decode(data, Demosaicing::HalfSize).map_err(|e| e.to_string())?
+        raw::decode(data, demosaic).map_err(|e| e.to_string())?
     } else {
         let rgb = image::load_from_memory(&data)
             .map_err(|e| e.to_string())?
             .to_rgb8();
         SceneImage::from_srgb8(rgb.width() as usize, rgb.height() as usize, rgb.as_raw(), 1)
     };
-    Ok(scene.downscale(FULL_EDGE))
+    Ok(scene)
 }
 
 fn oriented_size(scene: &SceneImage, orientation: Option<u16>) -> (u32, u32) {
@@ -121,8 +147,56 @@ impl AppState {
         Ok(scenes)
     }
 
+    /// The photo decoded at full resolution (decoding replaces the previous one).
+    pub(crate) async fn full_scene(
+        self: &Arc<Self>,
+        id: PhotoId,
+    ) -> Result<Arc<FullScene>, String> {
+        if let Some(f) = self.scene_cache.get_full(id) {
+            return Ok(f);
+        }
+        let _guard = self.scene_cache.full_loading.lock().await;
+        if let Some(f) = self.scene_cache.get_full(id) {
+            return Ok(f);
+        }
+        // Free the previous one before decoding the next (they're hundreds of MB).
+        *self
+            .scene_cache
+            .full
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        let detail = self.read(move |c| c.photo(id)).await?;
+        let path = detail
+            .files
+            .iter()
+            .find(|f| !f.missing)
+            .map(|f| f.path.clone())
+            .ok_or_else(|| format!("photo {id}: every copy is missing"))?;
+        let is_raw = detail.summary.kind.is_raw();
+        let orientation = detail.metadata.orientation;
+        let started = std::time::Instant::now();
+        let scene =
+            tokio::task::spawn_blocking(move || decode_at(&path, is_raw, Demosaicing::Full))
+                .await
+                .map_err(|e| e.to_string())??;
+        tracing::debug!(
+            "full-resolution decode of photo {id}: {}×{} in {:?}",
+            scene.width,
+            scene.height,
+            started.elapsed()
+        );
+        let full = Arc::new(FullScene { scene, orientation });
+        *self
+            .scene_cache
+            .full
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((id, full.clone()));
+        Ok(full)
+    }
+
     pub(crate) async fn get_develop(self: &Arc<Self>, id: PhotoId) -> Result<Response, String> {
         let settings = self.read(move |c| c.develop_settings(id)).await?;
+        let summary = self.read(move |c| c.photo(id)).await?.summary;
         let scenes = self.scenes(id).await?;
         let color = &scenes.full.color;
         let (as_shot_kelvin, as_shot_tint) =
@@ -135,6 +209,8 @@ impl AppState {
             as_shot_tint,
             width,
             height,
+            full_width: summary.width.unwrap_or(width),
+            full_height: summary.height.unwrap_or(height),
         }))
     }
 
@@ -144,13 +220,106 @@ impl AppState {
         settings: DevelopSettings,
         label: Option<String>,
     ) -> Result<Response, String> {
+        self.develop_edit(ids, move |c, ids| {
+            c.set_develop(ids, &settings, label.as_deref())
+        })
+        .await
+    }
+
+    pub(crate) async fn apply_develop(
+        self: &Arc<Self>,
+        ids: Vec<PhotoId>,
+        settings: DevelopSettings,
+        groups: SettingGroups,
+        label: Option<String>,
+    ) -> Result<Response, String> {
+        self.develop_edit(ids, move |c, ids| {
+            c.apply_develop(ids, &settings, groups, label.as_deref())
+        })
+        .await
+    }
+
+    /// Run an edit that reports which photos changed; regenerate only their previews.
+    async fn develop_edit<F>(self: &Arc<Self>, ids: Vec<PhotoId>, f: F) -> Result<Response, String>
+    where
+        F: FnOnce(
+                &mut safelight_catalog::Catalog,
+                &[PhotoId],
+            ) -> safelight_catalog::Result<Vec<PhotoId>>
+            + Send
+            + 'static,
+    {
+        let changed = Arc::new(Mutex::new(Vec::new()));
+        let out = changed.clone();
         let response = self
-            .edit(ids.clone(), false, move |c, ids| {
-                c.set_develop(ids, &settings, label.as_deref())
+            .edit(ids, false, move |c, ids| {
+                let ids = f(c, ids)?;
+                let n = ids.len() as u64;
+                *out.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+                Ok(n)
             })
             .await?;
-        // Regenerate previews off the request path; clients get the new revisions as
-        // PhotosChanged when done.
+        let changed = std::mem::take(&mut *changed.lock().unwrap_or_else(PoisonError::into_inner));
+        if !changed.is_empty() {
+            self.rebuild_previews_after_edit(changed);
+        }
+        Ok(response)
+    }
+
+    pub(crate) async fn history(self: &Arc<Self>, id: PhotoId) -> Result<Response, String> {
+        let (entries, snapshots) = self
+            .read(move |c| Ok((c.develop_history(id, HISTORY_LIMIT)?, c.snapshots(id)?)))
+            .await?;
+        Ok(Response::History {
+            id,
+            entries: entries
+                .into_iter()
+                .map(|h| HistoryItem {
+                    id: h.id,
+                    label: h.label,
+                    created_at: h.created_at,
+                    settings: h.settings,
+                })
+                .collect(),
+            snapshots: snapshots
+                .into_iter()
+                .map(|s| SnapshotInfo {
+                    id: s.id,
+                    name: s.name,
+                    created_at: s.created_at,
+                    settings: s.settings,
+                })
+                .collect(),
+        })
+    }
+
+    async fn preset_list(self: &Arc<Self>) -> Result<Vec<PresetInfo>, String> {
+        let presets = self.read(|c| c.presets()).await?;
+        Ok(presets
+            .into_iter()
+            .map(|p| PresetInfo {
+                id: p.id,
+                name: p.name,
+                settings: p.settings,
+                groups: p.groups,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn presets(self: &Arc<Self>) -> Result<Response, String> {
+        Ok(Response::Presets(self.preset_list().await?))
+    }
+
+    /// After a preset change: answer with the list and tell every client.
+    pub(crate) async fn presets_changed(self: &Arc<Self>) -> Result<Response, String> {
+        let list = self.preset_list().await?;
+        self.emit(Event::PresetsChanged(list.clone()));
+        Ok(Response::Presets(list))
+    }
+
+    /// Regenerate previews off the request path; clients get the new revisions as
+    /// `PhotosChanged` when done.
+    fn rebuild_previews_after_edit(self: &Arc<Self>, ids: Vec<PhotoId>) {
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
             let result =
@@ -167,7 +336,6 @@ impl AppState {
                 Err(e) => tracing::error!("preview rebuild after edit failed: {e}"),
             }
         });
-        Ok(response)
     }
 }
 
@@ -194,6 +362,9 @@ pub async fn render(
             Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
         },
     };
+    if let Some(region) = query.get("region") {
+        return render_region(&state, id, region, settings).await;
+    }
     let scenes = match state.scenes(id).await {
         Ok(s) => s,
         Err(e) if e.contains("not found") => return (StatusCode::NOT_FOUND, e).into_response(),
@@ -229,6 +400,81 @@ pub async fn render(
         )
             .into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Largest region rendered at 100% (pixels): a 6K display's worth.
+const MAX_REGION_PIXELS: usize = 6144 * 3456;
+
+fn parse_region(s: &str) -> Option<(f64, f64, f64, f64)> {
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let [x, y, w, h] = v[..] else { return None };
+    let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+    (ok(x) && ok(y) && ok(w) && ok(h) && w > 0.0 && h > 0.0).then_some((x, y, w, h))
+}
+
+/// `GET /render/{id}?s=...&region=x,y,w,h`: part of the photo at full resolution
+/// (fractions of the displayed image), for 100% zoom.
+async fn render_region(
+    state: &Arc<AppState>,
+    id: PhotoId,
+    region: &str,
+    settings: DevelopSettings,
+) -> HttpResponse {
+    let Some((x, y, w, h)) = parse_region(region) else {
+        return (StatusCode::BAD_REQUEST, "bad region").into_response();
+    };
+    let full = match state.full_scene(id).await {
+        Ok(f) => f,
+        Err(e) if e.contains("not found") => return (StatusCode::NOT_FOUND, e).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let jpeg = tokio::task::spawn_blocking(move || {
+        let scene = &full.scene;
+        let orientation = full.orientation.unwrap_or(1);
+        let (dw, dh) = if (5..=8).contains(&orientation) {
+            (scene.height, scene.width)
+        } else {
+            (scene.width, scene.height)
+        };
+        // Pixel rectangle in the displayed image, clamped.
+        let px = |f: f64, n: usize| ((f * n as f64).round() as usize).min(n);
+        let (rx, ry) = (px(x, dw).min(dw - 1), px(y, dh).min(dh - 1));
+        let (rw, rh) = (px(w, dw).clamp(1, dw - rx), px(h, dh).clamp(1, dh - ry));
+        if rw * rh > MAX_REGION_PIXELS {
+            return Err("region too large".to_owned());
+        }
+        let source = safelight_pipeline::proxy::display_rect_to_source(
+            (rx, ry, rw, rh),
+            scene.width,
+            scene.height,
+            orientation,
+        );
+        let rgb = render_srgb8(&scene.crop(source), &settings);
+        let img =
+            safelight_decode::apply_orientation(DynamicImage::ImageRgb8(rgb), full.orientation);
+        let mut out = Vec::with_capacity(1 << 20);
+        JpegEncoder::new_with_quality(&mut out, 90)
+            .encode_image(&img.to_rgb8())
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    })
+    .await;
+    match jpeg {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) if e.contains("too large") => (StatusCode::BAD_REQUEST, e).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

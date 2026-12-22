@@ -57,6 +57,25 @@ impl SceneImage {
     }
 }
 
+impl SceneImage {
+    /// The `(x, y, w, h)` rectangle (clamped to the image).
+    pub fn crop(&self, rect: (usize, usize, usize, usize)) -> SceneImage {
+        let (x, y) = (rect.0.min(self.width), rect.1.min(self.height));
+        let (w, h) = (rect.2.min(self.width - x), rect.3.min(self.height - y));
+        let pixels = (y..y + h)
+            .flat_map(|row| &self.pixels[row * self.width + x..row * self.width + x + w])
+            .copied()
+            .collect();
+        SceneImage {
+            width: w,
+            height: h,
+            pixels,
+            color: self.color.clone(),
+            orientation: self.orientation,
+        }
+    }
+}
+
 /// Resample each row from `src_w` to `dst_w` pixels by exact area averaging (dst ≤ src).
 fn area_resample_rows(src: &[[f32; 3]], src_w: usize, rows: usize, dst_w: usize) -> Vec<[f32; 3]> {
     let ratio = src_w as f64 / dst_w as f64;
@@ -206,6 +225,73 @@ impl Default for DevelopSettings {
 impl DevelopSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Groups of settings, for applying part of an edit (presets, sync): e.g. a look
+/// without the white balance and exposure that belong to the photo it was made on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingGroups {
+    pub white_balance: bool,
+    pub exposure: bool,
+    /// Contrast, highlights, shadows, whites, blacks.
+    pub tone: bool,
+    /// Vibrance, saturation.
+    pub presence: bool,
+    pub highlight_mode: bool,
+}
+
+impl Default for SettingGroups {
+    /// Everything except white balance and exposure: what a "look" usually means.
+    fn default() -> Self {
+        Self {
+            white_balance: false,
+            exposure: false,
+            tone: true,
+            presence: true,
+            highlight_mode: true,
+        }
+    }
+}
+
+impl SettingGroups {
+    pub const ALL: SettingGroups = SettingGroups {
+        white_balance: true,
+        exposure: true,
+        tone: true,
+        presence: true,
+        highlight_mode: true,
+    };
+
+    pub fn is_empty(&self) -> bool {
+        !(self.white_balance || self.exposure || self.tone || self.presence || self.highlight_mode)
+    }
+
+    /// `onto` with this selection of groups taken from `from`.
+    pub fn apply(&self, from: &DevelopSettings, onto: &DevelopSettings) -> DevelopSettings {
+        let mut out = onto.clone();
+        if self.white_balance {
+            out.white_balance = from.white_balance;
+        }
+        if self.exposure {
+            out.exposure = from.exposure;
+        }
+        if self.tone {
+            out.contrast = from.contrast;
+            out.highlights = from.highlights;
+            out.shadows = from.shadows;
+            out.whites = from.whites;
+            out.blacks = from.blacks;
+        }
+        if self.presence {
+            out.vibrance = from.vibrance;
+            out.saturation = from.saturation;
+        }
+        if self.highlight_mode {
+            out.highlight_mode = from.highlight_mode;
+        }
+        out
     }
 }
 
@@ -897,6 +983,47 @@ mod tests {
             blown.iter().all(|v| (v - 4.6 / 3.0).abs() < 1e-5),
             "fully blown → neutral at mean: {blown:?}"
         );
+    }
+
+    #[test]
+    fn setting_groups_merge_only_what_they_name() {
+        let look = DevelopSettings {
+            white_balance: WhiteBalance::Temperature {
+                kelvin: 3200.0,
+                tint: 5.0,
+            },
+            exposure: 1.5,
+            contrast: 40.0,
+            blacks: -20.0,
+            vibrance: 30.0,
+            highlight_mode: Highlights::Clip,
+            ..Default::default()
+        };
+        let photo = DevelopSettings {
+            exposure: -0.3,
+            shadows: 25.0,
+            ..Default::default()
+        };
+        let merged = SettingGroups::default().apply(&look, &photo);
+        assert_eq!(
+            merged.white_balance,
+            WhiteBalance::AsShot,
+            "kept the photo's WB"
+        );
+        assert_eq!(merged.exposure, -0.3, "kept the photo's exposure");
+        assert_eq!((merged.contrast, merged.blacks), (40.0, -20.0));
+        assert_eq!(merged.shadows, 0.0, "tone is applied as a whole group");
+        assert_eq!(merged.vibrance, 30.0);
+        assert_eq!(merged.highlight_mode, Highlights::Clip);
+        assert_eq!(SettingGroups::ALL.apply(&look, &photo), look);
+        let none = SettingGroups {
+            tone: false,
+            presence: false,
+            highlight_mode: false,
+            ..Default::default()
+        };
+        assert!(none.is_empty());
+        assert_eq!(none.apply(&look, &photo), photo);
     }
 
     #[test]

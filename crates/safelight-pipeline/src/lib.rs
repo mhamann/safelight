@@ -8,6 +8,7 @@
 
 pub mod color;
 pub mod develop;
+pub mod histogram;
 pub mod icc;
 pub mod proxy;
 #[cfg(feature = "raw")]
@@ -15,6 +16,6 @@ pub mod raw;
 pub mod wb;
 
 pub use develop::{
-    CameraColor, DevelopSettings, Highlights, RenderPlan, SceneImage, WhiteBalance, plan,
-    render_srgb8, render_srgb16,
+    CameraColor, DevelopSettings, Highlights, RenderPlan, SceneImage, SettingGroups, WhiteBalance,
+    plan, render_srgb8, render_srgb16,
 };

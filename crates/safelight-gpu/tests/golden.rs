@@ -8,6 +8,7 @@
 
 use safelight_gpu::Renderer;
 use safelight_pipeline::develop::{CameraColor, Highlights, SceneImage, WhiteBalance};
+use safelight_pipeline::histogram::Histogram;
 use safelight_pipeline::{DevelopSettings, plan, proxy, render_srgb8};
 
 struct Gpu {
@@ -120,6 +121,31 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
                 &gpu_rgb[i * 3..i * 3 + 3]
             );
         }
+        // The histogram (computed separately, by a compute shader) agrees too.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let out = slot.clone();
+        assert!(
+            renderer.request_histogram(&gpu.device, &gpu.queue, move |h| {
+                *out.lock().unwrap() = Some(h);
+            })
+        );
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("GPU finished");
+        let gpu_hist = slot.lock().unwrap().take().flatten().expect("histogram");
+        let cpu_hist = Histogram::from_pixels(
+            cpu.as_raw(),
+            info.width as usize,
+            info.height as usize,
+            3,
+            safelight_gpu::HISTOGRAM_STRIDE as usize,
+        );
+        assert_eq!(gpu_hist.total(), cpu_hist.total(), "{name} / {case}");
+        let distance = gpu_hist.distance(&cpu_hist);
+        assert!(
+            distance < 1e-3,
+            "{name} / {case}: histograms differ ({distance})"
+        );
         worst_overall = worst_overall.max(worst);
     }
     worst_overall

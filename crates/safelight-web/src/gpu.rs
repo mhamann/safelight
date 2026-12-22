@@ -11,6 +11,7 @@ use std::rc::Rc;
 use safelight_core::PhotoId;
 use safelight_gpu::{Renderer, wgpu};
 use safelight_pipeline::DevelopSettings;
+use safelight_pipeline::histogram::Histogram;
 use safelight_pipeline::proxy::{self, ProxyInfo};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -97,6 +98,182 @@ pub struct Decoded {
 pub fn decode(id: PhotoId, bytes: &[u8]) -> Result<Decoded, String> {
     let (info, rgba_f16) = proxy::decode_rgba_f16(bytes).map_err(|e| e.to_string())?;
     Ok(Decoded { id, info, rgba_f16 })
+}
+
+/// Download and decode a photo's proxy: in the proxy worker when it's available (no
+/// main-thread pause, and the decode's scratch memory stays out of the app's heap),
+/// otherwise right here.
+pub async fn load_proxy(id: PhotoId) -> Result<Decoded, String> {
+    if let Some(rx) = worker::request(id) {
+        match rx.await {
+            Ok(result) => return result,
+            Err(_) => web_sys::console::warn_1(&"proxy worker went away; decoding here".into()),
+        }
+    }
+    let bytes = fetch_proxy(id).await?;
+    decode(id, &bytes)
+}
+
+/// The proxy worker (`src/bin/proxy_worker.rs`, built by trunk as `proxy-worker`).
+mod worker {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use futures_channel::oneshot;
+    use js_sys::{Float32Array, Object, Reflect, Uint8Array};
+    use safelight_core::PhotoId;
+    use safelight_pipeline::develop::CameraColor;
+    use safelight_pipeline::proxy::ProxyInfo;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::*;
+
+    use super::Decoded;
+
+    const SCRIPT: &str = "/proxy-worker_loader.js";
+    type Reply = oneshot::Sender<Result<Decoded, String>>;
+
+    struct State {
+        worker: web_sys::Worker,
+        ready: bool,
+        queued: Vec<JsValue>,
+        pending: HashMap<u32, (PhotoId, Reply)>,
+        next: u32,
+    }
+
+    enum Slot {
+        Untried,
+        Running(Rc<RefCell<State>>),
+        Broken,
+    }
+
+    thread_local! {
+        static WORKER: RefCell<Slot> = const { RefCell::new(Slot::Untried) };
+    }
+
+    fn get(key: &str, obj: &JsValue) -> JsValue {
+        Reflect::get(obj, &key.into()).unwrap_or(JsValue::UNDEFINED)
+    }
+
+    fn parse(id: PhotoId, data: &JsValue) -> Result<Decoded, String> {
+        if let Some(e) = get("error", data).as_string() {
+            return Err(e);
+        }
+        let num = |k| {
+            get(k, data)
+                .as_f64()
+                .ok_or_else(|| format!("proxy worker: no {k}"))
+        };
+        let c = Float32Array::new(&get("color", data)).to_vec();
+        if c.len() != 13 {
+            return Err("proxy worker: bad color".into());
+        }
+        let info = ProxyInfo {
+            width: num("width")? as u32,
+            height: num("height")? as u32,
+            color: CameraColor {
+                xyz_to_cam: [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]],
+                as_shot: [c[9], c[10], c[11]],
+                baseline_exposure: c[12],
+                display_referred: get("displayReferred", data).as_bool().unwrap_or(false),
+            },
+        };
+        Ok(Decoded {
+            id,
+            info,
+            rgba_f16: Uint8Array::new(&get("rgba", data)).to_vec(),
+        })
+    }
+
+    /// Give up on the worker: fail what's in flight (callers fall back) and stop using it.
+    fn break_worker(reason: &str) {
+        web_sys::console::warn_1(&format!("proxy worker unavailable: {reason}").into());
+        let old = WORKER.with(|w| std::mem::replace(&mut *w.borrow_mut(), Slot::Broken));
+        if let Slot::Running(state) = old {
+            let mut s = state.borrow_mut();
+            s.worker.terminate();
+            for (_, (_, reply)) in s.pending.drain() {
+                drop(reply); // receiver sees Canceled → decodes on the main thread
+            }
+        }
+    }
+
+    fn start() -> Option<Rc<RefCell<State>>> {
+        let options = web_sys::WorkerOptions::new();
+        let worker = web_sys::Worker::new_with_options(SCRIPT, &options).ok()?;
+        let state = Rc::new(RefCell::new(State {
+            worker: worker.clone(),
+            ready: false,
+            queued: Vec::new(),
+            pending: HashMap::new(),
+            next: 0,
+        }));
+        let weak = Rc::downgrade(&state);
+        let on_message =
+            Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+                let Some(state) = weak.upgrade() else { return };
+                let data = ev.data();
+                if data.as_string().as_deref() == Some("ready") {
+                    let (worker, queued) = {
+                        let mut s = state.borrow_mut();
+                        s.ready = true;
+                        (s.worker.clone(), std::mem::take(&mut s.queued))
+                    };
+                    for msg in queued {
+                        let _ = worker.post_message(&msg);
+                    }
+                    return;
+                }
+                let Some(req) = get("req", &data).as_f64() else {
+                    return;
+                };
+                let entry = state.borrow_mut().pending.remove(&(req as u32));
+                if let Some((id, reply)) = entry {
+                    let _ = reply.send(parse(id, &data));
+                }
+            });
+        let on_error = Closure::<dyn FnMut(JsValue)>::new(move |_| break_worker("failed to load"));
+        worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        on_message.forget();
+        on_error.forget();
+        Some(state)
+    }
+
+    /// Ask the worker for a photo's proxy; `None` if there's no usable worker.
+    pub fn request(id: PhotoId) -> Option<oneshot::Receiver<Result<Decoded, String>>> {
+        let state = WORKER.with(|w| {
+            let mut slot = w.borrow_mut();
+            match &*slot {
+                Slot::Running(s) => Some(s.clone()),
+                Slot::Broken => None,
+                Slot::Untried => match start() {
+                    Some(s) => {
+                        *slot = Slot::Running(s.clone());
+                        Some(s)
+                    }
+                    None => {
+                        *slot = Slot::Broken;
+                        None
+                    }
+                },
+            }
+        })?;
+        let (tx, rx) = oneshot::channel();
+        let mut s = state.borrow_mut();
+        let req = s.next;
+        s.next = s.next.wrapping_add(1);
+        s.pending.insert(req, (id, tx));
+        let msg = Object::new();
+        let _ = Reflect::set(&msg, &"req".into(), &req.into());
+        let _ = Reflect::set(&msg, &"id".into(), &(id as f64).into());
+        if s.ready {
+            let _ = s.worker.post_message(&msg);
+        } else {
+            s.queued.push(msg.into());
+        }
+        Some(rx)
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -188,6 +365,20 @@ impl CanvasRenderer {
             &proxy.rgba_f16,
         );
         self.loaded = Some((proxy.id, proxy.info));
+    }
+
+    /// Histogram of the last draw, computed on the GPU; see
+    /// [`Renderer::request_histogram`]. False if one is already in flight.
+    #[cfg(target_arch = "wasm32")]
+    pub fn request_histogram(&self, done: impl FnOnce(Option<Histogram>) + 'static) -> bool {
+        self.renderer
+            .request_histogram(&self.shared.device, &self.shared.queue, done)
+    }
+
+    /// Native builds (tests, clippy) never have a canvas renderer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_histogram(&self, _done: impl FnOnce(Option<Histogram>) + 'static) -> bool {
+        false
     }
 
     /// Render `settings` to the canvas.

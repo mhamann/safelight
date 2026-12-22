@@ -173,3 +173,205 @@ async fn edit_render_and_save() {
     };
     assert_eq!(info.settings, brighter);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_snapshots_presets_and_sync() {
+    use safelight_protocol::SettingGroups;
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("Pictures");
+    write_jpeg(&lib.join("a.jpg"), 30);
+    write_jpeg(&lib.join("b.jpg"), 60);
+    let catalog = tmp.path().join("catalog.sqlite");
+    safelight_catalog::Catalog::open(&catalog)
+        .unwrap()
+        .scan(&lib, &Default::default(), &mut |_| {})
+        .unwrap();
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &token).await;
+    let mut other = connect(addr, &token).await;
+
+    send(
+        &mut ws,
+        1,
+        Request::Grid {
+            filter: Default::default(),
+        },
+    )
+    .await;
+    let Response::Grid { items } = response(&mut ws, 1).await else {
+        panic!()
+    };
+    let ids: Vec<_> = items.iter().map(|i| i.id).collect();
+
+    let edit = DevelopSettings {
+        exposure: 0.5,
+        contrast: 30.0,
+        ..Default::default()
+    };
+    send(
+        &mut ws,
+        2,
+        Request::SetDevelop {
+            ids: vec![ids[0]],
+            settings: edit.clone(),
+            label: Some("Contrast".into()),
+        },
+    )
+    .await;
+    response(&mut ws, 2).await;
+
+    // Snapshot, then history shows the edit and the snapshot.
+    send(
+        &mut ws,
+        3,
+        Request::SaveSnapshot {
+            id: ids[0],
+            name: "Base".into(),
+            settings: edit.clone(),
+        },
+    )
+    .await;
+    let Response::History {
+        id,
+        entries,
+        snapshots,
+    } = response(&mut ws, 3).await
+    else {
+        panic!()
+    };
+    assert_eq!(id, ids[0]);
+    assert_eq!(entries[0].label.as_deref(), Some("Contrast"));
+    assert_eq!(entries[0].settings, edit);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].settings, edit);
+
+    // Presets: saved, broadcast to other clients, listed.
+    send(
+        &mut ws,
+        4,
+        Request::SavePreset {
+            name: "Contrasty".into(),
+            settings: edit.clone(),
+            groups: SettingGroups::default(),
+        },
+    )
+    .await;
+    let Response::Presets(presets) = response(&mut ws, 4).await else {
+        panic!()
+    };
+    assert_eq!(presets.len(), 1);
+    let Event::PresetsChanged(seen) =
+        event(&mut other, |e| matches!(e, Event::PresetsChanged(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(seen, presets);
+
+    // Sync the look (not exposure) to the second photo.
+    send(
+        &mut ws,
+        5,
+        Request::ApplyDevelop {
+            ids: vec![ids[1]],
+            settings: edit.clone(),
+            groups: presets[0].groups,
+            label: Some("Preset: Contrasty".into()),
+        },
+    )
+    .await;
+    assert_eq!(response(&mut ws, 5).await, Response::Changed { count: 1 });
+    send(&mut ws, 6, Request::GetDevelop { id: ids[1] }).await;
+    let Response::Develop(info) = response(&mut ws, 6).await else {
+        panic!()
+    };
+    assert_eq!(
+        (info.settings.contrast, info.settings.exposure),
+        (30.0, 0.0)
+    );
+
+    send(
+        &mut ws,
+        7,
+        Request::DeleteSnapshot {
+            snapshot: snapshots[0].id,
+        },
+    )
+    .await;
+    let Response::History { snapshots, .. } = response(&mut ws, 7).await else {
+        panic!()
+    };
+    assert!(snapshots.is_empty());
+    send(
+        &mut ws,
+        8,
+        Request::DeletePreset {
+            preset: presets[0].id,
+        },
+    )
+    .await;
+    assert_eq!(response(&mut ws, 8).await, Response::Presets(vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn regions_render_at_full_resolution() {
+    use safelight_protocol::region_url;
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("Pictures");
+    // 96×64, green = x, blue = y (see write_jpeg).
+    write_jpeg(&lib.join("a.jpg"), 0);
+    let catalog = tmp.path().join("catalog.sqlite");
+    safelight_catalog::Catalog::open(&catalog)
+        .unwrap()
+        .scan(&lib, &Default::default(), &mut |_| {})
+        .unwrap();
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let cookie = cookie(&token);
+    let mut ws = connect(addr, &token).await;
+    send(
+        &mut ws,
+        1,
+        Request::Grid {
+            filter: Default::default(),
+        },
+    )
+    .await;
+    let Response::Grid { items } = response(&mut ws, 1).await else {
+        panic!()
+    };
+    let id = items[0].id;
+    send(&mut ws, 2, Request::GetDevelop { id }).await;
+    let Response::Develop(info) = response(&mut ws, 2).await else {
+        panic!()
+    };
+    assert_eq!((info.full_width, info.full_height), (96, 64));
+
+    let settings = DevelopSettings::default();
+    let (status, jpeg) = get_bytes(
+        addr,
+        &region_url(id, (0.5, 0.25, 0.25, 0.5), &settings),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let img = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+    assert_eq!(
+        img.dimensions(),
+        (24, 32),
+        "1:1 pixels of the requested quarter"
+    );
+    // Top-left of the crop is source pixel (48, 16), so (2, 2) is (50, 18).
+    let p = img.get_pixel(2, 2).0;
+    assert!(
+        (p[1] as i32 - 50).abs() <= 6 && (p[2] as i32 - 18).abs() <= 6,
+        "{p:?}"
+    );
+
+    for bad in ["1,2", "0,0,0,0.5", "0,0,2,1", "x,0,1,1"] {
+        let path = format!("/render/{id}?region={bad}");
+        assert_eq!(get_bytes(addr, &path, &cookie).await.0, 400, "{bad}");
+    }
+}

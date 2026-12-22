@@ -71,11 +71,10 @@ pub struct AppState {
     pub(crate) proxies: proxy::ProxyCache,
 }
 
-/// Where editing proxies are cached: next to the catalog, like previews.
+/// Where editing proxies are cached: next to the catalog, like previews
+/// (`catalog.sqlite` → `catalog.proxies/`).
 pub fn proxies_dir(catalog: &Path) -> PathBuf {
-    let mut name = catalog.as_os_str().to_owned();
-    name.push(".proxies");
-    PathBuf::from(name)
+    catalog.with_extension("proxies")
 }
 
 type CatResult<T> = safelight_catalog::Result<T>;
@@ -394,6 +393,38 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
             settings,
             label,
         } => state.set_develop(ids, settings, label).await,
+        Request::ApplyDevelop {
+            ids,
+            settings,
+            groups,
+            label,
+        } => state.apply_develop(ids, settings, groups, label).await,
+        Request::GetHistory { id } => state.history(id).await,
+        Request::SaveSnapshot { id, name, settings } => {
+            state
+                .write(move |c| c.save_snapshot(id, &name, &settings))
+                .await?;
+            state.history(id).await
+        }
+        Request::DeleteSnapshot { snapshot } => {
+            let id = state.write(move |c| c.delete_snapshot(snapshot)).await?;
+            state.history(id).await
+        }
+        Request::Presets => state.presets().await,
+        Request::SavePreset {
+            name,
+            settings,
+            groups,
+        } => {
+            state
+                .write(move |c| c.save_preset(&name, &settings, groups))
+                .await?;
+            state.presets_changed().await
+        }
+        Request::DeletePreset { preset } => {
+            state.write(move |c| c.delete_preset(preset)).await?;
+            state.presets_changed().await
+        }
     }
 }
 
