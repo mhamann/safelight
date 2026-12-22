@@ -384,6 +384,30 @@ Lightroom preset (`.xmp`) import.
       (DCP profiles, Slice E, close most of that gap). Crops aren't mapped yet (none
       in the test catalog to verify Lightroom's crop coordinates against).
 
+### Slice E: camera profiles (DCP) ✅
+
+- [x] `pipeline::dcp`: reads DNG camera profiles, from `.dcp` files or embedded in
+      DNGs (TIFF IFD0 tags): dual-illuminant forward matrices, hue/sat maps, look
+      table. Matrices and maps are interpolated in mireds by the white balance's
+      temperature. Hue/sat/look tables follow the DNG SDK's `RefBaselineHueSatMap`
+      (HSV in linear ProPhoto, trilinear), except that values above 1 keep their scale
+      instead of clipping.
+- [x] `raw::decode` attaches the camera's profile: the DNG's embedded one (Adobe
+      Standard in every sample), else Adobe's installed DCP for the model (Adobe's
+      Camera Raw folder or `SAFELIGHT_DCP_DIR`; cached per model; Canon US names
+      aliased: Rebel T5i → 700D). Safelight doesn't ship Adobe's profiles.
+- [x] `DevelopSettings.profile`: Safelight (default, unchanged) or Camera ("Adobe
+      Standard" in the Profile menu, disabled when there's none). Camera color drops
+      Safelight's extra base saturation; Safelight's tone curve applies to both (the
+      Adobe default curve isn't in the profile). Travels with the presence group.
+      Lightroom imports pick Camera, and report profiles other than Adobe Standard.
+- [x] GPU: tables as `rgba32float` textures (re-uploaded per plan since the hue/sat map
+      depends on white balance), the same HSV math in WGSL. The browser fetches
+      `/profile/{id}` (postcard) with the proxy, and zoom tiles reuse it. Golden
+      tests within 1 level on all 11 sample raws (DNG embedded and CR3 via installed
+      DCP) and a synthetic profile with a 3D look table. GPU vs server in the browser:
+      mean 0.9 levels. Protocol v9.
+
 ## Stage 6: Advanced
 
 - Brush/gradient masks, AI subject/sky masks (ONNX via `ort`), HDR merge, panorama, AI denoise.

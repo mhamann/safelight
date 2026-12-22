@@ -90,7 +90,9 @@ fn render_gpu(
 /// Compare GPU and CPU for every settings case; returns the worst difference.
 fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSettings)]) -> u8 {
     let bytes = proxy::encode(scene, 1).expect("encode proxy");
-    let (info, rgba) = proxy::decode_rgba_f16(&bytes).expect("decode proxy");
+    let (mut info, rgba) = proxy::decode_rgba_f16(&bytes).expect("decode proxy");
+    // Proxies don't carry the profile (the browser fetches it separately).
+    info.color.profile = scene.color.profile.clone();
     let reference_scene = proxy::scene_from_rgba_f16(&info, &rgba);
     let mut renderer = Renderer::new(&gpu.device, TARGET);
     let guide = safelight_pipeline::ToneGuide::compute(&reference_scene);
@@ -265,6 +267,27 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             },
         ),
         (
+            "camera profile",
+            DevelopSettings {
+                profile: safelight_pipeline::ProfileChoice::Camera,
+                ..d()
+            },
+        ),
+        (
+            "camera profile, tungsten, local",
+            DevelopSettings {
+                profile: safelight_pipeline::ProfileChoice::Camera,
+                white_balance: WhiteBalance::Temperature {
+                    kelvin: 3100.0,
+                    tint: 10.0,
+                },
+                exposure: 0.8,
+                highlights: -60.0,
+                vibrance: 40.0,
+                ..d()
+            },
+        ),
+        (
             "vibrance",
             DevelopSettings {
                 vibrance: 100.0,
@@ -338,6 +361,38 @@ fn raw_color() -> CameraColor {
         as_shot: [2.1, 1.0, 1.5],
         baseline_exposure: 0.25,
         display_referred: false,
+        profile: Some(std::sync::Arc::new(synthetic_profile())),
+    }
+}
+
+/// A made-up profile with tables that do something everywhere (including a 3D look
+/// table, to cover value interpolation).
+fn synthetic_profile() -> safelight_pipeline::dcp::Profile {
+    use safelight_pipeline::dcp::{HsvTable, Profile};
+    let table = |h: usize, s: usize, v: usize, k: f32| HsvTable {
+        hue_divisions: h,
+        sat_divisions: s,
+        val_divisions: v,
+        data: (0..h * s * v)
+            .map(|i| {
+                let t = i as f32 * k;
+                [
+                    12.0 * t.sin(),
+                    1.0 + 0.2 * (t * 0.7).cos(),
+                    1.0 + 0.1 * (t * 0.3).sin(),
+                ]
+            })
+            .collect(),
+    };
+    Profile {
+        name: "Synthetic".into(),
+        temperature1: 2856.0,
+        temperature2: 6504.0,
+        forward1: Some([[0.80, 0.10, 0.06], [0.30, 0.75, -0.05], [0.02, -0.15, 0.95]]),
+        forward2: Some([[0.70, 0.20, 0.06], [0.25, 0.80, -0.05], [0.00, -0.10, 0.92]]),
+        hue_sat1: Some(table(90, 30, 1, 0.37)),
+        hue_sat2: Some(table(90, 30, 1, 0.21)),
+        look: Some(table(36, 8, 16, 0.11)),
     }
 }
 

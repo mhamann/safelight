@@ -194,13 +194,16 @@ pub fn ZoomView(
             if !current() {
                 return;
             }
-            let guide = main
+            let whole = main
                 .try_get_value()
                 .flatten()
-                .filter(|m| m.borrow().photo() == Some(id))
-                .and_then(|m| m.borrow().guide().cloned());
+                .filter(|m| m.borrow().photo() == Some(id));
+            let guide = whole.as_ref().and_then(|m| m.borrow().guide().cloned());
+            let profile = whole.as_ref().and_then(|m| m.borrow().profile());
             match (loaded, guide) {
-                (Ok(t), Some(guide)) => {
+                (Ok(mut t), Some(guide)) => {
+                    // The tile renders with the whole photo's profile too.
+                    t.info.color.profile = profile;
                     web_sys::console::log_1(
                         &format!(
                             "zoom tile {}×{} ready in {:.0} ms",

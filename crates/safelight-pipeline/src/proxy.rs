@@ -179,6 +179,7 @@ fn decode_with(bytes: &[u8], mut each: impl FnMut(usize, u32)) -> Result<ProxyIn
             as_shot,
             baseline_exposure,
             display_referred: display_referred != 0,
+            profile: None,
         },
     })
 }
@@ -384,6 +385,7 @@ mod tests {
                 as_shot: [2.1, 1.0, 1.5],
                 baseline_exposure: 0.25,
                 display_referred: false,
+                profile: None,
             },
             orientation: 1,
         }

@@ -245,6 +245,14 @@ pub fn map_develop(text: &str) -> Option<MappedDevelop> {
         s.exposure = num("Exposure").unwrap_or(0.0);
         unsupported.push("process version 2010 tone");
     }
+    // Lightroom always renders through a camera profile: use the camera's too. Adobe
+    // Standard is what Safelight finds (in DNGs or Adobe's install); others aren't.
+    if let Some(name) = string("CameraProfile") {
+        s.profile = safelight_pipeline::ProfileChoice::Camera;
+        if name != "Adobe Standard" {
+            unsupported.push("camera profile other than Adobe Standard");
+        }
+    }
     s.vibrance = num("Vibrance").unwrap_or(0.0);
     s.saturation = num("Saturation").unwrap_or(0.0);
 
@@ -436,6 +444,7 @@ Whites2012 = 6 }
             safelight_pipeline::CURRENT_PROCESS,
             "PV2012 highlights are local"
         );
+        assert_eq!(s.profile, safelight_pipeline::ProfileChoice::Camera);
         assert!(
             s.detail.is_identity(),
             "Lightroom's default sharpening isn't an edit"

@@ -30,9 +30,9 @@ use crate::histogram_view::HistogramView;
 use crate::state::App;
 use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
-use safelight_pipeline::CURRENT_PROCESS;
 use safelight_pipeline::Crop;
 use safelight_pipeline::histogram::Histogram;
+use safelight_pipeline::{CURRENT_PROCESS, ProfileChoice};
 use safelight_protocol::{PresetInfo, SettingGroups};
 
 const DRAG_WIDTH: u32 = 1280;
@@ -891,6 +891,29 @@ pub fn DevelopView(app: App) -> impl IntoView {
                             }>"Reset"</button>
                     </div>
                 </Show>
+                <div class="dev-profile" title="Safelight's color, or the camera's profile (Adobe Standard from the DNG, or Adobe's installed profile for the camera)">
+                    <span>"Profile"</span>
+                    <select on:change=move |ev| {
+                        let choice = if event_target_value(&ev) == "camera" {
+                            ProfileChoice::Camera
+                        } else {
+                            ProfileChoice::Safelight
+                        };
+                        last_label.set("Profile".into());
+                        settings.update(|s| s.profile = choice);
+                    }>
+                        <option value="safelight"
+                            selected=move || settings.with(|s| s.profile == ProfileChoice::Safelight)>
+                            "Safelight"
+                        </option>
+                        <option value="camera"
+                            disabled=move || info.with(|i| i.as_ref().is_none_or(|d| d.profile_name.is_none()))
+                            selected=move || settings.with(|s| s.profile == ProfileChoice::Camera)>
+                            {move || info.with(|i| i.as_ref().and_then(|d| d.profile_name.clone()))
+                                .unwrap_or_else(|| "Camera (none)".to_owned())}
+                        </option>
+                    </select>
+                </div>
                 <h3>"White balance"
                     <span class="mini-group">
                     <button class="mini" title="Estimate the light from the photo"

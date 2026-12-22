@@ -126,7 +126,18 @@ pub fn decode(id: PhotoId, bytes: &[u8]) -> Result<Decoded, String> {
 /// main-thread pause, and the decode's scratch memory stays out of the app's heap),
 /// otherwise right here.
 pub async fn load_proxy(id: PhotoId) -> Result<Decoded, String> {
-    load_url(id, format!("/proxy/{id}")).await
+    let mut decoded = load_url(id, format!("/proxy/{id}")).await?;
+    decoded.info.color.profile = fetch_profile(id).await;
+    Ok(decoded)
+}
+
+/// The photo's camera profile, if it has one (proxies don't carry it).
+async fn fetch_profile(id: PhotoId) -> Option<std::sync::Arc<safelight_pipeline::dcp::Profile>> {
+    let bytes = fetch_url(&format!("/profile/{id}")).await.ok()?;
+    safelight_protocol::decode::<Option<safelight_pipeline::dcp::Profile>>(&bytes)
+        .ok()
+        .flatten()
+        .map(std::sync::Arc::new)
 }
 
 /// A region of a photo at full resolution (fractions of the displayed photo), as a
@@ -212,6 +223,7 @@ mod worker {
                 as_shot: [c[9], c[10], c[11]],
                 baseline_exposure: c[12],
                 display_referred: get("displayReferred", data).as_bool().unwrap_or(false),
+                profile: None,
             },
         };
         let (gw, gh) = (num("guideWidth")? as usize, num("guideHeight")? as usize);
@@ -398,6 +410,13 @@ impl CanvasRenderer {
     /// zoom tile, about 0.4 for a 2560 px proxy of a 24 MP photo).
     pub fn set_detail_scale(&self, scale: f32) {
         self.detail_scale.set(scale);
+    }
+
+    /// The loaded photo's camera profile.
+    pub fn profile(&self) -> Option<std::sync::Arc<safelight_pipeline::dcp::Profile>> {
+        self.loaded
+            .as_ref()
+            .and_then(|l| l.info.color.profile.clone())
     }
 
     /// The loaded photo's tone guide.

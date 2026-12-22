@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -232,6 +232,8 @@ pub struct DevelopInfo {
     /// catalog, so it can be off by a few pixels from the decoded size).
     pub full_width: u32,
     pub full_height: u32,
+    /// The camera profile available for this photo (`ProfileChoice::Camera`), if any.
+    pub profile_name: Option<String>,
 }
 
 /// URL for a 100% (full-resolution) render of part of a photo: `region` is

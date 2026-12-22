@@ -27,14 +27,17 @@ use safelight_pipeline::local::{GuideMap, ToneGuide};
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 12 * 16;
+const UNIFORM_LEN: usize = 21 * 16;
+/// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
+const TABLE_W: u32 = 128;
+const TABLE_H: u32 = 512;
 /// The histogram samples every `HISTOGRAM_STRIDE`-th pixel in both directions (keep in
 /// sync with the shader).
 pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (12 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (21 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -66,7 +69,50 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     }
     v.extend_from_slice(&map.scale);
     v.extend_from_slice(&map.offset);
+    let rows = |v: &mut Vec<f32>, m: &safelight_pipeline::color::Mat3| {
+        for row in m {
+            v.extend_from_slice(row);
+            v.push(0.0);
+        }
+    };
+    let identity = safelight_pipeline::color::IDENTITY;
+    let profile = plan.profile.as_ref();
+    rows(&mut v, profile.map_or(&identity, |p| &p.cam_to_prophoto));
+    rows(&mut v, &plan.prophoto_to_working);
+    let dims = |t: Option<&safelight_pipeline::dcp::HsvTable>| match t.filter(|t| table_fits(t)) {
+        Some(t) => [
+            t.hue_divisions as f32,
+            t.sat_divisions as f32,
+            t.val_divisions as f32,
+            1.0,
+        ],
+        None => [0.0; 4],
+    };
+    v.extend_from_slice(&dims(profile.and_then(|p| p.hue_sat.as_deref())));
+    v.extend_from_slice(&dims(profile.and_then(|p| p.look.as_deref())));
+    v.extend_from_slice(&[if profile.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn table_fits(t: &safelight_pipeline::dcp::HsvTable) -> bool {
+    t.hue_divisions as u32 <= TABLE_W && (t.val_divisions * t.sat_divisions) as u32 <= TABLE_H
+}
+
+/// A profile table as RGBA float texels: (hue, val · sat_divisions + sat).
+fn table_bytes(t: &safelight_pipeline::dcp::HsvTable) -> Vec<u8> {
+    let (h, s, l) = (t.hue_divisions, t.sat_divisions, t.val_divisions);
+    let mut out = Vec::with_capacity(h * s * l * 16);
+    for v in 0..l {
+        for si in 0..s {
+            for hi in 0..h {
+                let e = t.data[(v * h + hi) * s + si];
+                for c in [e[0], e[1], e[2], 0.0] {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn lut_bytes(lut: &[f32]) -> Vec<u8> {
@@ -114,6 +160,8 @@ pub struct Renderer {
     detail_uniforms: wgpu::Buffer,
     intermediate: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     detail_on: std::cell::Cell<bool>,
+    hue_sat_table: wgpu::Texture,
+    look_table: wgpu::Texture,
 }
 
 /// The detail pass's uniform block (2 × vec4f), laid out as `struct Detail`.
@@ -167,6 +215,8 @@ impl Renderer {
                 texture_entry(1),
                 texture_entry(2),
                 texture_entry(4),
+                texture_entry(5),
+                texture_entry(6),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -318,7 +368,26 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let table = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: TABLE_W,
+                    height: TABLE_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
         Self {
+            hue_sat_table: table("hue/sat table"),
+            look_table: table("look table"),
             format: target_format,
             detail_pipeline,
             detail_layout,
@@ -424,6 +493,14 @@ impl Renderer {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&view(&guide_texture)),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&view(&self.hue_sat_table)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&view(&self.look_table)),
+                },
             ],
         });
         self.source = Some((bind_group, width, height));
@@ -474,6 +551,26 @@ impl Renderer {
     /// Upload the edit to render. Cheap (192 bytes + a 16 KB curve): call per frame.
     pub fn set_plan(&self, queue: &wgpu::Queue, plan: &RenderPlan) {
         queue.write_buffer(&self.uniforms, 0, &uniform_bytes(plan, &self.map));
+        if let Some(p) = &plan.profile {
+            for (table, texture) in [
+                (&p.hue_sat, &self.hue_sat_table),
+                (&p.look, &self.look_table),
+            ] {
+                if let Some(t) = table.as_deref().filter(|t| table_fits(t)) {
+                    write_2d(
+                        queue,
+                        texture,
+                        &table_bytes(t),
+                        t.hue_divisions as u32 * 16,
+                        wgpu::Extent3d {
+                            width: t.hue_divisions as u32,
+                            height: (t.val_divisions * t.sat_divisions) as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+        }
         write_2d(
             queue,
             &self.lut,

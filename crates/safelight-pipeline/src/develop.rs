@@ -18,6 +18,7 @@ use image::{ImageBuffer, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
 use crate::color::{self, Mat3};
+use crate::dcp::{Profile, ProfilePlan};
 use crate::detail::Detail;
 use crate::geometry::Crop;
 use crate::local::{self, ToneGuide};
@@ -160,6 +161,9 @@ pub struct CameraColor {
     /// Already-rendered source (JPEG, TIFF...) decoded to linear sRGB: the default look
     /// must leave it unchanged, so no base contrast/saturation is added.
     pub display_referred: bool,
+    /// The camera's own profile (embedded in a DNG, or Adobe's for the model), used
+    /// when the edit picks [`ProfileChoice::Camera`].
+    pub profile: Option<std::sync::Arc<Profile>>,
 }
 
 impl CameraColor {
@@ -170,6 +174,7 @@ impl CameraColor {
             as_shot: [1.0; 3],
             baseline_exposure: 0.0,
             display_referred: true,
+            profile: None,
         }
     }
 }
@@ -232,6 +237,19 @@ pub struct DevelopSettings {
     pub crop: Crop,
     /// Sharpening and noise reduction (applied after develop, scaled to the render).
     pub detail: Detail,
+    /// Whose color rendering: Safelight's, or the camera's profile.
+    pub profile: ProfileChoice,
+}
+
+/// Color profile: how camera colors become working-space colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProfileChoice {
+    /// Safelight's: the camera's color matrix plus a little saturation.
+    #[default]
+    Safelight,
+    /// The camera's profile (Adobe Standard in most DNGs, or Adobe's installed DCP for
+    /// the model): Lightroom-like color. Falls back to Safelight's without one.
+    Camera,
 }
 
 /// The process version new edits use.
@@ -257,6 +275,7 @@ impl Default for DevelopSettings {
             process: CURRENT_PROCESS,
             crop: Crop::FULL,
             detail: Detail::default(),
+            profile: ProfileChoice::Safelight,
         }
     }
 }
@@ -288,7 +307,7 @@ pub struct SettingGroups {
     /// Contrast, highlights, shadows, whites, blacks (and the process version, which
     /// says what highlights and shadows mean).
     pub tone: bool,
-    /// Vibrance, saturation.
+    /// Vibrance, saturation (and the color profile).
     pub presence: bool,
     pub highlight_mode: bool,
     /// Crop and straighten.
@@ -353,6 +372,7 @@ impl SettingGroups {
         if self.presence {
             out.vibrance = from.vibrance;
             out.saturation = from.saturation;
+            out.profile = from.profile;
         }
         if self.highlight_mode {
             out.highlight_mode = from.highlight_mode;
@@ -507,6 +527,11 @@ pub struct RenderPlan {
     /// Local highlights/shadows (process version 2 with either slider moved). Needs the
     /// image's [`ToneGuide`].
     pub local: Option<LocalTone>,
+    /// The camera profile in use: balanced camera RGB goes through it to linear
+    /// ProPhoto, then `prophoto_to_working` (exposure folded in) replaces
+    /// `cam_to_working`.
+    pub profile: Option<ProfilePlan>,
+    pub prophoto_to_working: Mat3,
 }
 
 /// Shadows at +100 brighten the darkest neighborhoods by this many EV.
@@ -562,10 +587,22 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         [1.0; 3]
     };
     let gain = 2f32.powf(s.exposure + color.baseline_exposure);
+    let profile = match (s.profile, &color.profile) {
+        (ProfileChoice::Camera, Some(p)) => {
+            let kelvin = match s.white_balance {
+                WhiteBalance::Temperature { kelvin, .. } => kelvin,
+                _ => crate::wb::estimate(&color.xyz_to_cam, wb).0,
+            };
+            Some(p.at(kelvin))
+        }
+        _ => None,
+    };
+    let prophoto_to_working = crate::dcp::prophoto_to_rec2020().map(|r| r.map(|v| v * gain));
     let cam_to_working = color::camera_to_space(&color.xyz_to_cam, &color::REC2020_TO_XYZ)
         .unwrap_or(color::IDENTITY)
         .map(|r| r.map(|v| v * gain));
-    let base_saturation = if color.display_referred {
+    // A camera profile carries its own saturation.
+    let base_saturation = if color.display_referred || profile.is_some() {
         1.0
     } else {
         RAW_BASE_SATURATION
@@ -592,6 +629,8 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         working_to_out,
         white,
         lut: tone_lut(s, color.display_referred),
+        profile,
+        prophoto_to_working,
         local: (s.local_tone() && (s.shadows != 0.0 || s.highlights != 0.0)).then(|| {
             let shadows = s.shadows / 100.0 * SHADOWS_EV;
             let highlights = s.highlights / 100.0 * HIGHLIGHTS_EV;
@@ -686,10 +725,11 @@ impl RenderPlan {
             } else {
                 clipped
             };
-        let working = apply_vibrance(
-            color::apply(&self.cam_to_working, balanced).map(|c| c * gain),
-            self.vibrance,
-        );
+        let working = match &self.profile {
+            Some(p) => color::apply(&self.prophoto_to_working, p.apply(balanced)),
+            None => color::apply(&self.cam_to_working, balanced),
+        };
+        let working = apply_vibrance(working.map(|c| c * gain), self.vibrance);
         color::apply(&self.working_to_out, working)
             .map(|c| lut_lookup(&self.lut, shoulder(c, self.white)))
     }
@@ -837,6 +877,7 @@ mod tests {
             as_shot,
             baseline_exposure: 0.0,
             display_referred: false,
+            profile: None,
         }
     }
 
@@ -1062,6 +1103,7 @@ mod tests {
             as_shot: [2.0, 1.0, 1.6],
             baseline_exposure: 0.0,
             display_referred: false,
+            profile: None,
         };
         let by_temp = plan(
             &color,
@@ -1136,6 +1178,7 @@ mod tests {
             as_shot: [2.0, 1.0, 1.6],
             baseline_exposure: 0.3,
             display_referred: false,
+            profile: None,
         };
         let s = DevelopSettings {
             exposure: 0.5,

@@ -43,6 +43,7 @@ fn err(e: impl std::fmt::Display) -> RawError {
 
 /// Decode and demosaic a raw file held in memory.
 pub fn decode(data: Arc<Vec<u8>>, demosaicing: Demosaicing) -> Result<SceneImage, RawError> {
+    let embedded = crate::dcp::Profile::parse(&data);
     let src = RawSource::new_from_shared_vec(data);
     let decoder = rawler::get_decoder(&src).map_err(err)?;
     let params = RawDecodeParams::default();
@@ -53,7 +54,11 @@ pub fn decode(data: Arc<Vec<u8>>, demosaicing: Demosaicing) -> Result<SceneImage
         ));
     }
     let orientation = exif_orientation(decoder.as_ref(), &src, &raw);
-    let color = camera_color(&raw, baseline_exposure(decoder.as_ref()));
+    let mut color = camera_color(&raw, baseline_exposure(decoder.as_ref()));
+    // The camera's profile: embedded (DNG), or Adobe's installed one for the model.
+    color.profile = embedded
+        .map(Arc::new)
+        .or_else(|| installed_profile(&raw.clean_make, &raw.clean_model));
 
     raw.apply_scaling().map_err(err)?;
     let (rgb, half) = demosaic(&raw, demosaicing)?;
@@ -145,6 +150,29 @@ fn baseline_exposure(decoder: &dyn Decoder) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Adobe's profile for a camera model if one is installed (looked up once per model).
+fn installed_profile(make: &str, model: &str) -> Option<Arc<crate::dcp::Profile>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    type Cache = Mutex<HashMap<(String, String), Option<Arc<crate::dcp::Profile>>>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let key = (make.to_owned(), model.to_owned());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return hit.clone();
+    }
+    let found = crate::dcp::find_dcp(&crate::dcp::default_dcp_dirs(), make, model).map(Arc::new);
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, found.clone());
+    found
+}
+
 fn camera_color(raw: &RawImage, baseline_exposure: f32) -> CameraColor {
     let xyz_to_cam: Mat3 = raw
         .color_matrix_find_first([
@@ -173,6 +201,7 @@ fn camera_color(raw: &RawImage, baseline_exposure: f32) -> CameraColor {
         as_shot,
         baseline_exposure,
         display_referred: false,
+        profile: None,
     }
 }
 

@@ -8,6 +8,7 @@
 
 pub mod auto;
 pub mod color;
+pub mod dcp;
 pub mod detail;
 pub mod develop;
 pub mod geometry;
@@ -21,8 +22,9 @@ pub mod wb;
 
 pub use detail::Detail;
 pub use develop::{
-    CURRENT_PROCESS, CameraColor, DevelopSettings, Guided, Highlights, RenderPlan, SceneImage,
-    SettingGroups, WhiteBalance, plan, render_srgb8, render_srgb8_guided, render_srgb16,
+    CURRENT_PROCESS, CameraColor, DevelopSettings, Guided, Highlights, ProfileChoice, RenderPlan,
+    SceneImage, SettingGroups, WhiteBalance, plan, render_srgb8, render_srgb8_guided,
+    render_srgb16,
 };
 pub use geometry::Crop;
 pub use local::ToneGuide;

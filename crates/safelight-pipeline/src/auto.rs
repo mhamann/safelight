@@ -293,6 +293,7 @@ mod tests {
                 as_shot,
                 baseline_exposure: 0.0,
                 display_referred: false,
+                profile: None,
             },
             orientation: 1,
         }

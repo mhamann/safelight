@@ -24,6 +24,19 @@ struct Plan {
     local_amount: vec4f,
     // Pixel → guide coordinates: (x + 0.5) * xy + zw.
     guide_map: vec4f,
+    // Camera profile (`ProfilePlan`): balanced camera RGB → linear ProPhoto, rows...
+    cam_pp0: vec4f,
+    cam_pp1: vec4f,
+    cam_pp2: vec4f,
+    // ...and linear ProPhoto → working (exposure folded in), rows.
+    pp_work0: vec4f,
+    pp_work1: vec4f,
+    pp_work2: vec4f,
+    // Hue/sat and look tables: hue, sat, val divisions; w: 1 = on.
+    hue_sat_dims: vec4f,
+    look_dims: vec4f,
+    // x: 1 = a profile is in use.
+    profile_on: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
@@ -31,6 +44,9 @@ struct Plan {
 @group(0) @binding(2) var lut: texture_2d<f32>;
 // Guided-filter coefficients (a, b) for the base layer: base = a * log2(Y) + b.
 @group(0) @binding(4) var guide: texture_2d<f32>;
+// Profile tables: texel (hue, val * sat_divisions + sat) = (hue shift°, sat scale, val scale).
+@group(0) @binding(5) var hue_sat_table: texture_2d<f32>;
+@group(0) @binding(6) var look_table: texture_2d<f32>;
 
 // One triangle covering the viewport.
 @vertex
@@ -154,6 +170,114 @@ fn local_gain(cam: vec3f, pixel: vec2u) -> f32 {
     return exp2(plan.local_amount.x * shadows + plan.local_amount.y * highlights);
 }
 
+// ---- Camera profiles (`safelight_pipeline::dcp`) ----
+
+fn rgb_to_hsv(c: vec3f) -> vec3f {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    let gap = mx - mn;
+    if (gap <= 0.0 || mx <= 0.0) {
+        return vec3f(0.0, 0.0, mx);
+    }
+    var h = 0.0;
+    if (c.r == mx) {
+        h = (c.g - c.b) / gap;
+    } else if (c.g == mx) {
+        h = 2.0 + (c.b - c.r) / gap;
+    } else {
+        h = 4.0 + (c.r - c.g) / gap;
+    }
+    if (h < 0.0) {
+        h += 6.0;
+    }
+    return vec3f(h, gap / mx, mx);
+}
+
+fn hsv_to_rgb(hsv: vec3f) -> vec3f {
+    let s = hsv.y;
+    let v = hsv.z;
+    if (s <= 0.0) {
+        return vec3f(v);
+    }
+    var h = hsv.x - floor(hsv.x / 6.0) * 6.0;
+    let i = min(i32(h), 5);
+    let f = h - f32(i);
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    switch i {
+        case 0: { return vec3f(v, t, p); }
+        case 1: { return vec3f(q, v, p); }
+        case 2: { return vec3f(p, v, t); }
+        case 3: { return vec3f(p, q, v); }
+        case 4: { return vec3f(t, p, v); }
+        default: { return vec3f(v, p, q); }
+    }
+}
+
+fn table_entry(table: texture_2d<f32>, dims: vec4f, v: u32, h: u32, s: u32) -> vec3f {
+    return textureLoad(table, vec2u(h, v * u32(dims.y) + s), 0).rgb;
+}
+
+// `HsvTable::apply`.
+fn apply_table(table: texture_2d<f32>, dims: vec4f, rgb: vec3f) -> vec3f {
+    let hsv = rgb_to_hsv(max(rgb, vec3f(0.0)));
+    let hue_div = u32(dims.x);
+    let sat_div = u32(dims.y);
+    let val_div = u32(dims.z);
+    var hue_scale = 0.0;
+    if (hue_div >= 2u) {
+        hue_scale = f32(hue_div) / 6.0;
+    }
+    let h_scaled = hsv.x * hue_scale;
+    let s_scaled = hsv.y * f32(sat_div - 1u);
+    var h0 = u32(h_scaled);
+    let s0 = min(u32(s_scaled), sat_div - 2u);
+    var h1 = h0 + 1u;
+    if (h0 >= hue_div - 1u) {
+        h0 = hue_div - 1u;
+        h1 = 0u;
+    }
+    let hf = h_scaled - f32(h0);
+    let sf = s_scaled - f32(s0);
+    var v0 = 0u;
+    var v1 = 0u;
+    var vf = 0.0;
+    if (val_div >= 2u) {
+        let v_scaled = min(hsv.z, 1.0) * f32(val_div - 1u);
+        v0 = min(u32(v_scaled), val_div - 2u);
+        v1 = v0 + 1u;
+        vf = v_scaled - f32(v0);
+    }
+    let lo0 = mix(table_entry(table, dims, v0, h0, s0), table_entry(table, dims, v0, h1, s0), hf);
+    let hi0 = mix(table_entry(table, dims, v0, h0, s0 + 1u), table_entry(table, dims, v0, h1, s0 + 1u), hf);
+    var e = mix(lo0, hi0, sf);
+    if (v1 != v0) {
+        let lo1 = mix(table_entry(table, dims, v1, h0, s0), table_entry(table, dims, v1, h1, s0), hf);
+        let hi1 = mix(table_entry(table, dims, v1, h0, s0 + 1u), table_entry(table, dims, v1, h1, s0 + 1u), hf);
+        e = mix(e, mix(lo1, hi1, sf), vf);
+    }
+    let h = hsv.x + e.x * (6.0 / 360.0);
+    let s = min(hsv.y * e.y, 1.0);
+    let v = hsv.z * e.z;
+    return hsv_to_rgb(vec3f(h, s, v));
+}
+
+// Balanced camera RGB → working (exposure applied), through the profile if any.
+fn to_working(balanced: vec3f) -> vec3f {
+    if (plan.profile_on.x < 0.5) {
+        return rows(plan.cam0, plan.cam1, plan.cam2, balanced);
+    }
+    var pp = rows(plan.cam_pp0, plan.cam_pp1, plan.cam_pp2, balanced);
+    if (plan.hue_sat_dims.w > 0.5) {
+        pp = apply_table(hue_sat_table, plan.hue_sat_dims, pp);
+    }
+    if (plan.look_dims.w > 0.5) {
+        pp = apply_table(look_table, plan.look_dims, pp);
+    }
+    return rows(plan.pp_work0, plan.pp_work1, plan.pp_work2, pp);
+}
+
 // The whole pipeline for one pixel: camera RGB → encoded output 0..1.
 fn develop(cam: vec3f, pixel: vec2u) -> vec3f {
     let unclipped = cam * plan.wb_white.xyz;
@@ -163,7 +287,7 @@ fn develop(cam: vec3f, pixel: vec2u) -> vec3f {
         balanced = blend_highlight(unclipped, clipped);
     }
     let working = apply_vibrance(
-        rows(plan.cam0, plan.cam1, plan.cam2, balanced) * local_gain(cam, pixel),
+        to_working(balanced) * local_gain(cam, pixel),
         plan.luma_vibrance.w,
     );
     let out = rows(plan.out0, plan.out1, plan.out2, working);

@@ -249,6 +249,7 @@ impl AppState {
             height,
             full_width: summary.width.unwrap_or(width),
             full_height: summary.height.unwrap_or(height),
+            profile_name: color.profile.as_ref().map(|p| p.name.clone()),
         }))
     }
 
@@ -552,5 +553,30 @@ async fn render_region(
         Ok(Err(e)) if e.contains("too large") => (StatusCode::BAD_REQUEST, e).into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `GET /profile/{id}`: the photo's camera profile (postcard `Option<Profile>`), for
+/// rendering it in the browser. Small (~100 KB), revalidated by the photo's content.
+pub async fn get_profile(
+    _user: AuthUser,
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<PhotoId>,
+) -> HttpResponse {
+    match state.scenes(id).await {
+        Ok(scenes) => {
+            let profile: Option<&safelight_pipeline::dcp::Profile> =
+                scenes.full.color.profile.as_deref();
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (header::CACHE_CONTROL, "private, max-age=3600"),
+                ],
+                safelight_protocol::encode(&profile),
+            )
+                .into_response()
+        }
+        Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
