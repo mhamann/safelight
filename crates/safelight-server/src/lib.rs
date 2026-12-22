@@ -10,6 +10,7 @@
 pub mod auth;
 mod develop;
 mod import;
+mod proxy;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,7 +33,8 @@ use safelight_protocol::{
     ServerMessage, Sidebar, decode, encode,
 };
 use tokio::sync::{broadcast, mpsc};
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{NotForContentType, Predicate};
+use tower_http::compression::{CompressionLayer, DefaultPredicate};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{Auth, AuthUser};
@@ -50,6 +52,8 @@ pub struct ServerConfig {
     /// Always mark session cookies `Secure` (when serving HTTPS directly; behind a proxy
     /// `X-Forwarded-Proto: https` is detected automatically).
     pub secure_cookies: bool,
+    /// Disk budget for editing proxies (`<catalog>.proxies/`).
+    pub proxy_cache_bytes: u64,
 }
 
 pub struct AppState {
@@ -64,6 +68,14 @@ pub struct AppState {
     /// Full-resolution develops take ~1 GB for a 45 MP raw; cap how many run at once.
     exports: tokio::sync::Semaphore,
     scene_cache: develop::SceneCache,
+    pub(crate) proxies: proxy::ProxyCache,
+}
+
+/// Where editing proxies are cached: next to the catalog, like previews.
+pub fn proxies_dir(catalog: &Path) -> PathBuf {
+    let mut name = catalog.as_os_str().to_owned();
+    name.push(".proxies");
+    PathBuf::from(name)
 }
 
 type CatResult<T> = safelight_catalog::Result<T>;
@@ -92,7 +104,13 @@ impl AppState {
             auth: Auth::new(secure_cookies),
             exports: tokio::sync::Semaphore::new(2),
             scene_cache: develop::SceneCache::default(),
+            proxies: proxy::ProxyCache::new(proxies_dir(catalog)),
         }))
+    }
+
+    /// Cap the editing-proxy cache (default 4 GB, about 500 photos).
+    pub fn set_proxy_cache_bytes(&self, cap: u64) {
+        self.proxies.set_cap_bytes(cap);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -567,6 +585,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/preview/{id}/{edge}", get(preview))
         .route("/export/{id}", get(export))
         .route("/render/{id}", get(develop::render))
+        .route("/proxy/{id}", get(proxy::get_proxy))
         .route("/health", get(|| async { "ok" }))
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))
@@ -578,12 +597,15 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
             .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")))),
         None => api.fallback(|| async { Html(NO_WEB_UI) }),
     };
-    app.layer(CompressionLayer::new())
+    // Proxies are already compressed (JPEG + zstd); gzipping 8 MB again only burns CPU.
+    let predicate = DefaultPredicate::new().and(NotForContentType::const_new(proxy::CONTENT_TYPE));
+    app.layer(CompressionLayer::new().compress_when(predicate))
 }
 
 pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     let state = AppState::open_with(&config.catalog, config.readers, config.secure_cookies)
         .map_err(|e: CatalogError| anyhow::anyhow!(e))?;
+    state.set_proxy_cache_bytes(config.proxy_cache_bytes);
     let users = state
         .read(|c| c.user_count())
         .await

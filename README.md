@@ -4,7 +4,7 @@ A self-hosted photo library and raw editor, written in Rust. Point it at your ph
 folders (local disk or network share); it catalogs them in seconds and never modifies
 your originals.
 
-**Status:** Stage 4 in progress (catalog, CLI, server, web app, raw pipeline, export, editing). See [ROADMAP.md](ROADMAP.md).
+**Status:** Stage 4 in progress (catalog, CLI, server, web app, raw pipeline, export, editing on the GPU). See [ROADMAP.md](ROADMAP.md).
 
 ## Quick start
 
@@ -46,12 +46,21 @@ The catalog lives at `~/Library/Application Support/Safelight/catalog.sqlite` (m
 or `~/.local/share/safelight/` (Linux); override with `--catalog` or
 `SAFELIGHT_CATALOG`. Keep it on a local disk. Photos can be anywhere.
 
+Develop (`D`) edits on your device's GPU when the browser has WebGPU (current Chrome,
+Edge, Safari 26+): the photo's editing proxy (~8 MB) downloads once and every slider move
+is rendered locally. Until it arrives, or without WebGPU, the server renders instead;
+the "Rendering:" line under the sliders shows which, and clicking it switches. Proxies
+are cached next to the catalog (`catalog.sqlite.proxies/`, 4 GB by default;
+`safelight serve --proxy-cache-mb N`).
+
 ## Layout
 
 | Crate | Purpose |
 |---|---|
 | `safelight-core` | Shared types (WASM-safe): photos, filters, flags, labels |
 | `safelight-decode` | Metadata + embedded previews from raw/DNG/JPEG/TIFF/PNG/WebP |
+| `safelight-pipeline` | Raw decode, color, the develop pipeline (CPU reference), editing proxies |
+| `safelight-gpu` | The develop pipeline in WGSL (wgpu), golden-tested against the CPU |
 | `safelight-catalog` | SQLite catalog, scanner, search, keywords, collections, Lightroom import |
 | `safelight-protocol` | Wire types shared by server and browser (postcard over WebSocket) |
 | `safelight-server` | axum server: WebSocket API, preview HTTP, live sync, background scans |
@@ -64,4 +73,5 @@ or `~/.local/share/safelight/` (Linux); override with `--catalog` or
 cargo test --workspace
 SAFELIGHT_SAMPLES=/path/to/raws cargo test -p safelight-decode real_samples -- --nocapture
 cargo run --release -p safelight-decode --example probe -- FILE...   # per-stage timings
+SAFELIGHT_SAMPLES=/path/to/raws cargo test -p safelight-gpu -- --nocapture   # GPU vs CPU
 ```

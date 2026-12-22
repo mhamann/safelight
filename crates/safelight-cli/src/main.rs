@@ -173,6 +173,10 @@ enum Command {
         /// HTTPS; behind a proxy, `X-Forwarded-Proto: https` is detected automatically).
         #[arg(long)]
         secure_cookies: bool,
+        /// Disk space for editing proxies (in-browser develop), in MB. Each photo opened
+        /// in Develop takes ~8 MB; least recently used go first.
+        #[arg(long, default_value_t = 4096)]
+        proxy_cache_mb: u64,
     },
     /// Manage accounts that can sign in to the web app.
     #[command(subcommand)]
@@ -340,6 +344,7 @@ fn run(cli: Cli) -> Result<()> {
         web_dir,
         scan,
         secure_cookies,
+        proxy_cache_mb,
     } = cli.command
     {
         let web_dir = web_dir.or_else(|| {
@@ -353,6 +358,7 @@ fn run(cli: Cli) -> Result<()> {
             readers: 4,
             scan_on_start: scan,
             secure_cookies,
+            proxy_cache_bytes: proxy_cache_mb << 20,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
     }

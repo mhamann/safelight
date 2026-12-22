@@ -12,3 +12,15 @@ ws = true
 
 [[proxy]]
 backend = "http://127.0.0.1:7420/preview"
+
+[[proxy]]
+backend = "http://127.0.0.1:7420/render"
+
+[[proxy]]
+backend = "http://127.0.0.1:7420/proxy"
+
+[[proxy]]
+backend = "http://127.0.0.1:7420/export"
+
+[[proxy]]
+backend = "http://127.0.0.1:7420/auth"

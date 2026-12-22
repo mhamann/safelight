@@ -1,0 +1,126 @@
+// Safelight's develop pipeline on the GPU: a line-by-line port of
+// `safelight_pipeline::develop::RenderPlan::pixel`. Golden tests hold the two within
+// one 8-bit level; change both together.
+
+struct Plan {
+    // Camera → linear Rec.2020 (exposure folded in), as rows.
+    cam0: vec4f,
+    cam1: vec4f,
+    cam2: vec4f,
+    // Linear Rec.2020 → linear sRGB (saturation folded in), as rows.
+    out0: vec4f,
+    out1: vec4f,
+    out2: vec4f,
+    // xyz: white balance multipliers; w: linear value where the shoulder reaches white.
+    wb_white: vec4f,
+    // xyz: Rec.2020 luminance weights; w: vibrance (−1…1).
+    luma_vibrance: vec4f,
+    // x: shoulder knee; y: last LUT index; z: 1 = blend highlights, 0 = clip.
+    misc: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> plan: Plan;
+@group(0) @binding(1) var scene: texture_2d<f32>;
+@group(0) @binding(2) var lut: texture_2d<f32>;
+
+// One triangle covering the viewport.
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn rows(r0: vec4f, r1: vec4f, r2: vec4f, v: vec3f) -> vec3f {
+    return vec3f(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
+}
+
+const SQRT3: f32 = 1.7320508;
+
+fn opponent(c: vec3f) -> vec3f {
+    return vec3f(c.r + c.g + c.b, SQRT3 * (c.r - c.g), 2.0 * c.b - c.r - c.g);
+}
+
+// dcraw `-H 2`: lightness from the unclipped pixel, chroma limited to the clipped one.
+fn blend_highlight(unclipped: vec3f, clipped: vec3f) -> vec3f {
+    let u = opponent(unclipped);
+    let c = opponent(clipped);
+    let chroma_u = u.y * u.y + u.z * u.z;
+    var ratio = 0.0;
+    if (chroma_u > 1e-12) {
+        ratio = sqrt((c.y * c.y + c.z * c.z) / chroma_u);
+    }
+    let l = u.x;
+    let a = u.y * ratio;
+    let b = u.z * ratio;
+    let blue = (l + b) / 3.0;
+    let red_plus_green = l - blue;
+    let red_minus_green = a / SQRT3;
+    return vec3f(
+        (red_plus_green + red_minus_green) / 2.0,
+        (red_plus_green - red_minus_green) / 2.0,
+        blue,
+    );
+}
+
+fn apply_vibrance(w: vec3f, vibrance: f32) -> vec3f {
+    let mx = max(w.r, max(w.g, w.b));
+    if (vibrance == 0.0 || mx <= 1e-6) {
+        return w;
+    }
+    let mn = max(min(w.r, min(w.g, w.b)), 0.0);
+    let chroma = clamp((mx - mn) / mx, 0.0, 1.0);
+    let factor = 1.0 + 0.8 * vibrance * (1.0 - chroma) * (1.0 - chroma);
+    let y = dot(plan.luma_vibrance.xyz, w);
+    return vec3f(y) + factor * (w - vec3f(y));
+}
+
+fn shoulder(x_in: f32, white: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    let k = plan.misc.x;
+    if (x <= k) {
+        return x;
+    }
+    if (white <= 1.0) {
+        return min(x, 1.0);
+    }
+    let t = min((x - k) / (white - k), 1.0);
+    if (t >= 1.0) {
+        return 1.0; // pow(0, p) is undefined in WGSL
+    }
+    let p = (white - k) / (1.0 - k);
+    return k + (1.0 - k) * (1.0 - pow(1.0 - t, p));
+}
+
+fn lut_lookup(x: f32) -> f32 {
+    let last = plan.misc.y;
+    let pos = clamp(x, 0.0, 1.0) * last;
+    let i = u32(pos);
+    let j = min(i + 1u, u32(last));
+    let t = pos - f32(i);
+    let a = textureLoad(lut, vec2u(i, 0u), 0).r;
+    let b = textureLoad(lut, vec2u(j, 0u), 0).r;
+    return a + (b - a) * t;
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let cam = textureLoad(scene, vec2u(pos.xy), 0).rgb;
+    let unclipped = cam * plan.wb_white.xyz;
+    let clipped = min(unclipped, vec3f(1.0));
+    var balanced = clipped;
+    if (plan.misc.z > 0.5 && any(unclipped > vec3f(1.0))) {
+        balanced = blend_highlight(unclipped, clipped);
+    }
+    let working = apply_vibrance(
+        rows(plan.cam0, plan.cam1, plan.cam2, balanced),
+        plan.luma_vibrance.w,
+    );
+    let out = rows(plan.out0, plan.out1, plan.out2, working);
+    let white = plan.wb_white.w;
+    return vec4f(
+        lut_lookup(shoulder(out.r, white)),
+        lut_lookup(shoulder(out.g, white)),
+        lut_lookup(shoulder(out.b, white)),
+        1.0,
+    );
+}

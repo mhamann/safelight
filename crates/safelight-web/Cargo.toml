@@ -12,10 +12,12 @@ futures-channel = "0.3.34"
 js-sys = "0.3.107"
 leptos = { version = "0.8.23", features = ["csr"] }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
+safelight-gpu = { version = "0.1.0", path = "../safelight-gpu" }
+safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline", default-features = false }
 safelight-protocol = { version = "0.1.0", path = "../safelight-protocol" }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "KeyboardEvent", "MouseEvent", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "Window", "Location", "Document", "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "History", "Request", "RequestInit", "Response", "Headers", "HtmlFormElement", "SubmitEvent"] }
+web-sys = { version = "0.3.107", features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "KeyboardEvent", "MouseEvent", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "Window", "Location", "Document", "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "History", "Request", "RequestInit", "Response", "Headers", "HtmlFormElement", "SubmitEvent", "HtmlCanvasElement", "Storage", "console", "Navigator"] }
 
 [lints]
 workspace = true

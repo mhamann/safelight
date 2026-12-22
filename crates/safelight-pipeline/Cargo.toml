@@ -9,6 +9,11 @@ rust-version.workspace = true
 image = { version = "0.25.10", default-features = false }
 rawler = { version = "0.8.0", default-features = false, optional = true }
 rayon = { version = "1.12.0", optional = true }
+half = "2.7.1"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+zstd = { version = "0.14.5", optional = true }
+zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
+zune-core = { version = "0.5.5", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 
@@ -17,12 +22,13 @@ default = ["raw", "parallel"]
 # Raw decoding via rawler (native only; the develop math itself has no I/O).
 raw = ["dep:rawler", "parallel"]
 parallel = ["dep:rayon"]
+# Writing editing proxies (native): JPEG encoder + zstd. Reading them works everywhere.
+proxy-encode = ["image/jpeg", "dep:zstd"]
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-half = "2.7.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 zstd = "0.14.5"
 

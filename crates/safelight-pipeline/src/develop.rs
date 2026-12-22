@@ -224,7 +224,7 @@ pub enum Highlights {
 const RAW_BASE_CONTRAST: f32 = 0.45;
 const RAW_BASE_SATURATION: f32 = 1.12;
 /// Where highlights start rolling off toward white, in linear output units.
-const SHOULDER_START: f32 = 0.75;
+pub const SHOULDER_START: f32 = 0.75;
 /// Entries in the tone lookup table (shared with the GPU path).
 pub const LUT_SIZE: usize = 4096;
 /// How far a ±100 tone slider moves its tones, in encoded (display) units.

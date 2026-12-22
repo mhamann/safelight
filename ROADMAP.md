@@ -168,15 +168,38 @@ Remaining for Stage 3:
   As Shot, double-click a label to reset, before/after (`\`), copy/paste settings
   (⌘⇧C/⌘⇧V, onto the selection), edited badge in the grid. Verified in headless Chrome.
 
-### Slice B: GPU editing in the browser (next)
+### Slice B: GPU editing in the browser ✅
 
-- [ ] log10 proxies (JPEG + zstd residual) generated on demand, LRU-capped on disk.
-- [ ] `wgpu` (WebGPU) render of `RenderPlan` in WGSL; tone LUT uploaded as a texture.
-- [ ] Golden tests: WGSL (native wgpu) vs CPU `RenderPlan::pixel` within ±1 level.
-- [ ] Fall back to server rendering when WebGPU is unavailable or the link is slow.
+- Editing proxies (`pipeline::proxy`, `GET /proxy/{id}`): 2560 px scene-linear camera
+  RGB as 10-bit log codes, top 8 bits in a q95 JPEG + zstd residual against the decoded
+  JPEG, color description and orientation baked in. ~8 MB; every sample reconstructs to
+  its exact code. Both sides decode the JPEG with zune-jpeg's scalar path and the header
+  carries a hash of the decoded plane, so a decoder mismatch is detected, not silently
+  wrong. Built on demand from the scene cache (~150 ms after the decode), cached on disk
+  by content hash + orientation in `<catalog>.proxies/` with an LRU cap (`--proxy-cache-mb`,
+  4 GB default), served with an ETag (304 on revisit) and never re-gzipped.
+- `safelight-gpu`: `RenderPlan::pixel` ported to WGSL. Everything that isn't per-pixel
+  (white balance, matrices, the 4096-entry tone LUT) is computed by the same Rust
+  `plan()` and uploaded (uniform block + `r32float` texture); source is `rgba16float`.
+- Golden tests on a real GPU (Metal here; skipped without an adapter): synthetic scenes
+  (14-stop gradients in every hue, clipped areas, raw + sRGB color) and 11 real raws ×
+  9 edits (harsh, tone extremes, vibrance, grayscale, tungsten WB, clip mode...).
+  **Worst difference: 1 level, on ≤0.002% of samples.**
+- Web: Develop paints from the server first (~200 ms), downloads + decodes the proxy
+  (R5/6D DNG: 7.9 MB, ~200 ms download on LAN, ~200 ms WASM decode) and switches to
+  the GPU at ~600 ms. Slider moves then draw on the next animation frame with no
+  network traffic (18 drag steps in 18 frames, zero server renders). Falls back to
+  server rendering without WebGPU, on proxy/GPU errors, and while a proxy downloads
+  (so a slow link degrades to Slice A, never to a blank view); clicking "Rendering:"
+  switches (remembered per browser). Verified in headless Chrome (Apple Metal): GPU vs
+  server screenshots of the same edit differ by 0.6–1.6 levels on average, ≤10 max
+  (the server image is a q88 JPEG).
+- WASM grew 1.15 → 1.7 MB (wgpu, zune-jpeg, ruzstd).
 
 ### Then
 
+- [ ] Decode proxies in a Web Worker (the ~200 ms decode blocks the UI once per photo).
+- [ ] Zoom to 100% in Develop (GPU proxy is 2560 px; 1:1 needs a full-res tile path).
 - [ ] Live histogram; history panel (data exists) and snapshots; undo/redo.
 - [ ] Presets; sync settings to selection from the Develop panel.
 - [ ] Local tone mapping for highlights/shadows (v1 sliders are global curves).

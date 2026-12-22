@@ -3,10 +3,13 @@
 //! - [`color`] and [`develop`] are pure math (no I/O) and compile to WASM; they define
 //!   the look, and the Stage 4 GPU shaders must match them.
 //! - [`raw`] (feature `raw`, native) decodes camera files into a [`develop::SceneImage`].
+//! - [`proxy`]: compact scene-linear editing proxies for GPU develop in the browser
+//!   (decoding works everywhere; encoding needs feature `proxy-encode`).
 
 pub mod color;
 pub mod develop;
 pub mod icc;
+pub mod proxy;
 #[cfg(feature = "raw")]
 pub mod raw;
 pub mod wb;

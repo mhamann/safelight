@@ -1,11 +1,17 @@
-//! Develop view: the photo rendered live by the server as sliders move.
+//! Develop view: the photo re-rendered live as sliders move.
 //!
-//! Rendering is latest-wins: while one render is loading, newer requests replace each
-//! other and only the newest is sent next, so the image never lags behind the sliders by
-//! more than one frame. While a slider is moving we render at 1280 px (~15 ms server
-//! time); once it rests we render at 2560 px and save the edit.
+//! Two renderers, same pipeline:
+//! - **GPU** (WebGPU): once the photo's editing proxy has downloaded (~8 MB, cached by
+//!   the browser), every change is one draw call on the next animation frame.
+//! - **Server**: used until the proxy arrives, and always when WebGPU is unavailable
+//!   or turned off. Latest-wins: while one render is loading, newer requests replace
+//!   each other and only the newest is sent next, so the image never lags the sliders
+//!   by more than one frame. 1280 px while a slider moves (~15 ms server time), 2560 px
+//!   once it rests.
+//!
+//! Either way the edit is saved after the sliders rest.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -17,6 +23,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::api;
+use crate::gpu::{self, CanvasRenderer};
 use crate::state::App;
 
 const DRAG_WIDTH: u32 = 1280;
@@ -25,6 +32,46 @@ const SETTLE_MS: i32 = 200;
 const SAVE_MS: i32 = 700;
 const MIN_KELVIN: f32 = 2000.0;
 const MAX_KELVIN: f32 = 12000.0;
+const RENDERER_KEY: &str = "safelight.renderer";
+
+/// Which renderer draws the image.
+#[derive(Debug, Clone, PartialEq)]
+enum Gpu {
+    /// Turned off by the user (stored in localStorage).
+    Off,
+    /// WebGPU can't be used here; the reason is shown.
+    Unavailable(String),
+    /// Downloading/decoding the proxy for this photo (server renders meanwhile).
+    Loading(PhotoId),
+    /// The proxy for this photo is on the GPU.
+    Ready(PhotoId),
+    /// The proxy for this photo failed; the server renders it.
+    Failed(PhotoId, String),
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok()?
+}
+
+fn gpu_preferred() -> bool {
+    storage()
+        .and_then(|s| s.get_item(RENDERER_KEY).ok()?)
+        .is_none_or(|v| v != "server")
+}
+
+fn set_gpu_preferred(on: bool) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(RENDERER_KEY, if on { "gpu" } else { "server" });
+    }
+}
+
+fn log(msg: &str) {
+    web_sys::console::log_1(&msg.into());
+}
+
+fn now_ms() -> f64 {
+    js_sys::Date::now()
+}
 
 /// Kelvin ↔ slider position (0–1000), evenly spaced in mireds like Lightroom's slider.
 fn kelvin_to_pos(k: f32) -> f32 {
@@ -96,6 +143,120 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let index = app.focus.get()?;
         app.items.with(|items| items.get(index).map(|i| i.id))
     });
+    let gpu_state = RwSignal::new(if gpu_preferred() {
+        Gpu::Loading(0)
+    } else {
+        Gpu::Off
+    });
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let canvas: StoredValue<Option<Rc<RefCell<CanvasRenderer>>>, LocalStorage> =
+        StoredValue::new_local(None);
+    let frame_pending = StoredValue::new_local(Rc::new(Cell::new(false)));
+    let gpu_ready_for = move |id: PhotoId| gpu_state.with_untracked(|g| *g == Gpu::Ready(id));
+
+    let current_settings = move || {
+        if app.before.get_untracked() {
+            DevelopSettings::default()
+        } else {
+            settings.get_untracked()
+        }
+    };
+
+    // Draw on the next animation frame (coalescing every change made before it).
+    let draw_gpu = move || {
+        let pending = frame_pending.get_value();
+        if pending.replace(true) {
+            return;
+        }
+        let cb = Closure::once_into_js(move || {
+            pending.set(false);
+            let Some(renderer) = canvas.get_value() else {
+                return;
+            };
+            let Some(id) = photo.get_untracked() else {
+                return;
+            };
+            if !gpu_ready_for(id) || renderer.borrow().photo() != Some(id) {
+                return;
+            }
+            if let Err(e) = renderer.borrow().draw(&current_settings()) {
+                log(&format!("GPU draw failed, using server rendering: {e}"));
+                gpu_state.set(Gpu::Failed(id, e));
+            }
+        });
+        if let Some(w) = web_sys::window() {
+            let _ = w.request_animation_frame(cb.unchecked_ref());
+        }
+    };
+
+    // Get the photo's proxy onto the GPU (server rendering covers the wait).
+    let load_gpu = move |id: PhotoId| {
+        if matches!(gpu_state.get_untracked(), Gpu::Off | Gpu::Unavailable(_)) {
+            return;
+        }
+        if canvas
+            .get_value()
+            .is_some_and(|r| r.borrow().photo() == Some(id))
+        {
+            gpu_state.set(Gpu::Ready(id));
+            draw_gpu();
+            return;
+        }
+        gpu_state.set(Gpu::Loading(id));
+        leptos::task::spawn_local(async move {
+            let renderer = match canvas.get_value() {
+                Some(r) => r,
+                None => {
+                    let Some(el) = canvas_ref.get_untracked() else {
+                        return;
+                    };
+                    match CanvasRenderer::new(el).await {
+                        Ok(r) => {
+                            let r = Rc::new(RefCell::new(r));
+                            canvas.set_value(Some(r.clone()));
+                            r
+                        }
+                        Err(e) => {
+                            log(&format!("WebGPU unavailable, using server rendering: {e}"));
+                            gpu_state.set(Gpu::Unavailable(e));
+                            return;
+                        }
+                    }
+                }
+            };
+            let started = now_ms();
+            let proxy = match gpu::fetch_proxy(id).await {
+                Ok(bytes) => {
+                    let fetched = now_ms();
+                    let decoded = gpu::decode(id, &bytes);
+                    log(&format!(
+                        "proxy {id}: {:.1} MB, download {:.0} ms, decode {:.0} ms",
+                        bytes.len() as f64 / 1e6,
+                        fetched - started,
+                        now_ms() - fetched
+                    ));
+                    decoded
+                }
+                Err(e) => Err(e),
+            };
+            if photo.get_untracked() != Some(id) || gpu_state.get_untracked() != Gpu::Loading(id) {
+                return; // moved on (or turned off) meanwhile
+            }
+            match proxy {
+                Ok(p) => {
+                    renderer.borrow_mut().load(p);
+                    gpu_state.set(Gpu::Ready(id));
+                    draw_gpu();
+                }
+                Err(e) => {
+                    log(&format!(
+                        "proxy for photo {id} failed, using server rendering: {e}"
+                    ));
+                    gpu_state.set(Gpu::Failed(id, e));
+                }
+            }
+        });
+    };
 
     // Load the edit whenever the focused photo changes (or someone pastes onto it).
     Effect::new(move |_| {
@@ -108,33 +269,36 @@ pub fn DevelopView(app: App) -> impl IntoView {
             {
                 settings.set(d.settings.clone());
                 saved.set(d.settings.clone());
+                let id = d.id;
                 info.set(Some(d));
+                load_gpu(id);
             }
         });
     });
 
     let render = move |id: PhotoId, width: u32| {
-        let s = if app.before.get_untracked() {
-            DevelopSettings::default()
-        } else {
-            settings.get_untracked()
-        };
+        let s = current_settings();
         loader.with_value(|l| l.request(render_url(id, width, Some(&s)), shown));
     };
 
-    // Re-render on every change: small now, full size once things settle, save after.
+    // Re-render on every change (GPU: next frame; server: small now, full size once
+    // things settle), and save once the sliders rest.
     Effect::new(move |_| {
         settings.track();
         app.before.track();
         let Some(d) = info.get() else { return };
-        render(d.id, DRAG_WIDTH);
-        let ticket = settle_ticket.get_untracked().wrapping_add(1);
-        settle_ticket.set(ticket);
-        crate::util::set_timeout(SETTLE_MS, move || {
-            if settle_ticket.get_untracked() == ticket {
-                render(d.id, FULL_WIDTH);
-            }
-        });
+        if gpu_ready_for(d.id) {
+            draw_gpu();
+        } else {
+            render(d.id, DRAG_WIDTH);
+            let ticket = settle_ticket.get_untracked().wrapping_add(1);
+            settle_ticket.set(ticket);
+            crate::util::set_timeout(SETTLE_MS, move || {
+                if settle_ticket.get_untracked() == ticket && !gpu_ready_for(d.id) {
+                    render(d.id, FULL_WIDTH);
+                }
+            });
+        }
         let ticket = save_ticket.get_untracked().wrapping_add(1);
         save_ticket.set(ticket);
         crate::util::set_timeout(SAVE_MS, move || {
@@ -149,6 +313,59 @@ pub fn DevelopView(app: App) -> impl IntoView {
             }
         });
     });
+
+    // Falling back from the GPU mid-edit: the server image may be stale, so refresh it.
+    Effect::new(move |prev: Option<bool>| {
+        let on_gpu = info.with(|i| {
+            i.as_ref()
+                .is_some_and(|d| gpu_state.with(|g| *g == Gpu::Ready(d.id)))
+        });
+        if prev == Some(true)
+            && !on_gpu
+            && let Some(d) = info.get_untracked()
+        {
+            render(d.id, FULL_WIDTH);
+        }
+        on_gpu
+    });
+
+    let toggle_gpu = move |_| {
+        let on = matches!(gpu_state.get_untracked(), Gpu::Off);
+        set_gpu_preferred(on);
+        if on {
+            gpu_state.set(Gpu::Loading(0));
+            if let Some(id) = info.with_untracked(|i| i.as_ref().map(|d| d.id)) {
+                load_gpu(id);
+            }
+        } else {
+            gpu_state.set(Gpu::Off);
+        }
+    };
+    let on_gpu = move || {
+        info.with(|i| {
+            i.as_ref()
+                .is_some_and(|d| gpu_state.with(|g| *g == Gpu::Ready(d.id)))
+        })
+    };
+    let renderer_status = move || match gpu_state.get() {
+        Gpu::Off => (
+            "Server".to_owned(),
+            "GPU rendering is off. Click to turn it on.".to_owned(),
+        ),
+        Gpu::Unavailable(e) => ("Server".to_owned(), format!("WebGPU unavailable: {e}")),
+        Gpu::Loading(_) => (
+            "Server…".to_owned(),
+            "Loading the photo for GPU editing; the server renders meanwhile.".to_owned(),
+        ),
+        Gpu::Ready(_) => (
+            "GPU".to_owned(),
+            "Edited on this device's GPU. Click to render on the server instead.".to_owned(),
+        ),
+        Gpu::Failed(_, e) => (
+            "Server".to_owned(),
+            format!("GPU editing failed for this photo: {e}"),
+        ),
+    };
 
     let slider = move |label: &'static str,
                        min: f32,
@@ -210,9 +427,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
     view! {
         <div class="develop">
             <div class="develop-image">
+                <canvas node_ref=canvas_ref class:hidden=move || !on_gpu()></canvas>
                 {move || {
                     let src = shown.get();
-                    (!src.is_empty()).then(|| view! { <img src=src alt="" draggable="false" /> })
+                    (!src.is_empty() && !on_gpu())
+                        .then(|| view! { <img src=src alt="" draggable="false" /> })
                 }}
                 <Show when=move || app.before.get()>
                     <div class="before-badge">"Before"</div>
@@ -279,6 +498,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         settings.set(DevelopSettings::default());
                     }>"Reset"</button>
                 </div>
+                <button class="dev-renderer" class:gpu=on_gpu
+                    title=move || renderer_status().1
+                    on:click=toggle_gpu>
+                    "Rendering: " {move || renderer_status().0}
+                </button>
             </aside>
         </div>
     }

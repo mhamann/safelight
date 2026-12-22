@@ -3,6 +3,7 @@
 mod api;
 mod auth;
 mod develop_view;
+mod gpu;
 mod grid;
 mod import_dialog;
 mod loupe;

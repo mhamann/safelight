@@ -20,6 +20,29 @@ fn parse(json: &str) -> Result<DevelopSettings> {
 }
 
 impl Catalog {
+    /// What a photo's pixels are derived from: the BLAKE3 content hash (hex) of its
+    /// files and its EXIF orientation. Caches of decoded pixels (editing proxies) key on
+    /// this, so they stay valid across moves and renames and die with content changes.
+    pub fn pixel_source(&self, id: PhotoId) -> Result<(String, u16)> {
+        self.conn
+            .query_row(
+                "SELECT f.hash, p.orientation FROM photos p JOIN files f ON f.photo_id = p.id
+                 WHERE p.id = ?1 ORDER BY f.missing, f.id LIMIT 1",
+                [id],
+                |r| {
+                    let hash: Vec<u8> = r.get(0)?;
+                    let orientation: Option<u16> = r.get(1)?;
+                    Ok((hash, orientation))
+                },
+            )
+            .optional()?
+            .map(|(hash, orientation)| {
+                let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                (hex, orientation.unwrap_or(1))
+            })
+            .ok_or_else(|| CatalogError::NotFound(format!("photo {id}")))
+    }
+
     /// A photo's current edit (the default look if it has none).
     pub fn develop_settings(&self, id: PhotoId) -> Result<DevelopSettings> {
         let json: Option<String> = self

@@ -1,0 +1,290 @@
+//! Golden tests: the WGSL pipeline, run on a real GPU via wgpu, must match the CPU
+//! reference (`RenderPlan::pixel`) within one 8-bit level for every pixel.
+//!
+//! Inputs go through the editing proxy exactly as in the browser (encode → decode to
+//! half floats → texture), and the CPU renders the same half-float values, so the only
+//! difference left is GPU vs CPU arithmetic. Skipped (with a message) when the machine
+//! has no GPU adapter. Set `SAFELIGHT_SAMPLES` to also check real raw files.
+
+use safelight_gpu::Renderer;
+use safelight_pipeline::develop::{CameraColor, Highlights, SceneImage, WhiteBalance};
+use safelight_pipeline::{DevelopSettings, plan, proxy, render_srgb8};
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn gpu() -> Option<Gpu> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+    eprintln!("golden: {:?}", adapter.get_info().name);
+    Some(Gpu { device, queue })
+}
+
+const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Render `rgba` (half floats) with `settings` on the GPU; returns tightly packed RGB8.
+fn render_gpu(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    info: &proxy::ProxyInfo,
+    settings: &DevelopSettings,
+) -> Vec<u8> {
+    let (w, h) = (info.width, info.height);
+    renderer.set_plan(&gpu.queue, &plan(&info.color, settings));
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let padded = (w * 4).div_ceil(256) * 256;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (padded * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    assert!(renderer.draw(&mut encoder, &target.create_view(&Default::default())));
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        target.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.expect("map readback"));
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("GPU finished");
+    let data = slice.get_mapped_range().expect("mapped");
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for row in data.chunks_exact(padded as usize) {
+        for px in row[..(w * 4) as usize].chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+    }
+    rgb
+}
+
+/// Compare GPU and CPU for every settings case; returns the worst difference.
+fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSettings)]) -> u8 {
+    let bytes = proxy::encode(scene, 1).expect("encode proxy");
+    let (info, rgba) = proxy::decode_rgba_f16(&bytes).expect("decode proxy");
+    let reference_scene = proxy::scene_from_rgba_f16(&info, &rgba);
+    let mut renderer = Renderer::new(&gpu.device, TARGET);
+    renderer.set_source(&gpu.device, &gpu.queue, info.width, info.height, &rgba);
+    let mut worst_overall = 0;
+    for (case, settings) in cases {
+        let cpu = render_srgb8(&reference_scene, settings);
+        let gpu_rgb = render_gpu(gpu, &mut renderer, &info, settings);
+        assert_eq!(cpu.as_raw().len(), gpu_rgb.len());
+        let diffs: Vec<u8> = cpu
+            .as_raw()
+            .iter()
+            .zip(&gpu_rgb)
+            .map(|(a, b)| a.abs_diff(*b))
+            .collect();
+        let worst = *diffs.iter().max().unwrap();
+        let off = diffs.iter().filter(|d| **d > 0).count();
+        eprintln!(
+            "golden {name} / {case}: worst {worst}, {:.3}% of samples off by one",
+            off as f64 / diffs.len() as f64 * 100.0
+        );
+        if worst > 1 {
+            let i = diffs.iter().position(|d| *d == worst).unwrap() / 3;
+            panic!(
+                "{name} / {case}: GPU differs from CPU by {worst} levels at pixel {i} \
+                 (input {:?}, cpu {:?}, gpu {:?})",
+                reference_scene.pixels[i],
+                &cpu.as_raw()[i * 3..i * 3 + 3],
+                &gpu_rgb[i * 3..i * 3 + 3]
+            );
+        }
+        worst_overall = worst_overall.max(worst);
+    }
+    worst_overall
+}
+
+fn cases() -> Vec<(&'static str, DevelopSettings)> {
+    let d = DevelopSettings::default;
+    vec![
+        ("default", d()),
+        (
+            "harsh",
+            DevelopSettings {
+                exposure: 2.5,
+                contrast: 100.0,
+                saturation: 30.0,
+                ..d()
+            },
+        ),
+        (
+            "dark flat",
+            DevelopSettings {
+                exposure: -3.0,
+                contrast: -100.0,
+                ..d()
+            },
+        ),
+        (
+            "tone extremes",
+            DevelopSettings {
+                highlights: -100.0,
+                shadows: 100.0,
+                whites: 60.0,
+                blacks: -80.0,
+                ..d()
+            },
+        ),
+        (
+            "vibrance",
+            DevelopSettings {
+                vibrance: 100.0,
+                ..d()
+            },
+        ),
+        (
+            "muted",
+            DevelopSettings {
+                vibrance: -100.0,
+                saturation: -50.0,
+                ..d()
+            },
+        ),
+        (
+            "grayscale",
+            DevelopSettings {
+                saturation: -100.0,
+                ..d()
+            },
+        ),
+        (
+            "tungsten",
+            DevelopSettings {
+                white_balance: WhiteBalance::Temperature {
+                    kelvin: 3000.0,
+                    tint: 25.0,
+                },
+                exposure: 1.0,
+                ..d()
+            },
+        ),
+        (
+            "clip highlights",
+            DevelopSettings {
+                highlight_mode: Highlights::Clip,
+                exposure: 1.5,
+                ..d()
+            },
+        ),
+    ]
+}
+
+/// Gradients over 14 stops in every hue, plus clipped regions.
+fn synthetic(w: usize, h: usize, color: CameraColor) -> SceneImage {
+    let pixels = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+            let level = (x * 14.0 - 13.0).exp2();
+            let hue = y * std::f32::consts::TAU;
+            let rgb = [0.0f32, 2.094, 4.189].map(|o| 0.55 + 0.45 * (hue + o).cos());
+            rgb.map(|c| (level * c * 1.3).min(1.0))
+        })
+        .collect();
+    SceneImage {
+        width: w,
+        height: h,
+        pixels,
+        color,
+        orientation: 1,
+    }
+}
+
+fn raw_color() -> CameraColor {
+    CameraColor {
+        xyz_to_cam: [
+            [0.6602, -0.0841, -0.0939],
+            [-0.4472, 1.2458, 0.2247],
+            [-0.0975, 0.2039, 0.6148],
+        ],
+        as_shot: [2.1, 1.0, 1.5],
+        baseline_exposure: 0.25,
+        display_referred: false,
+    }
+}
+
+#[test]
+fn gpu_matches_cpu_on_synthetic_scenes() {
+    let Some(gpu) = gpu() else {
+        eprintln!("golden: no GPU adapter, skipping");
+        return;
+    };
+    // Odd sizes catch row-padding mistakes.
+    check(&gpu, "raw", &synthetic(517, 301, raw_color()), &cases());
+    check(
+        &gpu,
+        "srgb",
+        &synthetic(257, 129, CameraColor::srgb()),
+        &cases(),
+    );
+}
+
+#[test]
+fn gpu_matches_cpu_on_sample_raws() {
+    let Some(dir) = std::env::var_os("SAFELIGHT_SAMPLES") else {
+        eprintln!("golden: SAFELIGHT_SAMPLES not set, skipping raw samples");
+        return;
+    };
+    let Some(gpu) = gpu() else {
+        eprintln!("golden: no GPU adapter, skipping");
+        return;
+    };
+    let mut checked = 0;
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !["cr3", "cr2", "nef", "arw", "dng", "raf", "orf", "rw2"]
+            .contains(&ext.to_ascii_lowercase().as_str())
+        {
+            continue;
+        }
+        let data = std::sync::Arc::new(std::fs::read(&path).unwrap());
+        let Ok(scene) =
+            safelight_pipeline::raw::decode(data, safelight_pipeline::raw::Demosaicing::HalfSize)
+        else {
+            continue;
+        };
+        let scene = scene.downscale(1024);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        check(&gpu, &name, &scene, &cases());
+        checked += 1;
+    }
+    eprintln!("golden: checked {checked} raw samples");
+}

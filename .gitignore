@@ -5,3 +5,4 @@
 *.previews/
 .DS_Store
 crates/safelight-web/dist/
+*.proxies/

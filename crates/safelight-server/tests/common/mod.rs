@@ -29,7 +29,13 @@ pub fn write_jpeg(path: &Path, seed: u8) {
 
 /// Serve `catalog` on a random loopback port, as `safelight serve` would.
 pub async fn start(catalog: &Path) -> SocketAddr {
+    start_with(catalog, |_| {}).await
+}
+
+/// [`start`], adjusting the server state first.
+pub async fn start_with(catalog: &Path, configure: impl FnOnce(&AppState)) -> SocketAddr {
     let state = AppState::open(catalog, 2).unwrap();
+    configure(&state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state, None).into_make_service_with_connect_info::<SocketAddr>();
@@ -70,6 +76,31 @@ impl HttpResponse {
             .find(|l| l.to_ascii_lowercase().starts_with(&prefix))
             .map(|l| l[prefix.len()..].trim().to_owned())
     }
+}
+
+/// GET returning status, raw header block and the exact body bytes.
+pub async fn get_raw(
+    addr: SocketAddr,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String, Vec<u8>) {
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, head, out[split + 4..].to_vec())
 }
 
 /// Minimal HTTP/1.1 client: enough to inspect status, headers and cookies exactly.
