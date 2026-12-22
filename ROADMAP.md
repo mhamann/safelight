@@ -486,7 +486,21 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
 - [x] Lightroom `Clarity2012` / `Texture` import (catalog edits and presets). Golden
       tests within 1 level for clarity, and within the detail pass's 2-level
       allowance with texture.
-- Next: dehaze (dark-channel estimate at guide resolution).
+
+### Slice C: dehaze ✅
+
+- [x] Dark-channel prior at the tone guide's resolution. The haze color is the mean
+      of the haziest 0.1%, the dark channel a 13 px min-filter of `min(RGB / A)`, and
+      transmission `1 − 0.95·dark` refined by a guided filter against linear
+      luminance. Its coefficients ride in the guide (now `rgba32float`: tone a, b,
+      haze a, b), so full-resolution transmission is `ha·Y + hb` per pixel. Dehaze
+      inverts `I = J·t + A(1 − t)` in camera RGB before white balance (WB-
+      independent). Negative values blend toward the haze color.
+- [x] GPU identical (golden within 1 level), worker sends the 4-channel guide and
+      the haze color. Presence slider; Lightroom `Dehaze` imports. Browser GPU vs
+      server 0.9 levels. Protocol v14.
+- What Lightroom edits still can't carry over: masks, spot removal, color grading,
+      parametric curves. Next: local masks.
 
 ## Later
 

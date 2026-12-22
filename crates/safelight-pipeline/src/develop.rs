@@ -245,6 +245,8 @@ pub struct DevelopSettings {
     pub lens_correction: bool,
     /// Mid-tone local contrast, −100…100 (uses the local tone guide).
     pub clarity: f32,
+    /// Remove (or add, negative) atmospheric haze, −100…100.
+    pub dehaze: f32,
     /// Point curves (after the tone controls).
     pub curves: Curves,
     /// Color mixer: hue, saturation and luminance per color band.
@@ -288,6 +290,7 @@ impl Default for DevelopSettings {
             profile: ProfileChoice::Safelight,
             lens_correction: false,
             clarity: 0.0,
+            dehaze: 0.0,
             curves: Curves::default(),
             hsl: Hsl::default(),
         }
@@ -402,6 +405,7 @@ impl SettingGroups {
             out.vibrance = from.vibrance;
             out.saturation = from.saturation;
             out.clarity = from.clarity;
+            out.dehaze = from.dehaze;
             out.profile = from.profile;
         }
         if self.highlight_mode {
@@ -579,6 +583,9 @@ pub struct RenderPlan {
     /// Local highlights/shadows (process version 2 with either slider moved). Needs the
     /// image's [`ToneGuide`].
     pub local: Option<LocalTone>,
+    /// Dehaze (needs the guide too): camera RGB → guide luminance weights and the
+    /// amount (−1…1).
+    pub dehaze: Option<([f32; 3], f32)>,
     /// The camera profile in use: balanced camera RGB goes through it to linear
     /// ProPhoto, then `prophoto_to_working` (exposure folded in) replaces
     /// `cam_to_working`.
@@ -691,6 +698,12 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         hsl: s.hsl.plan(),
         profile,
         prophoto_to_working,
+        dehaze: (s.dehaze != 0.0).then(|| {
+            (
+                local::guide_luma(color),
+                s.dehaze.clamp(-100.0, 100.0) / 100.0,
+            )
+        }),
         local: {
             // Highlights/shadows are local in process version 2; clarity always is.
             let (shadows, highlights) = if s.local_tone() {
@@ -726,6 +739,22 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
                 }
             })
         },
+    }
+}
+
+/// Dehaze one camera pixel: invert the haze model `I = J·t + A·(1 − t)` with the
+/// transmission `t` from the guide (scaled by `amount`), or for negative amounts add
+/// haze evenly.
+#[inline]
+pub fn dehaze(cam: [f32; 3], luma: [f32; 3], amount: f32, haze: [f32; 2], a: [f32; 3]) -> [f32; 3] {
+    if amount >= 0.0 {
+        let y = luma[0] * cam[0] + luma[1] * cam[1] + luma[2] * cam[2];
+        let t = (haze[0] * y + haze[1]).clamp(0.05, 1.0);
+        let t = (1.0 - amount * (1.0 - t)).max(0.1);
+        [0, 1, 2].map(|c| ((cam[c] - a[c]) / t + a[c]).max(0.0))
+    } else {
+        let k = -amount * 0.3;
+        [0, 1, 2].map(|c| cam[c] * (1.0 - k) + a[c] * k)
     }
 }
 
@@ -768,12 +797,21 @@ impl RenderPlan {
     /// One pixel with local highlights/shadows: `coeffs` is the [`ToneGuide`] sampled
     /// at this pixel.
     #[inline]
-    pub fn pixel_local(&self, cam: [f32; 3], coeffs: [f32; 2]) -> [f32; 3] {
+    pub fn pixel_local(&self, cam: [f32; 3], coeffs: [f32; 4], atmosphere: [f32; 3]) -> [f32; 3] {
         let gain = match &self.local {
-            Some(lt) => self.local_gain(lt, cam, coeffs),
+            Some(lt) => self.local_gain(lt, cam, [coeffs[0], coeffs[1]]),
             None => 1.0,
         };
+        let cam = match self.dehaze {
+            Some((luma, amount)) => dehaze(cam, luma, amount, [coeffs[2], coeffs[3]], atmosphere),
+            None => cam,
+        };
         self.pixel_gain(cam, gain)
+    }
+
+    /// Whether rendering needs the image's [`ToneGuide`].
+    pub fn needs_guide(&self) -> bool {
+        self.local.is_some() || self.dehaze.is_some()
     }
 
     /// The local gain for one pixel: from its neighborhood's brightness (the base
@@ -900,10 +938,10 @@ where
     // Local tone mapping needs a guide: the caller's (cached, or the whole image's for
     // a crop), else computed here from this image.
     let computed;
-    let guided = match (&plan.local, guided) {
-        (None, _) => None,
-        (Some(_), Some(g)) => Some(g),
-        (Some(_), None) => {
+    let guided = match (plan.needs_guide(), guided) {
+        (false, _) => None,
+        (true, Some(g)) => Some(g),
+        (true, None) => {
             computed = ToneGuide::compute(img);
             Some(Guided::whole(&computed))
         }
@@ -916,7 +954,7 @@ where
             let rgb = match &map {
                 Some((guide, m)) => {
                     let (gx, gy) = m.at(x, row);
-                    plan.pixel_local(*s, guide.sample(gx, gy))
+                    plan.pixel_local(*s, guide.sample(gx, gy), m.atmosphere)
                 }
                 None => plan.pixel(*s),
             };
@@ -1513,7 +1551,8 @@ mod tests {
         let map = guide.map(scene.width, scene.height, [0.0, 0.0, 1.0, 1.0]);
         let gain = |x: usize, y: usize| {
             let (gx, gy) = map.at(x, y);
-            plan.local_gain(&lt, scene.pixels[y * scene.width + x], guide.sample(gx, gy))
+            let c = guide.sample(gx, gy);
+            plan.local_gain(&lt, scene.pixels[y * scene.width + x], [c[0], c[1]])
         };
         let (light, dark) = (gain(180, 60), gain(180, 63));
         assert!(light < 0.6 && dark < 0.6, "darkened: {light}, {dark}");

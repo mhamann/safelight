@@ -289,6 +289,22 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             },
         ),
         (
+            "dehaze",
+            DevelopSettings {
+                dehaze: 70.0,
+                exposure: 0.3,
+                ..d()
+            },
+        ),
+        (
+            "add haze, local",
+            DevelopSettings {
+                dehaze: -60.0,
+                shadows: 40.0,
+                ..d()
+            },
+        ),
+        (
             "clarity + texture",
             DevelopSettings {
                 clarity: 60.0,

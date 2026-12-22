@@ -238,7 +238,8 @@ mod worker {
         };
         let (gw, gh) = (num("guideWidth")? as usize, num("guideHeight")? as usize);
         let g = Float32Array::new(&get("guide", data)).to_vec();
-        if gw == 0 || gh == 0 || g.len() != gw * gh * 2 {
+        let atmosphere = Float32Array::new(&get("atmosphere", data)).to_vec();
+        if gw == 0 || gh == 0 || g.len() != gw * gh * 4 || atmosphere.len() != 3 {
             return Err("proxy worker: bad tone guide".into());
         }
         Ok(Decoded {
@@ -248,7 +249,11 @@ mod worker {
             guide: safelight_pipeline::ToneGuide {
                 width: gw,
                 height: gh,
-                coeffs: g.chunks_exact(2).map(|c| [c[0], c[1]]).collect(),
+                coeffs: g
+                    .chunks_exact(4)
+                    .map(|c| [c[0], c[1], c[2], c[3]])
+                    .collect(),
+                atmosphere: [atmosphere[0], atmosphere[1], atmosphere[2]],
             },
             lens: false,
         })

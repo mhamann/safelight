@@ -40,6 +40,10 @@ struct Plan {
     // Color mixer per band (red, orange, yellow, green, aqua, blue, purple, magenta):
     // hue shift (degrees), saturation − 1, luminance EV.
     hsl: array<vec4f, 8>,
+    // Dehaze: xyz the haze color (camera RGB), w the amount (−1…1)...
+    dehaze: vec4f,
+    // ...xyz camera → guide luminance, w: 1 = on.
+    dehaze_luma: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
@@ -165,15 +169,15 @@ fn srgb_encode(x: f32) -> f32 {
 }
 
 // Bilinear lookup of the guide, clamped at the borders (`ToneGuide::sample`).
-fn guide_sample(pixel: vec2u) -> vec2f {
+fn guide_sample(pixel: vec2u) -> vec4f {
     let size = textureDimensions(guide);
     let g = (vec2f(pixel) + 0.5) * plan.guide_map.xy + plan.guide_map.zw;
     let p = clamp(g, vec2f(0.0), vec2f(size - 1u));
     let p0 = vec2u(p);
     let p1 = min(p0 + 1u, size - 1u);
     let t = p - vec2f(p0);
-    let top = mix(textureLoad(guide, p0, 0).rg, textureLoad(guide, vec2u(p1.x, p0.y), 0).rg, t.x);
-    let bottom = mix(textureLoad(guide, vec2u(p0.x, p1.y), 0).rg, textureLoad(guide, p1, 0).rg, t.x);
+    let top = mix(textureLoad(guide, p0, 0), textureLoad(guide, vec2u(p1.x, p0.y), 0), t.x);
+    let bottom = mix(textureLoad(guide, vec2u(p0.x, p1.y), 0), textureLoad(guide, p1, 0), t.x);
     return mix(top, bottom, t.y);
 }
 
@@ -187,7 +191,7 @@ fn local_gain(cam: vec3f, pixel: vec2u) -> f32 {
     if (plan.local_amount.z < 0.5) {
         return 1.0;
     }
-    let ab = guide_sample(pixel);
+    let ab = guide_sample(pixel).xy;
     let y = dot(plan.local_luma.xyz, cam);
     var l = -20.0;
     if (y > 0.0) {
@@ -314,8 +318,29 @@ fn to_working(balanced: vec3f) -> vec3f {
 }
 
 // The whole pipeline for one pixel: camera RGB → encoded output 0..1.
-fn develop(cam: vec3f, pixel: vec2u) -> vec3f {
-    let unclipped = cam * plan.wb_white.xyz;
+// `develop::dehaze`.
+fn dehaze(cam: vec3f, pixel: vec2u) -> vec3f {
+    let a = plan.dehaze.xyz;
+    let amount = plan.dehaze.w;
+    if (amount >= 0.0) {
+        let haze = guide_sample(pixel).zw;
+        let y = dot(plan.dehaze_luma.xyz, cam);
+        var t = clamp(haze.x * y + haze.y, 0.05, 1.0);
+        t = max(1.0 - amount * (1.0 - t), 0.1);
+        return max((cam - a) / t + a, vec3f(0.0));
+    }
+    let k = -amount * 0.3;
+    return cam * (1.0 - k) + a * k;
+}
+
+fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
+    // Local tone works from the original pixel; dehaze changes what's developed.
+    let cam = cam_in;
+    var hazeless = cam_in;
+    if (plan.dehaze_luma.w > 0.5) {
+        hazeless = dehaze(cam_in, pixel);
+    }
+    let unclipped = hazeless * plan.wb_white.xyz;
     let clipped = min(unclipped, vec3f(1.0));
     var balanced = clipped;
     if (plan.misc.z > 0.5 && any(unclipped > vec3f(1.0))) {

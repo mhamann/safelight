@@ -37,9 +37,20 @@ const FLOOR_LOG2: f32 = -20.0;
 pub struct ToneGuide {
     pub width: usize,
     pub height: usize,
-    /// Row-major `(a, b)`: base log₂ luminance = `a · log₂Y + b`.
-    pub coeffs: Vec<[f32; 2]>,
+    /// Row-major `(a, b, ha, hb)`: base log₂ luminance = `a · log₂Y + b`, and haze
+    /// transmission (for dehaze) = `ha · Y + hb` (linear guide luminance).
+    pub coeffs: Vec<[f32; 4]>,
+    /// The haze's color in camera RGB (dark-channel prior's atmospheric light).
+    pub atmosphere: [f32; 3],
 }
+
+/// Dehaze: the dark channel's neighborhood (guide pixels) and how much haze it
+/// assumes even the clearest pixel has.
+const DARK_RADIUS: usize = 6;
+const HAZE_OMEGA: f32 = 0.95;
+/// Guided-filter regularization for the transmission map (luminance relative to the
+/// haze's).
+const HAZE_EPS: f32 = 0.01;
 
 /// Camera RGB → the guide's luminance: Rec.2020 Y after the as-shot white balance
 /// (normalized like the render's, smallest multiplier 1), without exposure.
@@ -102,14 +113,16 @@ impl ToneGuide {
             ((w0 as f64 * scale).round() as usize).max(1),
             ((h0 as f64 * scale).round() as usize).max(1),
         );
-        // Average linear luminance over each guide pixel's area, then take the log.
-        let y: Vec<[f32; 1]> = pixels
-            .map(|p| [(luma[0] * p[0] + luma[1] * p[1] + luma[2] * p[2]).max(0.0)])
-            .collect();
-        let small = crate::develop::area_resample(&y, w0, h0, w, h);
-        let i: Vec<f32> = small
+        // Average camera RGB over each guide pixel's area.
+        let rgb: Vec<[f32; 3]> = pixels.map(|p| p.map(|c| c.max(0.0))).collect();
+        let small = crate::develop::area_resample(&rgb, w0, h0, w, h);
+        let y: Vec<f32> = small
             .iter()
-            .map(|[v]| {
+            .map(|p| luma[0] * p[0] + luma[1] * p[1] + luma[2] * p[2])
+            .collect();
+        let log_y: Vec<f32> = y
+            .iter()
+            .map(|v| {
                 if *v > 0.0 {
                     v.log2().max(FLOOR_LOG2)
                 } else {
@@ -117,17 +130,24 @@ impl ToneGuide {
                 }
             })
             .collect();
+        let tone = guided_coefficients(&log_y, w, h, RADIUS, EPS);
+        let (atmosphere, haze) = haze_coefficients(&small, &y, luma, w, h);
         ToneGuide {
             width: w,
             height: h,
-            coeffs: guided_coefficients(&i, w, h, RADIUS, EPS),
+            coeffs: tone
+                .into_iter()
+                .zip(haze)
+                .map(|(t, hz)| [t[0], t[1], hz[0], hz[1]])
+                .collect(),
+            atmosphere,
         }
     }
 
     /// Bilinear lookup at guide pixel coordinates (pixel centers at `n + 0.5` map to
     /// `n`), clamped at the borders. The GPU shader does exactly this.
     #[inline]
-    pub fn sample(&self, gx: f32, gy: f32) -> [f32; 2] {
+    pub fn sample(&self, gx: f32, gy: f32) -> [f32; 4] {
         let (w, h) = (self.width, self.height);
         let x = gx.clamp(0.0, (w - 1) as f32);
         let y = gy.clamp(0.0, (h - 1) as f32);
@@ -135,8 +155,9 @@ impl ToneGuide {
         let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
         let (tx, ty) = (x - x0 as f32, y - y0 as f32);
         let at = |x: usize, y: usize| self.coeffs[y * w + x];
-        let lerp =
-            |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let lerp = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+            std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)
+        };
         lerp(
             lerp(at(x0, y0), at(x1, y0), tx),
             lerp(at(x0, y1), at(x1, y1), tx),
@@ -156,6 +177,7 @@ impl ToneGuide {
                 (rect[3] - rect[1]) * gh / height.max(1) as f32,
             ],
             offset: [rect[0] * gw - 0.5, rect[1] * gh - 0.5],
+            atmosphere: self.atmosphere,
         }
     }
 }
@@ -165,6 +187,8 @@ impl ToneGuide {
 pub struct GuideMap {
     pub scale: [f32; 2],
     pub offset: [f32; 2],
+    /// The guide's haze color (camera RGB), for dehaze.
+    pub atmosphere: [f32; 3],
 }
 
 impl GuideMap {
@@ -175,6 +199,100 @@ impl GuideMap {
             (y as f32 + 0.5) * self.scale[1] + self.offset[1],
         )
     }
+}
+
+/// Dark-channel-prior haze (He et al. 2009) at guide resolution: the atmospheric light
+/// (camera RGB) and guided-filter coefficients of the transmission map against linear
+/// guide luminance, so a full-resolution pixel's transmission is `ha · Y + hb`.
+fn haze_coefficients(
+    rgb: &[[f32; 3]],
+    y: &[f32],
+    luma: [f32; 3],
+    w: usize,
+    h: usize,
+) -> ([f32; 3], Vec<[f32; 2]>) {
+    let n = w * h;
+    let dark_raw: Vec<f32> = min_filter(
+        &rgb.iter()
+            .map(|p| p[0].min(p[1]).min(p[2]))
+            .collect::<Vec<_>>(),
+        w,
+        h,
+        DARK_RADIUS,
+    );
+    // Atmospheric light: the mean color of the haziest 0.1% (highest dark channel).
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| dark_raw[b].total_cmp(&dark_raw[a]));
+    let top = (n / 1000).max(1);
+    let mut a = [0.0f32; 3];
+    for &i in &order[..top] {
+        for c in 0..3 {
+            a[c] += rgb[i][c] / top as f32;
+        }
+    }
+    let a = a.map(|c| c.max(1e-4));
+    let dark = min_filter(
+        &rgb.iter()
+            .map(|p| (p[0] / a[0]).min(p[1] / a[1]).min(p[2] / a[2]))
+            .collect::<Vec<_>>(),
+        w,
+        h,
+        DARK_RADIUS,
+    );
+    let t: Vec<f32> = dark
+        .iter()
+        .map(|d| (1.0 - HAZE_OMEGA * d).clamp(0.0, 1.0))
+        .collect();
+    // Refine with luminance relative to the haze's, then fold that scale into `a`.
+    let y_a = (luma[0] * a[0] + luma[1] * a[1] + luma[2] * a[2]).max(1e-6);
+    let guide: Vec<f32> = y.iter().map(|v| v / y_a).collect();
+    let coeffs = guided_filter(&guide, &t, w, h, RADIUS, HAZE_EPS)
+        .into_iter()
+        .map(|[ca, cb]| [ca / y_a, cb])
+        .collect();
+    (a, coeffs)
+}
+
+/// Minimum over the `(2r+1)²` window (separable).
+fn min_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut rows = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+            rows[y * w + x] = v[y * w + x0..y * w + x1]
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+        }
+    }
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+        for x in 0..w {
+            out[y * w + x] = (y0..y1)
+                .map(|yy| rows[yy * w + x])
+                .fold(f32::INFINITY, f32::min);
+        }
+    }
+    out
+}
+
+/// Guided filter of `p` by guide `i` (He et al. 2010): per-pixel `(a, b)` with
+/// `q = a · I + b`, box-averaged.
+fn guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<[f32; 2]> {
+    let ip: Vec<f32> = i.iter().zip(p).map(|(a, b)| a * b).collect();
+    let ii: Vec<f32> = i.iter().map(|v| v * v).collect();
+    let (mean_i, mean_p) = (box_filter(i, w, h, r), box_filter(p, w, h, r));
+    let (mean_ip, mean_ii) = (box_filter(&ip, w, h, r), box_filter(&ii, w, h, r));
+    let (mut a, mut b) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
+    for k in 0..w * h {
+        let cov = mean_ip[k] - mean_i[k] * mean_p[k];
+        let var = (mean_ii[k] - mean_i[k] * mean_i[k]).max(0.0);
+        a[k] = cov / (var + eps);
+        b[k] = mean_p[k] - a[k] * mean_i[k];
+    }
+    let (a, b) = (box_filter(&a, w, h, r), box_filter(&b, w, h, r));
+    a.into_iter().zip(b).map(|(a, b)| [a, b]).collect()
 }
 
 /// Self-guided filter coefficients (He et al. 2010, eqs. 5–6), with the coefficients
@@ -293,7 +411,7 @@ mod tests {
         assert_eq!((g.width, g.height), (GUIDE_EDGE, 171));
         let luma = guide_luma(&scene.color);
         let l = log_luma(luma, [0.18; 3]);
-        let [a, b] = g.sample(100.3, 50.7);
+        let [a, b, _, _] = g.sample(100.3, 50.7);
         assert!(
             (a * l + b - l).abs() < 1e-3,
             "flat base should equal the input"

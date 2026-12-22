@@ -27,7 +27,7 @@ use safelight_pipeline::local::{GuideMap, ToneGuide};
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 29 * 16;
+const UNIFORM_LEN: usize = 31 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
@@ -37,7 +37,7 @@ pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (29 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (31 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -100,6 +100,11 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap) -> Vec<u8> {
         v.extend_from_slice(&band);
         v.push(0.0);
     }
+    let (luma, amount) = plan.dehaze.unwrap_or(([0.0; 3], 0.0));
+    v.extend_from_slice(&map.atmosphere);
+    v.push(amount);
+    v.extend_from_slice(&luma);
+    v.push(if plan.dehaze.is_some() { 1.0 } else { 0.0 });
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -422,6 +427,7 @@ impl Renderer {
             map: GuideMap {
                 scale: [0.0; 2],
                 offset: [0.0; 2],
+                atmosphere: [0.0; 3],
             },
         }
     }
@@ -465,7 +471,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg32Float,
+            format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -480,7 +486,7 @@ impl Renderer {
             queue,
             &guide_texture,
             &guide_bytes,
-            guide_size.width * 8,
+            guide_size.width * 16,
             guide_size,
         );
         self.map = guide.map(width as usize, height as usize, rect);

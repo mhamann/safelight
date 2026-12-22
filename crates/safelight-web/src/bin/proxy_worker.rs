@@ -4,7 +4,8 @@
 //! buffer transferred (not copied): `{ req, width, height, color, displayReferred, rgba }`
 //! where `color` is `xyz_to_cam` (9, row-major), `as_shot` (3), `baseline_exposure` (1)
 //! and `rgba` holds RGBA half floats, plus the tone guide for local highlights/shadows
-//! as `guideWidth`, `guideHeight` and `guide` (interleaved a, b floats); or
+//! as `guideWidth`, `guideHeight`, `guide` (interleaved a, b, ha, hb floats) and
+//! `atmosphere` (3 floats); or
 //! `{ req, error }`.
 
 use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array};
@@ -64,6 +65,11 @@ async fn handle(scope: DedicatedWorkerGlobalScope, req: JsValue, url: String) {
             set(&reply, "guideWidth", &(guide.width as u32).into());
             set(&reply, "guideHeight", &(guide.height as u32).into());
             set(&reply, "guide", &coeffs.buffer());
+            set(
+                &reply,
+                "atmosphere",
+                &Float32Array::from(&guide.atmosphere[..]),
+            );
             transfer.push(&coeffs.buffer());
             let pixels = Uint8Array::from(&rgba[..]);
             set(&reply, "rgba", &pixels.buffer());

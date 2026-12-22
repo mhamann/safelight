@@ -285,6 +285,7 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
         texture: num("Texture").unwrap_or(0.0),
     };
     s.clarity = num("Clarity2012").unwrap_or(0.0);
+    s.dehaze = num("Dehaze").unwrap_or(0.0);
 
     // Point curves: Lightroom's 0–255 points, applied in Safelight's display space.
     let points = |k: &str| match lua.get(k) {
@@ -320,8 +321,7 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
     }
 
     // What Lightroom has that Safelight doesn't map yet.
-    let checks: [(&'static str, bool); 9] = [
-        ("dehaze", set("Dehaze")),
+    let checks: [(&'static str, bool); 8] = [
         (
             "parametric curve",
             [
@@ -493,6 +493,7 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
             "CameraProfile",
             "ConvertToGrayscale",
             "Clarity2012",
+            "Dehaze",
         ]),
         highlight_mode: false,
         crop: has("HasCrop"),
