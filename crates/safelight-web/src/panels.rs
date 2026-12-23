@@ -56,8 +56,10 @@ pub fn Sidebar(app: App) -> impl IntoView {
                                 s.collections.iter().map(|c| {
                                     let depth = c.path.matches('/').count();
                                     let is_group = c.kind == safelight_core::CollectionKind::Group;
+                                    let is_smart = c.kind == safelight_core::CollectionKind::Smart;
                                     let source = Source::Collection(c.id);
                                     let s2 = source.clone();
+                                    let (id, name) = (c.id, c.path.clone());
                                     view! {
                                         <li
                                             class="nav-item"
@@ -66,8 +68,21 @@ pub fn Sidebar(app: App) -> impl IntoView {
                                             style:padding-left=format!("{}px", 12 + depth * 14)
                                             on:click=move |_| app.source.set(source.clone())
                                         >
-                                            <span class="nav-label">{c.name.clone()}</span>
+                                            <span class="nav-label">
+                                                {is_smart.then(|| view! { <span class="smart-mark" title="Smart collection: shows whatever matches its search">"⚙ "</span> })}
+                                                {c.name.clone()}
+                                            </span>
                                             <span class="count">{(!is_group).then(|| c.photo_count.to_string())}</span>
+                                            <button class="nav-action" title="Delete this collection (photos stay in the library)"
+                                                on:click=move |ev| {
+                                                    ev.stop_propagation();
+                                                    if confirm(&format!("Delete the collection “{name}”? The photos stay in the library.")) {
+                                                        if app.source.get_untracked() == Source::Collection(id) {
+                                                            app.source.set(Source::All);
+                                                        }
+                                                        api::fire(Request::DeleteCollection { collection: id });
+                                                    }
+                                                }>"✕"</button>
                                         </li>
                                     }
                                 }).collect_view()

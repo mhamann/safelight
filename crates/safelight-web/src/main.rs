@@ -48,6 +48,40 @@ fn Root() -> impl IntoView {
     }
 }
 
+/// Save the current view as a smart collection, named by the user.
+fn save_smart_collection(app: App) {
+    let filter = app.filter_untracked();
+    let suggestion = match (filter.text.as_deref(), &filter.keyword, &filter.folder) {
+        (Some(t), _, _) => format!("Smart/{t}"),
+        (_, Some(k), _) => format!("Smart/{k}"),
+        (_, _, Some(f)) => format!("Smart/{}", util::base_name(f)),
+        _ => "Smart/New".to_owned(),
+    };
+    let Some(path) = web_sys::window()
+        .and_then(|w| {
+            w.prompt_with_message_and_default(
+                "Save as a smart collection (use / for groups):",
+                &suggestion,
+            )
+            .ok()
+        })
+        .flatten()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
+    leptos::task::spawn_local(async move {
+        if let Ok(safelight_protocol::Response::Changed { count }) =
+            api::request(safelight_protocol::Request::SaveSmartCollection { path, filter }).await
+        {
+            app.search.set(String::new());
+            app.min_rating.set(0);
+            app.source.set(state::Source::Collection(count as i64));
+        }
+    });
+}
+
 /// Ask the server who we are; while it can't be reached (the installed app opened
 /// offline, the server restarting), say so and keep trying.
 fn check_server(phase: RwSignal<Phase>) {
@@ -228,6 +262,8 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                         <option value="rating">"Rating"</option>
                         <option value="imported">"Import order"</option>
                     </select>
+                    <button class="mini-btn" title="Save this view (where you are, the search and the rating filter) as a smart collection: it keeps showing whatever matches"
+                        on:click=move |_| save_smart_collection(app)>"Save view…"</button>
                     <input
                         class="size"
                         type="range"

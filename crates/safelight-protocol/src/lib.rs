@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 33;
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -80,6 +80,17 @@ pub enum Request {
     },
     RemoveFromCollection {
         ids: Vec<PhotoId>,
+        collection: CollectionId,
+    },
+    /// Save a search as a smart collection at `path` (created, or its search
+    /// replaced). Answered with `Changed`; everyone gets `LibraryChanged`.
+    SaveSmartCollection {
+        path: String,
+        filter: PhotoFilter,
+    },
+    /// Delete a collection (and those inside it); photos are untouched. Answered
+    /// with `Changed`; everyone gets `LibraryChanged`.
+    DeleteCollection {
         collection: CollectionId,
     },
     /// Rescan every root in the background; progress arrives as events.

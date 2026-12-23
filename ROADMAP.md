@@ -47,7 +47,7 @@ Benchmarks (M2 Max, local SSD, 1,215 photos / 22 GB, mostly DNG):
 Remaining for Stage 1:
 - [ ] XMP sidecars: read on import; optionally write ratings/keywords back for interop.
 - [x] Videos (MOV/MP4): catalog with poster frames. *(Stage 7 Slice AG.)*
-- [ ] Smart collections (store a `PhotoFilter` as JSON; the schema already allows it).
+- [x] Smart collections. *(Stage 7 Slice AH.)*
 - [x] Filesystem watcher (`notify`) so new imports appear without a manual scan. *(Stage 7 Slice AE.)*
 - [x] HEIF/AVIF decode (phone photos). *(Stage 7 Slice AF.)*
 - [ ] Bounded worker memory for low-RAM NAS boxes (cap concurrent full-size decodes).
@@ -1355,6 +1355,23 @@ Lightroom edits that use them carry over):
 - Not yet: transcoding (Chrome can't play HEVC), trimming. Importing from a card
       still reads a video into memory to copy it.
 - Protocol 33 (`MediaKind::Video`, `GridItem.duration`, `PhotoMetadata.duration`).
+
+### Slice AH: smart collections ✅
+
+- [x] A smart collection is a saved search (`collections.query`, JSON `PhotoFilter`
+      without paging): it always shows whatever matches, new photos included, and
+      its count is live. Filtering by it ANDs its search into the query, so it
+      combines with other filters; one may refer to another (four deep; a cycle
+      matches nothing). Photos can't be added to it by hand.
+- [x] Web: "Save view…" in the toolbar saves where you are (folder, keyword,
+      collection), the search and the rating filter, under a name you give
+      ("Smart/…" suggested; `/` makes groups), then opens it. Smart collections
+      show ⚙ in the sidebar. Any collection can be deleted from the sidebar (✕ on
+      hover, after asking; photos stay).
+- [x] MCP: `save_smart_collection` (search_photos' filters plus a path).
+- [x] Tests: following the library as ratings change; combined filters; no manual
+      adds; nesting and cycles; the MCP tool.
+- Protocol 34 (`SaveSmartCollection`, `DeleteCollection`).
 
 ## Findings log
 

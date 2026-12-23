@@ -561,3 +561,9 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .badge.video { font-size: 11px; background: #000a; border-radius: 3px; padding: 0 4px; }
 .loupe-frame.video { display: flex; align-items: center; justify-content: center; background: none; }
 .loupe-frame.video video { max-width: 100%; max-height: 100%; background: #000; }
+
+.mini-btn {
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); white-space: nowrap;
+}
+.mini-btn:hover { color: var(--text); border-color: var(--accent); }
+.smart-mark { color: var(--accent); }

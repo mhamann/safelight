@@ -300,6 +300,42 @@ impl Catalog {
         Ok(names.join("/"))
     }
 
+    /// Save a search as a smart collection (created, or its search replaced): it
+    /// always holds the photos matching `filter` (paging and sorting aside).
+    pub fn save_smart_collection(
+        &mut self,
+        path: &str,
+        filter: &safelight_core::PhotoFilter,
+    ) -> Result<CollectionId> {
+        let id = self.ensure_collection(path, CollectionKind::Smart)?;
+        let mut f = filter.clone();
+        f.limit = None;
+        f.offset = None;
+        if f.collection == Some(id) {
+            f.collection = None;
+        }
+        let json = serde_json::to_string(&f).map_err(|e| CatalogError::Invalid(e.to_string()))?;
+        self.conn.execute(
+            "UPDATE collections SET query = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        Ok(id)
+    }
+
+    /// A smart collection's search (`None` for other collections).
+    pub fn smart_filter(&self, id: CollectionId) -> Result<Option<safelight_core::PhotoFilter>> {
+        let query: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT query FROM collections WHERE id = ?1 AND kind = 'smart'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(query.and_then(|q| serde_json::from_str(&q).ok()))
+    }
+
     pub fn collections(&self) -> Result<Vec<CollectionInfo>> {
         let rows: Vec<(i64, Option<i64>, String, String, u64)> = self
             .conn
@@ -321,7 +357,14 @@ impl Catalog {
                     path: self.collection_path(id)?,
                     name,
                     kind: kind.parse().unwrap_or(CollectionKind::Manual),
-                    photo_count,
+                    // A smart collection holds what its search finds.
+                    photo_count: match self.smart_filter(id)? {
+                        Some(_) => self.count(&safelight_core::PhotoFilter {
+                            collection: Some(id),
+                            ..Default::default()
+                        })?,
+                        None => photo_count,
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -472,5 +515,97 @@ mod tests {
         cat.delete_collection(group).unwrap();
         assert!(cat.collections().unwrap().is_empty());
         assert_eq!(cat.stats().unwrap().photos, 1);
+    }
+}
+
+#[cfg(test)]
+mod smart_tests {
+    use crate::test_util::write_jpeg;
+    use crate::{Catalog, ScanOptions};
+    use safelight_core::{CollectionKind, PhotoFilter, RatingFilter};
+
+    #[test]
+    fn smart_collections_follow_their_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Pictures");
+        for i in 1..=3u8 {
+            write_jpeg(&lib.join(format!("{i}.jpg")), i);
+        }
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&lib, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        let ids: Vec<_> = cat
+            .query(&PhotoFilter::default())
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        cat.set_rating(&ids[..1], 5).unwrap();
+        let best = cat
+            .save_smart_collection(
+                "Smart/Best",
+                &PhotoFilter {
+                    rating: Some(RatingFilter::AtLeast(4)),
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let in_best = |cat: &Catalog| {
+            cat.count(&PhotoFilter {
+                collection: Some(best),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(in_best(&cat), 1);
+        // It follows the library: rate another and it's in.
+        cat.set_rating(&ids[1..2], 4).unwrap();
+        assert_eq!(in_best(&cat), 2);
+        let info = cat.collections().unwrap();
+        let b = info.iter().find(|c| c.id == best).unwrap();
+        assert_eq!(
+            (b.kind, b.photo_count, b.path.as_str()),
+            (CollectionKind::Smart, 2, "Smart/Best")
+        );
+        // Combined with other filters; photos can't be added to it by hand.
+        assert_eq!(
+            cat.count(&PhotoFilter {
+                collection: Some(best),
+                rating: Some(RatingFilter::Exactly(5)),
+                ..Default::default()
+            })
+            .unwrap(),
+            1
+        );
+        assert!(cat.add_to_collection(best, &ids[2..]).is_err());
+        // A smart collection of a smart collection works; a cycle matches nothing.
+        let inner = cat
+            .save_smart_collection(
+                "Smart/Five",
+                &PhotoFilter {
+                    collection: Some(best),
+                    rating: Some(RatingFilter::Exactly(5)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cat.count(&PhotoFilter {
+                collection: Some(inner),
+                ..Default::default()
+            })
+            .unwrap(),
+            1
+        );
+        cat.save_smart_collection(
+            "Smart/Best",
+            &PhotoFilter {
+                collection: Some(inner),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(in_best(&cat), 0);
     }
 }

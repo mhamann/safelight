@@ -88,6 +88,12 @@ impl Where {
 
 impl Catalog {
     fn build_where(&self, f: &PhotoFilter) -> Result<Where> {
+        self.build_where_at(f, 0)
+    }
+
+    /// `depth`: how many smart collections deep (a smart collection may refer to
+    /// another; a cycle stops matching rather than looping).
+    fn build_where_at(&self, f: &PhotoFilter, depth: usize) -> Result<Where> {
         let mut w = Where {
             clauses: Vec::new(),
             params: Vec::new(),
@@ -178,7 +184,20 @@ impl Catalog {
                 );
             }
         }
-        if let Some(c) = f.collection {
+        if let Some(c) = f.collection
+            && let Some(smart) = self.smart_filter(c)?
+        {
+            // A smart collection: its saved search, ANDed in.
+            if depth < 4 {
+                let inner = self.build_where_at(&smart, depth + 1)?;
+                for clause in inner.clauses {
+                    w.clauses.push(clause);
+                }
+                w.params.extend(inner.params);
+            } else {
+                w.push("0", vec![]);
+            }
+        } else if let Some(c) = f.collection {
             w.push(
                 "EXISTS (SELECT 1 FROM collection_photos cp WHERE cp.photo_id = p.id AND cp.collection_id IN (
                     WITH RECURSIVE c(id) AS (SELECT ? UNION SELECT x.id FROM collections x JOIN c ON x.parent_id = c.id)

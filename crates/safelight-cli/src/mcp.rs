@@ -122,6 +122,20 @@ fn tools() -> Value {
             }}
         },
         {
+            "name": "save_smart_collection",
+            "description": "Save a search as a smart collection: it keeps showing whatever matches (new photos included). Takes search_photos' filters plus `collection_path` (e.g. \"Smart/Best of 2026\"); saving to an existing smart collection replaces its search.",
+            "inputSchema": {"type": "object", "properties": {
+                "collection_path": {"type": "string"},
+                "text": {"type": "string"}, "rating": {"type": "string"},
+                "flag": {"type": "string", "enum": ["pick", "reject", "none"]},
+                "color_label": {"type": "string", "enum": ["red", "yellow", "green", "blue", "purple"]},
+                "camera": {"type": "string"}, "lens": {"type": "string"},
+                "folder": {"type": "string"}, "keyword": {"type": "string"},
+                "collection": {"type": "string"},
+                "from": {"type": "string"}, "to": {"type": "string"}
+            }, "required": ["collection_path"]}
+        },
+        {
             "name": "get_photo",
             "description": "Everything about one photo: files, camera settings, rating, keywords, collections, caption, and a summary of its edit.",
             "annotations": ro,
@@ -274,6 +288,18 @@ fn date(s: &str, end: bool) -> Result<chrono::NaiveDateTime> {
 fn call(cat: &mut Catalog, name: &str, args: &Value) -> Result<Value> {
     match name {
         "search_photos" => search(cat, args),
+        "save_smart_collection" => {
+            let path = arg_str(args, "collection_path").context("`collection_path` is required")?;
+            let f = filter_from(cat, args)?;
+            let id = cat.save_smart_collection(path, &f)?;
+            let n = cat.count(&PhotoFilter {
+                collection: Some(id),
+                ..Default::default()
+            })?;
+            text(format!(
+                "saved smart collection {path}: {n} photos match now"
+            ))
+        }
         "get_photo" => {
             let id = one_id(args)?;
             let d = cat.photo(id)?;
@@ -457,7 +483,8 @@ fn call(cat: &mut Catalog, name: &str, args: &Value) -> Result<Value> {
     }
 }
 
-fn search(cat: &Catalog, args: &Value) -> Result<Value> {
+/// The filter `search_photos`' arguments describe.
+fn filter_from(cat: &Catalog, args: &Value) -> Result<PhotoFilter> {
     let mut f = PhotoFilter {
         text: arg_str(args, "text").map(str::to_owned),
         camera: arg_str(args, "camera").map(str::to_owned),
@@ -501,6 +528,11 @@ fn search(cat: &Catalog, args: &Value) -> Result<Value> {
         Some("imported") => safelight_core::SortOrder::ImportOrder,
         _ => safelight_core::SortOrder::CaptureTime,
     };
+    Ok(f)
+}
+
+fn search(cat: &Catalog, args: &Value) -> Result<Value> {
+    let f = filter_from(cat, args)?;
     let total = cat.count(&PhotoFilter {
         limit: None,
         offset: None,
@@ -821,6 +853,15 @@ mod tests {
             &mut cat,
             "collect_photos",
             json!({"ids": [id], "collection": "Best"}),
+        );
+        let saved = tool(
+            &mut cat,
+            "save_smart_collection",
+            json!({"collection_path": "Smart/Four up", "rating": ">=4"}),
+        );
+        assert!(
+            saved["text"].as_str().unwrap().contains("1 photos match"),
+            "{saved}"
         );
         let rated = tool(
             &mut cat,

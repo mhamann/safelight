@@ -543,6 +543,20 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 })
                 .await
         }
+        Request::SaveSmartCollection { path, filter } => {
+            let id = state
+                .write(move |c| c.save_smart_collection(&path, &filter))
+                .await?;
+            state.emit(Event::LibraryChanged);
+            Ok(Response::Changed { count: id as u64 })
+        }
+        Request::DeleteCollection { collection } => {
+            state
+                .write(move |c| c.delete_collection(collection))
+                .await?;
+            state.emit(Event::LibraryChanged);
+            Ok(Response::Changed { count: 1 })
+        }
         Request::RemoveFromCollection { ids, collection } => {
             state
                 .edit(ids, true, move |c, ids| {
