@@ -1247,6 +1247,30 @@ Lightroom edits that use them carry over):
       scrolling, both drawers, Develop, the service worker active and caching the
       build, and the offline start.
 
+### Slice AC: desktop app (Tauri) ✅
+
+- [x] `crates/safelight-desktop` (Tauri 2): the server runs inside the app on a free
+      port of 127.0.0.1, and the web app opens in a native window. Not in the
+      workspace's default members (it pulls in a webview toolkit); build it with
+      `cargo tauri build` in that crate (`cargo install tauri-cli --version ^2`), or
+      run it from source with `cargo run -p safelight-desktop`.
+- [x] **No password on your own computer:** the app makes a secret at each launch and
+      opens `/auth/local?token=…`, which signs the window in as the library's first
+      account. Only with that secret, and only from this machine (not through a
+      proxy); the plain server has no such sign-in (`ServerConfig.local_token`).
+      With no account yet, it opens account creation.
+- [x] The library is `$SAFELIGHT_CATALOG` or the CLI's default. The web app is
+      bundled (`Resources/web`; `trunk build` runs before bundling). Exports save to
+      Downloads without overwriting. Icons from the PWA's.
+- [x] Server: `serve_on(config, listener, stop)` serves on a listener already bound.
+- [x] Tests: the desktop sign-in (right secret from this machine → the first
+      account; a wrong or missing secret, a proxied request, or a server without a
+      secret → 403, no cookie); download names; secrets. Checked: `Safelight.app`
+      (48 MB) starts its server, serves its bundled web app, and its window signs
+      in and connects.
+- Not yet: code signing and notarization (macOS warns on first open), auto-update,
+      Windows/Linux builds (configured, not tried).
+
 ## Findings log
 
 - **rawler's DNG decoder ignores `dummy`** and decompresses the full sensor image just to

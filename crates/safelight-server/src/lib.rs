@@ -54,6 +54,9 @@ pub struct ServerConfig {
     pub secure_cookies: bool,
     /// Disk budget for editing proxies (`<catalog>.proxies/`).
     pub proxy_cache_bytes: u64,
+    /// A secret the desktop app opens `/auth/local?token=…` with, to be signed in
+    /// without a password (from this machine only). `None`: no such sign-in.
+    pub local_token: Option<String>,
 }
 
 pub struct AppState {
@@ -856,6 +859,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))
+        .route("/auth/local", get(auth::local))
         .route("/auth/setup", post(auth::setup))
         .route("/auth/logout", post(auth::logout))
         .with_state(state);
@@ -869,7 +873,27 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
     app.layer(CompressionLayer::new().compress_when(predicate))
 }
 
+impl AppState {
+    /// The desktop app's sign-in secret ([`ServerConfig::local_token`]).
+    pub fn set_local_token(&self, token: Option<&str>) {
+        self.auth.set_local_token(token);
+    }
+}
+
 pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(config.addr).await?;
+    serve_on(config, listener, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// [`serve`] on a listener already bound (`config.addr` is ignored), until `stop`.
+pub async fn serve_on(
+    config: ServerConfig,
+    listener: tokio::net::TcpListener,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     let state = AppState::open_with(&config.catalog, config.readers, config.secure_cookies)
         .map_err(|e: CatalogError| anyhow::anyhow!(e))?;
     state.set_proxy_cache_bytes(config.proxy_cache_bytes);
@@ -892,16 +916,14 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     {
         tracing::warn!("web app not found; serving the API only");
     }
+    state.auth.set_local_token(config.local_token.as_deref());
     let app = router(state, config.web_dir.as_deref());
-    let listener = tokio::net::TcpListener::bind(config.addr).await?;
     tracing::info!("Safelight listening on http://{}", listener.local_addr()?);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(stop)
     .await?;
     Ok(())
 }

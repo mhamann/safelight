@@ -1,0 +1,27 @@
+[package]
+name = "safelight-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safelight as a desktop app: the server and the web app in one window"
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+getrandom = "0.4.4"
+safelight-server = { version = "0.1.0", path = "../safelight-server" }
+tauri = { version = "2.13.1", features = [] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "safelight-desktop"
+path = "src/main.rs"

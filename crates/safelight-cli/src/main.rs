@@ -574,6 +574,7 @@ fn run(cli: Cli) -> Result<()> {
             scan_on_start: scan,
             secure_cookies,
             proxy_cache_bytes: proxy_cache_mb << 20,
+            local_token: None,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
     }

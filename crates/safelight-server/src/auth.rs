@@ -187,6 +187,8 @@ pub struct Auth {
     failures: Mutex<HashMap<IpAddr, Failures>>,
     /// Always mark cookies `Secure` (set when serving over HTTPS directly).
     pub secure_cookies: bool,
+    /// Hash of the desktop app's sign-in secret ([`crate::ServerConfig::local_token`]).
+    local_token: Mutex<Option<[u8; 32]>>,
 }
 
 impl Auth {
@@ -195,7 +197,32 @@ impl Auth {
             cache: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             secure_cookies,
+            local_token: Mutex::new(None),
         }
+    }
+
+    pub fn set_local_token(&self, token: Option<&str>) {
+        *self
+            .local_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            token.filter(|t| t.len() >= 32).map(token_hash);
+    }
+
+    fn local_token_matches(&self, token: &str) -> bool {
+        let Some(expected) = *self
+            .local_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        else {
+            return false;
+        };
+        // Compare hashes in constant time.
+        let got = token_hash(token);
+        got.iter()
+            .zip(expected)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
     }
 
     fn revoke(&self, token_hash: &[u8; 32]) {
@@ -429,6 +456,49 @@ pub async fn login(
     };
     state.auth.clear_failures(ip);
     finish_login(&state, &headers, user.user_id, user.username).await
+}
+
+/// `GET /auth/local?token=…`: the desktop app's window signing in. With the app's
+/// secret, from this machine, it starts a session for the library's first account
+/// and goes to the app (with no account yet, to creating one, which is allowed
+/// locally anyway).
+pub async fn local(
+    State(state): State<Arc<AppState>>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    let token = query.get("token").map(String::as_str).unwrap_or("");
+    if !is_local(peer, &headers) || !state.auth.local_token_matches(token) {
+        return error(StatusCode::FORBIDDEN, "not allowed");
+    }
+    let home = || {
+        (
+            StatusCode::SEE_OTHER,
+            [(header::LOCATION, HeaderValue::from_static("/"))],
+        )
+            .into_response()
+    };
+    let Some(user) = state
+        .read(|c| c.users())
+        .await
+        .ok()
+        .and_then(|u| u.into_iter().min_by_key(|u| u.id))
+    else {
+        return home();
+    };
+    let agent = Some("Safelight desktop".to_owned());
+    match state.start_session(user.id, agent).await {
+        Ok(session) => {
+            let mut res = home();
+            res.headers_mut().insert(
+                header::SET_COOKIE,
+                session_cookie(&session, wants_secure_cookie(&state, &headers)),
+            );
+            res
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn finish_login(

@@ -299,3 +299,53 @@ async fn setup_is_closed_once_an_account_exists() {
         409
     );
 }
+
+/// The desktop app signs its window in with its secret: from this machine, with the
+/// right secret, as the library's first account; never otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_sign_in_needs_the_secret_and_this_machine() {
+    let (_tmp, catalog) = fresh_catalog();
+    add_user(&catalog, "first", "correct horse battery");
+    add_user(&catalog, "second", "correct horse battery");
+    let secret = "0123456789abcdef0123456789abcdef-desktop";
+    let addr = start_with(&catalog, |s| s.set_local_token(Some(secret))).await;
+    let ok = http(addr, "GET", &format!("/auth/local?token={secret}"), &[], "").await;
+    assert_eq!(ok.status, 303);
+    assert_eq!(ok.header("location").as_deref(), Some("/"));
+    let session = ok.session_cookie().expect("signed in");
+    let who = http(
+        addr,
+        "GET",
+        "/auth/status",
+        &[("Cookie", &cookie(&session))],
+        "",
+    )
+    .await;
+    assert!(who.body.contains(r#""username":"first""#), "{}", who.body);
+    for (path, headers) in [
+        ("/auth/local?token=wrong-0123456789abcdef0123456789", vec![]),
+        ("/auth/local", vec![]),
+        (
+            &*format!("/auth/local?token={secret}"),
+            vec![("X-Forwarded-For", "203.0.113.7")],
+        ),
+    ] {
+        let r = http(addr, "GET", path, &headers, "").await;
+        assert_eq!(r.status, 403, "{path} {headers:?}");
+        assert!(r.session_cookie().is_none());
+    }
+    // A server without a secret has no such sign-in.
+    let plain = start(&catalog).await;
+    assert_eq!(
+        http(
+            plain,
+            "GET",
+            &format!("/auth/local?token={secret}"),
+            &[],
+            ""
+        )
+        .await
+        .status,
+        403
+    );
+}

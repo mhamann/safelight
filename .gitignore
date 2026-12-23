@@ -6,3 +6,4 @@
 .DS_Store
 crates/safelight-web/dist/
 *.proxies/
+crates/safelight-desktop/gen/

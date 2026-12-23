@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Safelight",
+  "identifier": "app.safelight.desktop",
+  "build": {
+    "beforeBuildCommand": "cd safelight-web && trunk build --release"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg", "msi", "deb", "appimage"],
+    "category": "Photography",
+    "shortDescription": "Photo library and raw editor",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../safelight-web/dist/": "web/"
+    }
+  }
+}
