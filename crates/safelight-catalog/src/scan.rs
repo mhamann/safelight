@@ -779,6 +779,8 @@ fn apply(
             insert_file(tx, photo_id, folder_id, &f, &hash)?;
             write_previews(previews_dir, photo_id, &previews)?;
             bump_preview_rev(tx, photo_id, &previews)?;
+            // Its XMP sidecar's rating, keywords... (and Camera Raw settings).
+            crate::xmp::take_in(tx, photo_id, &f.abs)?;
             fts::refresh(tx, photo_id)?;
             report.added += 1;
         }

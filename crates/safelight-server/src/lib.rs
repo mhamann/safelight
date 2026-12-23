@@ -64,6 +64,9 @@ pub struct ServerConfig {
     pub proxy_cache_bytes: u64,
     /// Watch the library's folders and rescan when files change.
     pub watch: bool,
+    /// Write ratings, labels, keywords, titles and captions into XMP sidecars beside
+    /// the photos as they change (for other apps).
+    pub write_xmp: bool,
     /// A secret the desktop app opens `/auth/local?token=…` with, to be signed in
     /// without a password (from this machine only). `None`: no such sign-in.
     pub local_token: Option<String>,
@@ -90,6 +93,8 @@ pub struct AppState {
     /// When `LibraryChanged` last went out (ms since the epoch), so changes noticed
     /// in the catalog that this server announced itself aren't announced twice.
     library_announced: std::sync::atomic::AtomicU64,
+    /// See [`ServerConfig::write_xmp`].
+    write_xmp: AtomicBool,
     /// Set by `CancelWork`; the running job checks it.
     cancel: AtomicBool,
 }
@@ -130,6 +135,7 @@ impl AppState {
             heavy: tokio::sync::Mutex::new(()),
             work: Mutex::new(None),
             library_announced: std::sync::atomic::AtomicU64::new(0),
+            write_xmp: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
         }))
     }
@@ -344,6 +350,20 @@ impl AppState {
                 Ok((count, items))
             })
             .await?;
+        if self.write_xmp.load(Ordering::Relaxed) {
+            let ids: Vec<PhotoId> = items.iter().map(|i| i.id).collect();
+            let state = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let cat = state.readers[0]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for id in ids {
+                    if let Err(e) = cat.write_sidecar(id) {
+                        tracing::warn!("photo {id}: writing its XMP sidecar: {e}");
+                    }
+                }
+            });
+        }
         if !items.is_empty() {
             self.emit(Event::PhotosChanged(items));
         }
@@ -1009,6 +1029,7 @@ pub async fn serve_on(
         tracing::warn!("web app not found; serving the API only");
     }
     state.auth.set_local_token(config.local_token.as_deref());
+    state.write_xmp.store(config.write_xmp, Ordering::Relaxed);
     let app = router(state, config.web_dir.as_deref());
     tracing::info!("Safelight listening on http://{}", listener.local_addr()?);
     axum::serve(

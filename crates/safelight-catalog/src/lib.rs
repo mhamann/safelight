@@ -30,6 +30,7 @@ pub mod looks;
 pub mod pano;
 mod query;
 mod scan;
+pub mod xmp;
 
 pub use develop::{HistoryEntry, Preset, PresetImportReport, Snapshot};
 pub use exclude::ExclusionImpact;

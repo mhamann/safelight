@@ -45,7 +45,7 @@ Benchmarks (M2 Max, local SSD, 1,215 photos / 22 GB, mostly DNG):
 - first import 4.3 s (5.1 GB/s, I/O-bound); no-change rescan 10 ms.
 
 Remaining for Stage 1:
-- [ ] XMP sidecars: read on import; optionally write ratings/keywords back for interop.
+- [x] XMP sidecars: read on import; optionally write ratings/keywords back for interop. *(Stage 7 Slice AJ.)*
 - [x] Videos (MOV/MP4): catalog with poster frames. *(Stage 7 Slice AG.)*
 - [x] Smart collections. *(Stage 7 Slice AH.)*
 - [x] Filesystem watcher (`notify`) so new imports appear without a manual scan. *(Stage 7 Slice AE.)*
@@ -1387,6 +1387,25 @@ Lightroom edits that use them carry over):
 - [x] Test: another connection rates and tags a photo; a signed-in client gets the
       rating and the library change.
 - Not yet: an open Develop view doesn't reload an edit changed elsewhere.
+
+### Slice AJ: XMP sidecars ✅
+
+- [x] **Read** when a photo is first cataloged: `name.xmp` beside it (either case, or
+      darktable's `name.ext.xmp`): rating (where the file had none), color label,
+      keywords (Lightroom's hierarchical ones as paths; flat ones not covered by
+      them), title, caption, and Camera Raw / Lightroom develop settings (mapped like
+      presets, recorded in history as "From XMP sidecar").
+- [x] **Write** (`Catalog::write_sidecar`): rating, label, keywords (`dc:subject` and
+      `lr:hierarchicalSubject`), title and caption go in; anything else in an
+      existing sidecar (Lightroom's develop settings) is kept; namespaces are added
+      as needed; rewriting is idempotent and atomic. Safelight's own edits aren't
+      written. `safelight write-xmp [targets]` writes them on demand;
+      `safelight serve --write-xmp` writes them as photos change.
+- Lightroom keeps a DNG's metadata inside the DNG and ignores sidecars for it.
+- [x] Tests: a Lightroom sidecar read (rating, label, keywords, title, develop);
+      writing keeps develop settings, removes a cleared label, escapes text, is
+      idempotent, and works from nothing; scanning takes a sidecar in, and writing
+      after a change updates it.
 
 ## Findings log
 

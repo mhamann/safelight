@@ -30,6 +30,7 @@ async fn outside_edits_are_pushed_live() {
         proxy_cache_bytes: 1 << 20,
         local_token: None,
         watch: false,
+        write_xmp: false,
     };
     tokio::spawn(safelight_server::serve_on(
         config,

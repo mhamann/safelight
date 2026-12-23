@@ -224,6 +224,10 @@ enum Command {
     Include { path: PathBuf },
     /// List excluded folders.
     Excluded,
+    /// Write photos' ratings, labels, keywords, titles and captions into XMP
+    /// sidecars beside them (all photos when none are given), keeping whatever else
+    /// a sidecar holds.
+    WriteXmp { targets: Vec<String> },
     /// Run a Model Context Protocol server on stdin/stdout, so an AI assistant
     /// (Claude Desktop, Claude Code...) can search, view, organize, edit and export
     /// this library. Add it to the assistant as a stdio server running `safelight mcp`.
@@ -252,6 +256,10 @@ enum Command {
         /// Don't watch the library's folders for new or changed photos.
         #[arg(long)]
         no_watch: bool,
+        /// Write ratings, labels, keywords, titles and captions into XMP sidecars
+        /// beside the photos as they change (for Lightroom, Bridge, darktable...).
+        #[arg(long)]
+        write_xmp: bool,
     },
     /// Manage accounts that can sign in to the web app.
     #[command(subcommand)]
@@ -596,6 +604,7 @@ fn run(cli: Cli) -> Result<()> {
         secure_cookies,
         proxy_cache_mb,
         no_watch,
+        write_xmp,
     } = cli.command
     {
         let web_dir = web_dir.or_else(|| {
@@ -612,6 +621,7 @@ fn run(cli: Cli) -> Result<()> {
             proxy_cache_bytes: proxy_cache_mb << 20,
             local_token: None,
             watch: !no_watch,
+            write_xmp,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
     }
@@ -1172,6 +1182,27 @@ fn run(cli: Cli) -> Result<()> {
             }
             let report = cat.scan(&path, &ScanOptions::default(), &mut |_| {})?;
             println!("included {}: {} photos added", path.display(), report.added);
+        }
+        Command::WriteXmp { targets } => {
+            let ids = if targets.is_empty() {
+                cat.query(&PhotoFilter::default())?
+                    .into_iter()
+                    .map(|p| p.id)
+                    .collect()
+            } else {
+                resolve_all(&cat, &targets)?
+            };
+            let (mut written, mut failed) = (0, 0);
+            for id in ids {
+                match cat.write_sidecar(id) {
+                    Ok(_) => written += 1,
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("photo {id}: {e}");
+                    }
+                }
+            }
+            println!("wrote {written} sidecars ({failed} failed)");
         }
         Command::Excluded => {
             for p in cat.excluded_folders()? {

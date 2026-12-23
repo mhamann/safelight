@@ -25,6 +25,7 @@ async fn new_photos_appear_on_their_own() {
         proxy_cache_bytes: 1 << 20,
         local_token: None,
         watch: true,
+        write_xmp: false,
     };
     tokio::spawn(safelight_server::serve_on(
         config,
