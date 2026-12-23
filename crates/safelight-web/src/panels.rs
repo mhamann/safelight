@@ -60,10 +60,28 @@ pub fn Sidebar(app: App) -> impl IntoView {
                                     let source = Source::Collection(c.id);
                                     let s2 = source.clone();
                                     let (id, name) = (c.id, c.path.clone());
+                                    let over = RwSignal::new(false);
+                                    let drop_path = c.path.clone();
+                                    let accepts = c.kind == safelight_core::CollectionKind::Manual;
                                     view! {
                                         <li
                                             class="nav-item"
                                             class:group=is_group
+                                            class:drop-over=move || over.get()
+                                            on:dragover=move |ev: web_sys::DragEvent| {
+                                                if accepts && crate::grid::dragging_photos(&ev) {
+                                                    ev.prevent_default();
+                                                    over.set(true);
+                                                }
+                                            }
+                                            on:dragleave=move |_| over.set(false)
+                                            on:drop=move |ev: web_sys::DragEvent| {
+                                                over.set(false);
+                                                if let Some(ids) = crate::grid::dropped_ids(&ev) {
+                                                    ev.prevent_default();
+                                                    api::fire(Request::AddToCollection { ids, collection: drop_path.clone() });
+                                                }
+                                            }
                                             class:active=move || app.source.get() == s2
                                             style:padding-left=format!("{}px", 12 + depth * 14)
                                             on:click=move |_| app.source.set(source.clone())
@@ -115,10 +133,27 @@ pub fn Sidebar(app: App) -> impl IntoView {
                                     let depth = k.path.matches('/').count();
                                     let source = Source::Keyword(k.path.clone());
                                     let s2 = source.clone();
+                                    let over = RwSignal::new(false);
+                                    let keyword = k.path.clone();
                                     view! {
                                         <li
                                             class="nav-item"
                                             class:active=move || app.source.get() == s2
+                                            class:drop-over=move || over.get()
+                                            on:dragover=move |ev: web_sys::DragEvent| {
+                                                if crate::grid::dragging_photos(&ev) {
+                                                    ev.prevent_default();
+                                                    over.set(true);
+                                                }
+                                            }
+                                            on:dragleave=move |_| over.set(false)
+                                            on:drop=move |ev: web_sys::DragEvent| {
+                                                over.set(false);
+                                                if let Some(ids) = crate::grid::dropped_ids(&ev) {
+                                                    ev.prevent_default();
+                                                    api::fire(Request::Tag { ids, keyword: keyword.clone() });
+                                                }
+                                            }
                                             style:padding-left=format!("{}px", 12 + depth * 14)
                                             on:click=move |_| app.source.set(source.clone())
                                         >

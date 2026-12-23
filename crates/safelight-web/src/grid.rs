@@ -126,6 +126,22 @@ pub fn Grid(app: App) -> impl IntoView {
     }
 }
 
+/// The drag-and-drop type carrying photo ids (comma-separated).
+pub const DRAG_TYPE: &str = "application/x-safelight-photos";
+
+/// The photo ids a drop carries, if it's photos.
+pub fn dropped_ids(ev: &web_sys::DragEvent) -> Option<Vec<safelight_core::PhotoId>> {
+    let data = ev.data_transfer()?.get_data(DRAG_TYPE).ok()?;
+    let ids: Vec<_> = data.split(',').filter_map(|s| s.parse().ok()).collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Whether a drag carries photos (its data isn't readable until the drop).
+pub fn dragging_photos(ev: &web_sys::DragEvent) -> bool {
+    ev.data_transfer()
+        .is_some_and(|dt| dt.types().includes(&DRAG_TYPE.into(), 0))
+}
+
 /// How long a press selects instead of opening (ms).
 const LONG_PRESS_MS: i32 = 450;
 
@@ -195,6 +211,19 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
             on:contextmenu=move |ev| {
                 if touch.get_value() {
                     ev.prevent_default();
+                }
+            }
+            // Drag onto a collection or keyword in the sidebar: this photo, or the
+            // selection if it's part of it.
+            draggable="true"
+            on:dragstart=move |ev: web_sys::DragEvent| {
+                let ids: Vec<safelight_core::PhotoId> = app.selection.with_untracked(|s| {
+                    if s.contains(&id) { s.iter().copied().collect() } else { vec![id] }
+                });
+                if let Some(dt) = ev.data_transfer() {
+                    let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                    let _ = dt.set_data(DRAG_TYPE, &list);
+                    dt.set_effect_allowed("copy");
                 }
             }
             on:click=move |ev| {

@@ -17,6 +17,10 @@ pub enum View {
     Grid,
     Loupe,
     Develop,
+    /// The focused photo beside a candidate (C).
+    Compare,
+    /// The selection tiled (N).
+    Survey,
 }
 
 /// What the library is showing (the sidebar selection).
@@ -95,6 +99,8 @@ pub struct App {
     /// On a phone, the sidebar or inspector slid over the photos (they don't fit
     /// beside them).
     pub drawer: RwSignal<Option<Drawer>>,
+    /// Compare's candidate (an index into `items`).
+    pub compare_with: RwSignal<Option<usize>>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -130,6 +136,7 @@ impl App {
             spot_mode: RwSignal::new(false),
             filmstrip: RwSignal::new(crate::filmstrip::remembered_open()),
             drawer: RwSignal::new(None),
+            compare_with: RwSignal::new(None),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }
@@ -254,6 +261,10 @@ impl App {
 
     /// Photos an action applies to: the selection, or else the focused photo.
     pub fn targets(&self) -> Vec<PhotoId> {
+        // Comparing or surveying: the active photo only (the selection is what's shown).
+        if matches!(self.view.get_untracked(), View::Compare | View::Survey) {
+            return self.focused_item().map(|i| vec![i.id]).unwrap_or_default();
+        }
         let sel = self.selection.get_untracked();
         if !sel.is_empty() {
             return sel.into_iter().collect();

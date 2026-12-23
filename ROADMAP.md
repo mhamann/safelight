@@ -246,8 +246,7 @@ Remaining for Stage 3:
       panic after Develop closes.
 - [x] Headless-Chrome acceptance: all of the above, plus wheel scrolling at a steady
       16.7 ms/frame with no long tasks.
-- Later, on the same strip: compare and survey views (side-by-side culling), dragging
-      photos onto collections.
+- *(Compare and survey views, dragging photos onto collections: Stage 7 Slice AM.)*
 
 ### Slice E: local tone mapping (process version 2) ✅
 
@@ -1435,6 +1434,22 @@ Lightroom edits that use them carry over):
       middle and last pages in 0.17 s (the whole list in 0.21 s server-side; the
       win is not sending and decoding megabytes before showing anything).
 - [x] Test: pages put together equal the whole query for every sort, with ties.
+
+### Slice AM: compare, survey, drag and drop ✅
+
+- [x] **Compare (C, ◫):** the focused photo beside a candidate, both at loupe size;
+      the arrows step the candidate through the selection (two or more selected) or
+      the shoot; clicking the candidate makes it the active one (they swap).
+- [x] **Survey (N, ⊞):** the selection tiled to fit; click a tile to make it active, ✕
+      on a tile drops it from the selection; the arrows move among them.
+- [x] In both, flags, ratings and labels go to the active photo only, not the whole
+      selection (as in Lightroom).
+- [x] **Drag and drop:** drag a photo (or the selection, if it's part of it) from the
+      grid onto a manual collection to add it, or onto a keyword to tag it; the
+      target highlights while dragging over.
+- [x] Checked in Chrome: Compare shows two with one active; Survey tiles a 4-photo
+      selection; P in Survey flags one photo; a drag carries the selection's ids.
+- Later: synchronized zoom in Compare.
 
 ## Findings log
 

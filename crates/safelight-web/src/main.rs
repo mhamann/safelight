@@ -4,6 +4,7 @@ mod adjust_panels;
 mod api;
 mod auth;
 mod crop_view;
+mod cull;
 mod detect;
 mod develop_panels;
 mod develop_view;
@@ -112,7 +113,7 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
         let prefix = match app.view.get() {
             View::Loupe => "photo",
             View::Develop => "develop",
-            View::Grid => "",
+            View::Grid | View::Compare | View::Survey => "",
         };
         let hash = match app.focus.get() {
             Some(i) if !prefix.is_empty() => app
@@ -227,6 +228,10 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                             on:click=move |_| app.view.set(View::Grid)>"▦"</button>
                         <button class:on=move || app.view.get() == View::Loupe title="Loupe (E)"
                             on:click=move |_| app.view.set(View::Loupe)>"▢"</button>
+                        <button class:on=move || app.view.get() == View::Compare title="Compare two photos (C)"
+                            on:click=move |_| app.view.set(View::Compare)>"◫"</button>
+                        <button class:on=move || app.view.get() == View::Survey title="Survey the selection (N)"
+                            on:click=move |_| app.view.set(View::Survey)>"⊞"</button>
                         <button class:on=move || app.view.get() == View::Develop title="Develop (D)"
                             on:click=move |_| app.view.set(View::Develop)>"◐"</button>
                     </div>
@@ -296,6 +301,8 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     {move || match app.view.get() {
                         View::Grid => view! { <Grid app=app /> }.into_any(),
                         View::Loupe => view! { <Loupe app=app /> }.into_any(),
+                        View::Compare => view! { <cull::Compare app=app /> }.into_any(),
+                        View::Survey => view! { <cull::Survey app=app /> }.into_any(),
                         View::Develop if !api::can_edit().get() => view! {
                             <div class="empty">"This account can view the library but not edit it."</div>
                         }.into_any(),
@@ -411,7 +418,34 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
     let grid = app.view.get_untracked() == View::Grid;
     let cols = app.cols.get_untracked() as isize;
     let mut edit = false;
+    let view = app.view.get_untracked();
     match ev.code().as_str() {
+        // Compare: the arrows step the candidate.
+        "ArrowRight" | "ArrowLeft" if view == View::Compare => {
+            let d = if ev.code() == "ArrowRight" { 1 } else { -1 };
+            let focus = app.focus.get_untracked();
+            let from = app.compare_with.get_untracked().or(focus).unwrap_or(0);
+            let mut next = cull::step(&app, from, d);
+            if next.is_some() && next == focus {
+                next = next.and_then(|n| cull::step(&app, n, d));
+            }
+            app.compare_with.set(next.filter(|n| Some(*n) != focus));
+        }
+        // Survey: the arrows move among the surveyed photos.
+        "ArrowRight" | "ArrowLeft" | "ArrowDown" | "ArrowUp" if view == View::Survey => {
+            let d = if matches!(ev.code().as_str(), "ArrowRight" | "ArrowDown") {
+                1
+            } else {
+                -1
+            };
+            if let Some(f) = app.focus.get_untracked()
+                && let Some(next) = cull::step(&app, f, d)
+            {
+                app.focus.set(Some(next));
+            }
+        }
+        "KeyC" => app.view.set(View::Compare),
+        "KeyN" => app.view.set(View::Survey),
         "ArrowRight" => app.move_focus(1),
         "ArrowLeft" => app.move_focus(-1),
         "ArrowDown" => app.move_focus(if grid { cols } else { 1 }),

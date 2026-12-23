@@ -13,7 +13,11 @@ fn main() {
                 ..Default::default()
             })
             .unwrap();
-        println!("{total} photos: page at {offset}: {} items in {:?}", page.len(), t.elapsed());
+        println!(
+            "{total} photos: page at {offset}: {} items in {:?}",
+            page.len(),
+            t.elapsed()
+        );
     }
     let t = std::time::Instant::now();
     let all = cat.grid(&Default::default()).unwrap();
