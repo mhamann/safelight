@@ -15,6 +15,7 @@ mod embedded;
 pub fn embedded_web() -> bool {
     embedded::available()
 }
+mod external;
 mod import;
 mod proxy;
 mod watch;
@@ -86,6 +87,9 @@ pub struct AppState {
     heavy: tokio::sync::Mutex<()>,
     /// The work under way, for clients that connect while it runs.
     work: Mutex<Option<WorkProgress>>,
+    /// When `LibraryChanged` last went out (ms since the epoch), so changes noticed
+    /// in the catalog that this server announced itself aren't announced twice.
+    library_announced: std::sync::atomic::AtomicU64,
     /// Set by `CancelWork`; the running job checks it.
     cancel: AtomicBool,
 }
@@ -125,6 +129,7 @@ impl AppState {
             proxies: proxy::ProxyCache::new(proxies_dir(catalog)),
             heavy: tokio::sync::Mutex::new(()),
             work: Mutex::new(None),
+            library_announced: std::sync::atomic::AtomicU64::new(0),
             cancel: AtomicBool::new(false),
         }))
     }
@@ -139,6 +144,10 @@ impl AppState {
     }
 
     fn emit(&self, event: Event) {
+        if event == Event::LibraryChanged {
+            self.library_announced
+                .store(external::now_ms(), Ordering::SeqCst);
+        }
         // No receivers is fine: nobody is connected.
         let _ = self.events.send(event);
     }
@@ -987,6 +996,7 @@ pub async fn serve_on(
     if config.watch {
         watch::spawn(state.clone());
     }
+    external::spawn(state.clone());
     if config.scan_on_start {
         let _ = state.start_rescan();
     }

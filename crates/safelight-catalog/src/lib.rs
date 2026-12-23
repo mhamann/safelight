@@ -66,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/006_snapshots_presets.sql"),
     include_str!("../migrations/007_excluded_folders.sql"),
     include_str!("../migrations/008_video_duration.sql"),
+    include_str!("../migrations/009_updated_index.sql"),
 ];
 
 /// A top-level folder Safelight watches.
@@ -355,6 +356,51 @@ pub(crate) fn join_file_path(root: &str, rel_dir: &str, name: &str) -> PathBuf {
     }
     p.push(name);
     p
+}
+
+impl Catalog {
+    /// SQLite's `data_version`: changes whenever another connection (another
+    /// process, or another connection of this one) commits.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    /// Photos changed after `since` (a timestamp this returned before; `None`: just
+    /// the newest timestamp), and the newest change.
+    pub fn changed_since(
+        &self,
+        since: Option<&str>,
+    ) -> Result<(Vec<safelight_core::PhotoId>, Option<String>)> {
+        let newest: Option<String> =
+            self.conn
+                .query_row("SELECT max(updated_at) FROM photos", [], |r| r.get(0))?;
+        let Some(since) = since else {
+            return Ok((Vec::new(), newest));
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM photos WHERE updated_at > ?1 LIMIT 5000")?;
+        let ids = stmt
+            .query_map([since], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((ids, newest))
+    }
+
+    /// Changes whenever the library's structure does (photos added or removed,
+    /// keywords, collections, folders, exclusions): a cheap fingerprint.
+    pub fn structure_signature(&self) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT count(*) FROM photos) || '/' || (SELECT ifnull(max(id), 0) FROM photos)
+                 || '/' || (SELECT count(*) FROM photo_keywords) || '/' || (SELECT count(*) FROM keywords)
+                 || '/' || (SELECT count(*) FROM collections) || '/' || (SELECT count(*) FROM collection_photos)
+                 || '/' || (SELECT ifnull(max(id), 0) FROM collections) || '/' || (SELECT count(*) FROM folders)
+                 || '/' || (SELECT count(*) FROM excluded_folders) || '/' || (SELECT count(*) FROM files WHERE missing)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 pub(crate) fn now() -> String {

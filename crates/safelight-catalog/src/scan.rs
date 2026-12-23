@@ -915,8 +915,8 @@ fn update_photo_metadata(
 fn bump_preview_rev(tx: &Connection, photo_id: i64, previews: &[(u32, Vec<u8>)]) -> Result<()> {
     if !previews.is_empty() {
         tx.execute(
-            "UPDATE photos SET preview_rev = preview_rev + 1 WHERE id = ?1",
-            [photo_id],
+            "UPDATE photos SET preview_rev = preview_rev + 1, updated_at = ?2 WHERE id = ?1",
+            params![photo_id, now()],
         )?;
     }
     Ok(())

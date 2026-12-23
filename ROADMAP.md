@@ -1225,7 +1225,7 @@ Lightroom edits that use them carry over):
 - [x] Tests: a session over a real catalog (initialize, tools/list, search, rate,
       tag, collect, edit, view, errors); base64; edit merging. Checked over stdio on
       the bench library.
-- Not yet: live push to open browsers (they see changes after reloading).
+- *(Live push of the assistant's edits to open browsers: Slice AI.)*
 
 ### Slice AB: installable web app (PWA) and phone layout ✅
 
@@ -1372,6 +1372,21 @@ Lightroom edits that use them carry over):
 - [x] Tests: following the library as ratings change; combined filters; no manual
       adds; nesting and cycles; the MCP tool.
 - Protocol 34 (`SaveSmartCollection`, `DeleteCollection`).
+
+### Slice AI: other programs' edits, live ✅
+
+- [x] The server notices writes by other programs (the MCP server, the CLI, a second
+      server) through SQLite's `data_version`, checked every 1.5 s: photos changed
+      since the last look (`photos.updated_at`, now indexed; preview rebuilds bump
+      it too) go to clients as `PhotosChanged`, and a changed library structure
+      (photos, keywords, collections, folders, exclusions, missing files) as
+      `LibraryChanged`, unless this server just announced one itself.
+- [x] Clients already patch grid items and reload the inspector for these, so an
+      assistant's ratings, flags, keywords and edits show up in an open browser
+      within a couple of seconds.
+- [x] Test: another connection rates and tags a photo; a signed-in client gets the
+      rating and the library change.
+- Not yet: an open Develop view doesn't reload an edit changed elsewhere.
 
 ## Findings log
 
