@@ -253,6 +253,8 @@ pub struct DevelopSettings {
     pub hsl: Hsl,
     /// Local adjustments (linear and radial masks).
     pub masks: Vec<crate::masks::Mask>,
+    /// Spot removal (healed or cloned circles), applied to the scene before develop.
+    pub spots: Vec<crate::spots::Spot>,
 }
 
 /// Color profile: how camera colors become working-space colors.
@@ -296,6 +298,7 @@ impl Default for DevelopSettings {
             curves: Curves::default(),
             hsl: Hsl::default(),
             masks: Vec::new(),
+            spots: Vec::new(),
         }
     }
 }
@@ -371,6 +374,8 @@ pub struct SettingGroups {
     pub color_mixer: bool,
     /// Masks (local adjustments).
     pub masks: bool,
+    /// Spot removal.
+    pub spots: bool,
 }
 
 impl Default for SettingGroups {
@@ -387,8 +392,9 @@ impl Default for SettingGroups {
             lens: true,
             curve: true,
             color_mixer: true,
-            // Masks are drawn for one photo's composition.
+            // Masks and spots are drawn for one photo's composition.
             masks: false,
+            spots: false,
         }
     }
 }
@@ -406,6 +412,7 @@ impl SettingGroups {
         curve: true,
         color_mixer: true,
         masks: true,
+        spots: true,
     };
 
     pub fn is_empty(&self) -> bool {
@@ -419,7 +426,8 @@ impl SettingGroups {
             || self.lens
             || self.curve
             || self.color_mixer
-            || self.masks)
+            || self.masks
+            || self.spots)
     }
 
     /// `onto` with this selection of groups taken from `from`.
@@ -466,6 +474,9 @@ impl SettingGroups {
         }
         if self.masks {
             out.masks = from.masks.clone();
+        }
+        if self.spots {
+            out.spots = from.spots.clone();
         }
         out
     }
@@ -1033,6 +1044,18 @@ where
     P: Copy + Default + Send + Sync,
     F: Fn(f32) -> P + Sync,
 {
+    // Spot removal repairs the scene first. Only for whole images: a part (zoom
+    // region) needs spots applied by the caller, who has the pixels around it.
+    let spotted;
+    let img = if settings.spots.is_empty() || guided.is_some_and(|g| g.rect != [0.0, 0.0, 1.0, 1.0])
+    {
+        img
+    } else {
+        let mut s = img.clone();
+        s.apply_spots(&settings.spots, img.orientation);
+        spotted = s;
+        &spotted
+    };
     let plan = plan(&img.color, settings);
     // Local tone mapping needs a guide: the caller's (cached, or the whole image's for
     // a crop), else computed here from this image.

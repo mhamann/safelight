@@ -15,6 +15,7 @@ mod import_dialog;
 mod loupe;
 mod masks_view;
 mod panels;
+mod spots_view;
 mod state;
 mod util;
 mod zoom_view;
@@ -353,6 +354,15 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
         }
         "Escape" if app.crop_mode.get_untracked() => {
             app.send_develop_command(state::DevelopCommand::ToggleCrop)
+        }
+        "KeyQ" if app.view.get_untracked() == View::Develop => {
+            app.send_develop_command(state::DevelopCommand::ToggleSpots)
+        }
+        "Escape" if app.spot_mode.get_untracked() => {
+            app.send_develop_command(state::DevelopCommand::ToggleSpots)
+        }
+        "Delete" | "Backspace" if app.spot_mode.get_untracked() => {
+            app.send_develop_command(state::DevelopCommand::DeleteSpot)
         }
         "Backslash" => app.before.update(|b| *b = !*b),
         "Space" => app.view.update(|v| {

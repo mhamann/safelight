@@ -151,8 +151,11 @@ pub fn ZoomView(
     // GPU: fetch the tile under the viewport whenever the view moves, or lens
     // corrections change the pixels (latest wins).
     let lens_on = Memo::new(move |_| render_settings.with(|s| s.lens_correction));
+    // Tiles come with spot removal baked in: refetch when spots change.
+    let spots_now = Memo::new(move |_| render_settings.with(|s| s.spots.clone()));
     Effect::new(move |_| {
         let lens = lens_on.get();
+        let spots = spots_now.get();
         let Some(center) = zoom.get() else { return };
         if !use_gpu() {
             return;
@@ -195,7 +198,7 @@ pub fn ZoomView(
                 }
             };
             let started = js_sys::Date::now();
-            let loaded = gpu::load_region_proxy(id, region, lens).await;
+            let loaded = gpu::load_region_proxy(id, region, lens, &spots).await;
             if !current() {
                 return;
             }

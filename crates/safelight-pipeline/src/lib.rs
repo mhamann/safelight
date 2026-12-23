@@ -21,6 +21,7 @@ pub mod masks;
 pub mod proxy;
 #[cfg(feature = "raw")]
 pub mod raw;
+pub mod spots;
 pub mod wb;
 
 pub use detail::Detail;

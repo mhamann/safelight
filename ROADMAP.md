@@ -627,8 +627,47 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       catalog's face brush (`IMG_7114`, highlights −39) now carries over: it changes
       only the brushed forehead, nose and cheeks. Its sky mask (`IMG_7086`) uses local
       color toning, which Safelight masks don't have yet.
-- Next: spot removal / heal (2 photos in the real catalog); local clarity, dehaze and
-      color toning in masks; HDR/panorama; AI denoise.
+
+### Slice I: spot removal ✅
+
+- [x] `pipeline::spots`. A `Spot` is a destination, a source, a radius, feather,
+      opacity and Heal or Clone, on the displayed photo like masks.
+      - Spots repair scene-linear camera pixels before develop, in order (a spot can
+        copy from an earlier one's repair).
+      - **Clone** copies the source.
+      - **Heal** copies the source's texture and adds the destination-minus-source
+        difference along the edge (48 samples, 3 × 3 means), interpolated inward by
+        inverse distance squared: a cheap stand-in for a Poisson solve. The repair
+        takes on its surroundings' color and brightness.
+      - Repairs come out as `Patch`es (rectangles), so any renderer can apply or
+        upload only those.
+- [x] Everywhere:
+      - Whole-image renders (server, previews, exports) apply spots in `render`.
+      - Parts (zoom regions, region proxies) use `crop_spotted`, which works the spots
+        out on the whole photo, since a source may lie outside the part. GPU tiles get
+        the spots in the URL (`spots=`, postcard hex) and refetch when they change.
+      - The browser's GPU path keeps the proxy's own pixels and, when spots change,
+        restores the old patch rectangles and uploads the new ones (`patch_source`):
+        no full re-upload.
+      - Browser GPU vs server: 0.45 levels.
+- [x] Develop:
+      - A spot tool (`Q`, or Spot removal → Heal). Click a blemish and a source is
+        picked automatically: nearby, fully on the photo, with surroundings like the
+        spot's and an inside like the spot's surroundings, so skin heals from clean
+        skin.
+      - Drag the circle (the source follows) or the dashed source circle.
+      - `Delete` removes the selected spot; `Esc` or Done leaves the tool.
+      - Heal/Clone, Size, Feather and Opacity apply to the selected spot and to new
+        ones. "Clear all".
+      - "Spot removal" (and "Masks") are now in the Sync/preset group lists.
+        Protocol v19.
+- [x] Lightroom: circular heal/clone spots import from `RetouchAreas` (ellipse center,
+      `SourceX`/`OffsetY`, `SizeX` as a long-edge radius, feather, opacity) or, in
+      older catalogs, `RetouchInfo`. They're placed through the photo's orientation.
+      Real catalog: all 12 spots on its 2 photos carry over, each sitting on a skin
+      blemish and blending in. Generative ("firefly" patch-match) and brushed heals
+      can't be redone and are reported.
+- Next: local clarity, dehaze and color toning in masks; HDR/panorama; AI denoise.
 
 
 ## Later

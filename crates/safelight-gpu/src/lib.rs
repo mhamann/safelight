@@ -216,6 +216,8 @@ pub struct Renderer {
     /// A histogram readback is in flight (the readback buffer is mapped or pending).
     reading: Arc<AtomicBool>,
     source: Option<(wgpu::BindGroup, u32, u32)>,
+    /// The source texture, for patching (spot removal).
+    source_texture: Option<wgpu::Texture>,
     /// Where the source's pixels fall in its tone guide...
     map: GuideMap,
     /// ...and on the displayed photo (masks).
@@ -506,6 +508,7 @@ impl Renderer {
             readback,
             reading: Arc::new(AtomicBool::new(false)),
             source: None,
+            source_texture: None,
             map: GuideMap {
                 scale: [0.0; 2],
                 offset: [0.0; 2],
@@ -546,6 +549,7 @@ impl Renderer {
             texture_binding_view_dimension: None,
         });
         write_2d(queue, &texture, rgba_f16, width * 8, size);
+        self.source_texture = Some(texture.clone());
         let guide_size = wgpu::Extent3d {
             width: guide.width as u32,
             height: guide.height as u32,
@@ -666,6 +670,44 @@ impl Renderer {
             queue.write_buffer(&self.detail_uniforms, 0, &detail_bytes(p));
         }
         self.detail_on.set(plan.is_some());
+    }
+
+    /// Overwrite a rectangle of the source with RGBA half floats (`w × h` pixels at
+    /// `(x, y)`): spot removal repairs, and undoing them.
+    pub fn patch_source(
+        &self,
+        queue: &wgpu::Queue,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba_f16: &[u8],
+    ) {
+        let Some(texture) = &self.source_texture else {
+            return;
+        };
+        if w == 0 || h == 0 || rgba_f16.len() != (w * h * 8) as usize {
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba_f16,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 8),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// Size of the current source (and so of the render target), if any.

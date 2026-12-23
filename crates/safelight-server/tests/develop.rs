@@ -423,7 +423,7 @@ async fn regions_render_at_full_resolution() {
     // The same region as a proxy tile, for zooming on the GPU: same pixels, linear.
     let (status, tile) = get_bytes(
         addr,
-        &safelight_protocol::region_proxy_url(id, (0.5, 0.25, 0.25, 0.5), false),
+        &safelight_protocol::region_proxy_url(id, (0.5, 0.25, 0.25, 0.5), false, &[]),
         &cookie,
     )
     .await;
@@ -433,6 +433,35 @@ async fn regions_render_at_full_resolution() {
     let at = |x: usize, y: usize| scene.pixels[y * scene.width + x];
     assert!(at(20, 2)[1] > at(2, 2)[1], "green grows with x");
     assert!(at(2, 28)[2] > at(2, 2)[2], "blue grows with y");
+
+    // Spot removal is baked into tiles, from sources outside them: clone the left
+    // edge of the photo (dark: x ≈ 0) onto the tile's middle.
+    let spot = safelight_pipeline::spots::Spot {
+        dest: [0.625, 0.5],
+        source: [0.1, 0.5],
+        radius: 0.05,
+        feather: 0.0,
+        opacity: 1.0,
+        mode: safelight_pipeline::spots::SpotMode::Clone,
+    };
+    let (status, tile) = get_bytes(
+        addr,
+        &safelight_protocol::region_proxy_url(id, (0.5, 0.25, 0.25, 0.5), false, &[spot]),
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let spotted = safelight_pipeline::proxy::decode(&tile).expect("valid proxy");
+    let at2 = |x: usize, y: usize| spotted.pixels[y * spotted.width + x];
+    assert!(
+        at2(12, 16)[1] < at(12, 16)[1] * 0.5,
+        "cloned from the dark edge: {:?} vs {:?}",
+        at2(12, 16),
+        at(12, 16)
+    );
+    assert_eq!(at2(1, 1), at(1, 1), "outside the spot");
+    let path = format!("/proxy/{id}/region?r=0,0,1,1&spots=zz");
+    assert_eq!(get_bytes(addr, &path, &cookie).await.0, 400);
 
     for bad in ["1,2", "0,0,0,0.5", "0,0,2,1", "x,0,1,1"] {
         let path = format!("/render/{id}?region={bad}");

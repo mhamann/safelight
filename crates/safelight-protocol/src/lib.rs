@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -266,10 +266,25 @@ pub fn region_url(id: PhotoId, region: (f64, f64, f64, f64), settings: &DevelopS
 
 /// URL of a region of `id` at full resolution as an editing proxy (fractions of the
 /// displayed photo), for 100% zoom on the GPU.
-pub fn region_proxy_url(id: PhotoId, region: (f64, f64, f64, f64), lens: bool) -> String {
+pub fn region_proxy_url(
+    id: PhotoId,
+    region: (f64, f64, f64, f64),
+    lens: bool,
+    spots: &[safelight_pipeline::spots::Spot],
+) -> String {
     let (x, y, w, h) = region;
     let lens = if lens { "&lens=1" } else { "" };
-    format!("/proxy/{id}/region?r={x:.6},{y:.6},{w:.6},{h:.6}{lens}")
+    let spots = if spots.is_empty() {
+        String::new()
+    } else {
+        format!("&spots={}", settings_query::hex(&encode(&spots)))
+    };
+    format!("/proxy/{id}/region?r={x:.6},{y:.6},{w:.6},{h:.6}{lens}{spots}")
+}
+
+/// Parse the `spots` query parameter of a region proxy URL.
+pub fn spots_from_query(q: &str) -> Option<Vec<safelight_pipeline::spots::Spot>> {
+    decode(&settings_query::unhex(q)?).ok()
 }
 
 /// URL that renders `id` with `settings` at most `width` px wide (`settings: None` =
@@ -289,22 +304,26 @@ pub fn render_url(id: PhotoId, width: u32, settings: Option<&DevelopSettings>) -
 mod settings_query {
     use super::DevelopSettings;
 
-    pub fn to_query(s: &DevelopSettings) -> String {
-        super::encode(s)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+    pub fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    pub fn from_query(q: &str) -> Option<DevelopSettings> {
+    pub fn unhex(q: &str) -> Option<Vec<u8>> {
         if !q.len().is_multiple_of(2) {
             return None;
         }
-        let bytes: Option<Vec<u8>> = (0..q.len())
+        (0..q.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(q.get(i..i + 2)?, 16).ok())
-            .collect();
-        super::decode(&bytes?).ok()
+            .collect()
+    }
+
+    pub fn to_query(s: &DevelopSettings) -> String {
+        hex(&super::encode(s))
+    }
+
+    pub fn from_query(q: &str) -> Option<DevelopSettings> {
+        super::decode(&unhex(q)?).ok()
     }
 }
 

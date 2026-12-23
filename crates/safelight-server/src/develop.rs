@@ -632,7 +632,9 @@ async fn render_region(
             guide: scenes.pick(settings.lens_correction).2,
             rect,
         };
-        let rgb = render_srgb8_guided(&scene.crop(source), &settings, Some(guided));
+        // Spots may copy from outside the region: repair them on the whole photo.
+        let part = scene.crop_spotted(source, &settings.spots, full.orientation.unwrap_or(1));
+        let rgb = render_srgb8_guided(&part, &settings, Some(guided));
         // Full resolution: the detail pass at its intended size.
         let img = safelight_pipeline::detail::apply_detail_dynamic(
             DynamicImage::ImageRgb8(rgb),

@@ -39,6 +39,10 @@ pub enum DevelopCommand {
     ToggleZoom,
     /// Crop tool on/off.
     ToggleCrop,
+    /// Spot removal tool on/off.
+    ToggleSpots,
+    /// Delete the selected spot.
+    DeleteSpot,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +79,8 @@ pub struct App {
     pub develop_command: RwSignal<(u32, DevelopCommand)>,
     /// Develop's crop tool is open.
     pub crop_mode: RwSignal<bool>,
+    /// The spot removal tool is on (Develop).
+    pub spot_mode: RwSignal<bool>,
     /// Filmstrip shown under Loupe and Develop (F6; remembered in localStorage).
     pub filmstrip: RwSignal<bool>,
     /// Bumped per grid query so stale responses are dropped.
@@ -108,6 +114,7 @@ impl App {
             presets: RwSignal::new(None),
             develop_command: RwSignal::new((0, DevelopCommand::Undo)),
             crop_mode: RwSignal::new(false),
+            spot_mode: RwSignal::new(false),
             filmstrip: RwSignal::new(crate::filmstrip::remembered_open()),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),

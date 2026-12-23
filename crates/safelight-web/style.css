@@ -467,3 +467,13 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .brush-options button { padding: 3px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-2); color: var(--text); }
 .brush-options button.on { border-color: var(--accent); color: var(--accent); }
 .brush-options .dev-check { margin: 0; }
+
+/* Spot removal: the repaired spot (solid) and where it's copied from (dashed). */
+.spot-layer { cursor: crosshair; }
+.spot circle { fill: rgba(255, 255, 255, 0.04); stroke: rgba(255, 255, 255, 0.75); stroke-width: 1.5;
+  cursor: move; filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8)); }
+.spot .spot-src { stroke-dasharray: 4 3; stroke-opacity: 0.55; }
+.spot-link { stroke: rgba(255, 255, 255, 0.55); stroke-width: 1; }
+.spot.current circle { stroke: #fff; stroke-width: 2; }
+.spot.current .spot-src { stroke-opacity: 0.9; }
+.spot:not(.current) .spot-src, .spot:not(.current) .spot-link { display: none; }

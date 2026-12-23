@@ -182,6 +182,13 @@ pub async fn get_region_proxy(
     let Some(region) = query.get("r").and_then(|r| crate::develop::parse_region(r)) else {
         return (StatusCode::BAD_REQUEST, "bad region").into_response();
     };
+    let spots = match query.get("spots") {
+        Some(q) => match safelight_protocol::spots_from_query(q) {
+            Some(s) => s,
+            None => return (StatusCode::BAD_REQUEST, "bad spots").into_response(),
+        },
+        None => Vec::new(),
+    };
     let full = match state.full_scene(id).await {
         Ok(f) => f,
         Err(e) if e.contains("not found") => return (StatusCode::NOT_FOUND, e).into_response(),
@@ -191,7 +198,8 @@ pub async fn get_region_proxy(
         let started = std::time::Instant::now();
         let scene = full.pick(lens);
         let source = crate::develop::region_source_rect(scene, full.orientation, region)?;
-        let tile = scene.crop(source);
+        // Spot removal is baked in (from the whole photo: sources may lie outside).
+        let tile = scene.crop_spotted(source, &spots, full.orientation.unwrap_or(1));
         let bytes =
             proxy::encode(&tile, full.orientation.unwrap_or(1)).map_err(|e| e.to_string())?;
         tracing::debug!(

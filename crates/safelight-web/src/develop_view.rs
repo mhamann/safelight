@@ -28,6 +28,7 @@ use crate::develop_panels::{GroupForm, HistoryPanel, PhotoHistory, PresetsPanel,
 use crate::gpu::{self, CanvasRenderer};
 use crate::histogram_view::HistogramView;
 use crate::masks_view::{MaskOverlay, MaskUi, MasksPanel};
+use crate::spots_view::{SpotOverlay, SpotUi, SpotsPanel};
 use crate::state::App;
 use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
@@ -220,11 +221,22 @@ pub fn DevelopView(app: App) -> impl IntoView {
     // aspect ratio it's locked to (width / height in pixels).
     let crop_draft = RwSignal::new(None::<Crop>);
     let mask_ui = MaskUi::new();
+    let spot_ui = SpotUi::new();
     // A different photo: nothing selected or being drawn.
     Effect::new(move |_| {
         photo.track();
         mask_ui.selected.set(None);
         mask_ui.drawing.set(None);
+        spot_ui.selected.set(None);
+    });
+    // Working on masks ends the spot tool.
+    Effect::new(move |_| {
+        if mask_ui.selected.get().is_some() || mask_ui.drawing.get().is_some() {
+            app.spot_mode.set(false);
+        }
+    });
+    on_cleanup(move || {
+        let _ = app.spot_mode.try_set(false);
     });
     let aspect = RwSignal::new(None::<f64>);
     let image_ref = NodeRef::<leptos::html::Div>::new();
@@ -624,7 +636,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
 
     // Click the photo to see that spot at 100%.
     let zoom_at = move |ev: web_sys::MouseEvent| {
-        if zoom.get_untracked().is_some() || app.crop_mode.get_untracked() || mask_ui.active() {
+        if zoom.get_untracked().is_some()
+            || app.crop_mode.get_untracked()
+            || app.spot_mode.get_untracked()
+            || mask_ui.active()
+        {
             return; // the zoom view and the crop tool handle their own clicks
         }
         let Some(el) = ev
@@ -688,6 +704,29 @@ pub fn DevelopView(app: App) -> impl IntoView {
         last_label.set(label.to_owned());
         settings.update(|s| s.crop = crop);
     };
+    let toggle_spots = move || {
+        let on = !app.spot_mode.get_untracked();
+        if on {
+            zoom.set(None);
+            if app.crop_mode.get_untracked() {
+                app.crop_mode.set(false);
+            }
+            mask_ui.selected.set(None);
+            mask_ui.drawing.set(None);
+        } else {
+            spot_ui.selected.set(None);
+        }
+        app.spot_mode.set(on);
+    };
+    // Where to heal a new spot from: matched on the GPU proxy's pixels when loaded.
+    let find_spot_source = Callback::new(move |(dest, radius): ([f32; 2], f32)| {
+        let id = photo.get_untracked()?;
+        let r = canvas.get_value()?;
+        let r = r.borrow();
+        (r.photo() == Some(id))
+            .then(|| r.find_spot_source(dest, radius))
+            .flatten()
+    });
     let toggle_crop = move || {
         zoom.set(None);
         crop_draft.set(None);
@@ -735,6 +774,18 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 DevelopCommand::Undo => undo(),
                 DevelopCommand::Redo => redo(),
                 DevelopCommand::ToggleCrop => toggle_crop(),
+                DevelopCommand::ToggleSpots => toggle_spots(),
+                DevelopCommand::DeleteSpot => {
+                    if let Some(i) = spot_ui.selected.get_untracked() {
+                        last_label.set("Delete spot".into());
+                        spot_ui.selected.set(None);
+                        settings.update(|s| {
+                            if i < s.spots.len() {
+                                s.spots.remove(i);
+                            }
+                        });
+                    }
+                }
                 DevelopCommand::ToggleZoom => {
                     zoom.update(|z| *z = if z.is_some() { None } else { Some((0.5, 0.5)) })
                 }
@@ -867,8 +918,13 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         }}
                     </div>
                 </div>
+                <Show when=move || app.spot_mode.get() && !app.crop_mode.get()
+                    && zoom.with(Option::is_none) && info.with(Option::is_some)>
+                    <SpotOverlay ui=spot_ui settings=settings last_label=last_label
+                        framing=framing photo=photo_size crop=shown_crop find_source=find_spot_source />
+                </Show>
                 <Show when=move || (mask_ui.selected.get().is_some() || mask_ui.drawing.get().is_some())
-                    && !app.crop_mode.get() && zoom.with(Option::is_none) && info.with(Option::is_some)>
+                    && !app.crop_mode.get() && !app.spot_mode.get() && zoom.with(Option::is_none) && info.with(Option::is_some)>
                     <MaskOverlay ui=mask_ui settings=settings last_label=last_label
                         framing=framing photo=photo_size crop=shown_crop />
                 </Show>
@@ -1027,6 +1083,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
 
                 <MasksPanel ui=mask_ui settings=settings last_label=last_label
                     photo=Signal::derive(move || photo.get()) />
+                <SpotsPanel ui=spot_ui settings=settings last_label=last_label
+                    active=app.spot_mode toggle=Callback::new(move |()| toggle_spots()) />
                 <details class="dev-section">
                     <summary>"Curve"</summary>
                     <crate::adjust_panels::CurveEditor settings=settings last_label=last_label />

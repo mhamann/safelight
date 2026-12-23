@@ -177,8 +177,13 @@ pub async fn load_region_proxy(
     id: PhotoId,
     region: (f64, f64, f64, f64),
     lens: bool,
+    spots: &[safelight_pipeline::spots::Spot],
 ) -> Result<Decoded, String> {
-    let mut decoded = load_url(id, safelight_protocol::region_proxy_url(id, region, lens)).await?;
+    let mut decoded = load_url(
+        id,
+        safelight_protocol::region_proxy_url(id, region, lens, spots),
+    )
+    .await?;
     decoded.lens = lens;
     Ok(decoded)
 }
@@ -404,12 +409,23 @@ pub struct CanvasRenderer {
     detail_scale: std::cell::Cell<f32>,
 }
 
+/// Spots patched into a proxy, and the rectangles (`x, y, w, h`) they cover.
+type Patched = (
+    Vec<safelight_pipeline::spots::Spot>,
+    Vec<(usize, usize, usize, usize)>,
+);
+
 struct Loaded {
     id: PhotoId,
     lens: bool,
     info: ProxyInfo,
     /// The whole photo's tone guide (also for its zoom tiles).
     guide: safelight_pipeline::ToneGuide,
+    /// Whole photos: the proxy's own pixels (RGBA f16), for spot removal to patch
+    /// over and restore from. Zoom tiles come with their spots baked in.
+    original: Option<Vec<u8>>,
+    /// The spots patched in, and the rectangles they cover.
+    spots: RefCell<Patched>,
 }
 
 impl CanvasRenderer {
@@ -439,6 +455,81 @@ impl CanvasRenderer {
             loaded: None,
             detail_scale: std::cell::Cell::new(1.0),
         })
+    }
+
+    /// Bring the source's spot repairs up to date: restore what the last spots
+    /// covered, then write the new repairs (only those rectangles are uploaded).
+    fn patch_spots(&self, spots: &[safelight_pipeline::spots::Spot]) {
+        use safelight_pipeline::spots::{self, RgbaF16};
+        let Some(Loaded {
+            info,
+            original: Some(original),
+            spots: applied,
+            ..
+        }) = &self.loaded
+        else {
+            return;
+        };
+        let mut applied = applied.borrow_mut();
+        if applied.0 == spots {
+            return;
+        }
+        let (w, h) = (info.width as usize, info.height as usize);
+        let queue = &self.shared.queue;
+        for &(x, y, pw, ph) in &applied.1 {
+            let mut bytes = Vec::with_capacity(pw * ph * 8);
+            for row in y..y + ph {
+                bytes.extend_from_slice(&original[(row * w + x) * 8..(row * w + x + pw) * 8]);
+            }
+            self.renderer
+                .patch_source(queue, x as u32, y as u32, pw as u32, ph as u32, &bytes);
+        }
+        // Proxies are in display orientation already.
+        let frame = safelight_pipeline::masks::MaskFrame::new(
+            w,
+            h,
+            [0.0, 0.0, 1.0, 1.0],
+            1,
+            (w as f32, h as f32),
+        );
+        let pixels = RgbaF16 {
+            width: w,
+            height: h,
+            data: original,
+        };
+        let patches = spots::patches(&pixels, &spots::spots_in(spots, &frame));
+        for p in &patches {
+            self.renderer.patch_source(
+                queue,
+                p.x as u32,
+                p.y as u32,
+                p.width as u32,
+                p.height as u32,
+                &p.to_rgba_f16(),
+            );
+        }
+        *applied = (
+            spots.to_vec(),
+            patches
+                .iter()
+                .map(|p| (p.x, p.y, p.width, p.height))
+                .collect(),
+        );
+    }
+
+    /// Where to heal a new spot at `dest` from (display fractions), matched against
+    /// the photo's pixels. `None` without a whole photo loaded.
+    pub fn find_spot_source(&self, dest: [f32; 2], radius: f32) -> Option<[f32; 2]> {
+        let l = self.loaded.as_ref()?;
+        let original = l.original.as_ref()?;
+        let pixels = safelight_pipeline::spots::RgbaF16 {
+            width: l.info.width as usize,
+            height: l.info.height as usize,
+            data: original,
+        };
+        Some(safelight_pipeline::spots::find_source(
+            &pixels, dest, radius,
+        ))
     }
 
     /// The photo whose proxy is on the GPU.
@@ -490,6 +581,7 @@ impl CanvasRenderer {
         proxy: Decoded,
         whole: Option<(safelight_pipeline::ToneGuide, [f32; 4])>,
     ) {
+        let is_whole = whole.is_none();
         let (guide, rect) = whole.unwrap_or((proxy.guide, Source::WHOLE));
         let (w, h) = (proxy.info.width, proxy.info.height);
         self.canvas.set_width(w);
@@ -520,11 +612,14 @@ impl CanvasRenderer {
                 rect,
             },
         );
+        let original = is_whole.then_some(proxy.rgba_f16);
         self.loaded = Some(Loaded {
             id: proxy.id,
             lens: proxy.lens,
             info: proxy.info,
             guide,
+            original,
+            spots: RefCell::new((Vec::new(), Vec::new())),
         });
     }
 
@@ -548,6 +643,7 @@ impl CanvasRenderer {
             return Err("nothing loaded".into());
         };
         let settings = &crate::detect::attach(*id, *lens, settings);
+        self.patch_spots(&settings.spots);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,

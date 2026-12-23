@@ -236,6 +236,8 @@ pub fn GroupForm(
             {check("Color mixer", |g| g.color_mixer, |g, v| g.color_mixer = v)}
             {check("Lens corrections", |g| g.lens, |g, v| g.lens = v)}
             {check("Crop & straighten", |g| g.crop, |g, v| g.crop = v)}
+            {check("Masks", |g| g.masks, |g, v| g.masks = v)}
+            {check("Spot removal", |g| g.spots, |g, v| g.spots = v)}
             <div class="group-buttons">
                 <button type="button" on:click=move |_| on_cancel.run(())>"Cancel"</button>
                 <button type="submit" class="primary" disabled=move || !can_submit()>{submit_label}</button>

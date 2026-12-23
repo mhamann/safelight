@@ -266,6 +266,7 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
     let mut s = DevelopSettings::default();
     let mut unsupported = Vec::new();
     let masks = map_masks(lua, frame);
+    let spots = map_spots(lua, frame);
 
     match string("WhiteBalance") {
         None | Some("As Shot") => {}
@@ -417,13 +418,11 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
             "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation",
             masks.partial,
         ),
-        (
-            "spot removal",
-            matches!(lua.get("RetouchInfo"), Some(Lua::Table(t)) if !t.is_empty()),
-        ),
+        ("spot removal (generative or brushed)", spots.skipped),
     ];
     unsupported.extend(checks.iter().filter(|(_, on)| *on).map(|(name, _)| *name));
     s.masks = masks.masks;
+    s.spots = spots.spots;
     MappedDevelop {
         settings: s,
         unsupported,
@@ -513,6 +512,90 @@ fn map_masks(lua: &Lua, frame: LrFrame) -> MappedMasks {
             invert: matches!(m.get("MaskInverted"), Some(Lua::Bool(true))),
             adjust,
         });
+    }
+    out
+}
+
+struct MappedSpots {
+    spots: Vec<safelight_pipeline::spots::Spot>,
+    /// Spots Safelight can't redo: generative removal, brushed heals.
+    skipped: bool,
+}
+
+/// Lightroom's circular heal and clone spots. `RetouchAreas` (current Lightroom) holds
+/// each as an ellipse mask (center and radius) plus `SourceX` / `OffsetY` (the
+/// source's center), feather and opacity; older catalogs only have `RetouchInfo`
+/// (center, radius, source, no feather). Positions are on the stored image; radii
+/// are long-edge fractions.
+fn map_spots(lua: &Lua, frame: LrFrame) -> MappedSpots {
+    use safelight_pipeline::spots::{MAX_SPOTS, Spot, SpotMode, stored_to_display};
+    let num = |t: &Lua, k: &str| match t.get(k) {
+        Some(Lua::Num(n)) => Some(*n as f32),
+        _ => None,
+    };
+    let string = |t: &Lua, k: &str| match t.get(k) {
+        Some(Lua::Str(v)) => Some(v.clone()),
+        _ => None,
+    };
+    let mut out = MappedSpots {
+        spots: Vec::new(),
+        skipped: false,
+    };
+    let show = |x: f32, y: f32| stored_to_display(frame.orientation, [x, y]);
+    let mode = |t: &str| match t {
+        "heal" => Some(SpotMode::Heal),
+        "clone" => Some(SpotMode::Clone),
+        _ => None,
+    };
+    let areas: Vec<&Lua> = match lua.get("RetouchAreas") {
+        Some(Lua::Table(t)) => t.iter().map(|(_, v)| v).collect(),
+        _ => Vec::new(),
+    };
+    if !areas.is_empty() {
+        for a in areas {
+            let ellipse = match a.get("Masks") {
+                Some(Lua::Table(m)) => match &m[..] {
+                    [(_, e)] if string(e, "What").as_deref() == Some("Mask/Ellipse") => Some(e),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let spot = (|| {
+                let e = ellipse?;
+                let mode = mode(&string(a, "SpotType")?)?;
+                Some(Spot {
+                    dest: show(num(e, "X")?, num(e, "Y")?),
+                    source: show(num(a, "SourceX")?, num(a, "OffsetY")?),
+                    radius: num(e, "SizeX")?,
+                    feather: num(a, "Feather").unwrap_or(0.5).clamp(0.0, 1.0),
+                    opacity: num(a, "Opacity").unwrap_or(1.0).clamp(0.0, 1.0),
+                    mode,
+                })
+            })();
+            match spot {
+                Some(s) if out.spots.len() < MAX_SPOTS => out.spots.push(s),
+                _ => out.skipped = true,
+            }
+        }
+        return out;
+    }
+    if let Some(Lua::Table(info)) = lua.get("RetouchInfo") {
+        for (_, r) in info {
+            let spot = (|| {
+                Some(Spot {
+                    dest: show(num(r, "centerX")?, num(r, "centerY")?),
+                    source: show(num(r, "sourceX")?, num(r, "sourceY")?),
+                    radius: num(r, "radius")?,
+                    feather: 0.5,
+                    opacity: num(r, "opacity").unwrap_or(1.0).clamp(0.0, 1.0),
+                    mode: mode(&string(r, "spotType")?)?,
+                })
+            })();
+            match spot {
+                Some(s) if out.spots.len() < MAX_SPOTS => out.spots.push(s),
+                _ => out.skipped = true,
+            }
+        }
     }
     out
 }
@@ -755,6 +838,7 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
         ]),
         lens: has("LensProfileEnable"),
         masks: false,
+        spots: false,
         curve: any(&[
             "ToneCurvePV2012",
             "ToneCurvePV2012Red",
@@ -1073,6 +1157,48 @@ Whites2012 = 6 }
         let m = map_develop(&text).unwrap();
         assert!(m.settings.masks.is_empty());
         assert_eq!(m.unsupported, vec!["masks"]);
+    }
+
+    #[test]
+    fn maps_heal_and_clone_spots() {
+        use safelight_pipeline::spots::SpotMode;
+        let text = r#"s = { RetouchAreas = {
+            { Feather = 0.35, Masks = { { What = "Mask/Ellipse", X = 0.78, Y = 0.47,
+                SizeX = 0.002, SizeY = 0.002 } },
+              Method = "gaussian", OffsetY = 0.48, Opacity = 1, SourceX = 0.70,
+              SpotType = "heal" },
+            { Feather = 0, Masks = { { What = "Mask/Ellipse", X = 0.2, Y = 0.3,
+                SizeX = 0.01, SizeY = 0.01 } },
+              OffsetY = 0.35, Opacity = 0.5, SourceX = 0.25, SpotType = "clone" },
+            { Masks = { { What = "Mask/Paint", Radius = 0.01 } }, Method = "poisson",
+              SpotType = "heal_patchmatch" } },
+          RetouchInfo = { { centerX = 0.78, centerY = 0.47, radius = 0.002, sourceX = 0.70,
+              sourceY = 0.48, spotType = "heal" } } }"#;
+        // Shown rotated 90° counterclockwise ("DA", EXIF 8): stored (x, y) → (y, 1 − x).
+        let frame = LrFrame {
+            orientation: lr_orientation("DA").unwrap(),
+            aspect: Some(1.5),
+        };
+        let m = map_develop_in(text, frame).unwrap();
+        let spots = &m.settings.spots;
+        assert_eq!(spots.len(), 2);
+        let near =
+            |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        assert!(near(spots[0].dest, [0.47, 0.22]), "{:?}", spots[0].dest);
+        assert!(near(spots[0].source, [0.48, 0.30]), "{:?}", spots[0].source);
+        assert_eq!(spots[0].mode, SpotMode::Heal);
+        assert!((spots[0].feather - 0.35).abs() < 1e-6 && spots[0].radius == 0.002);
+        assert_eq!(spots[1].mode, SpotMode::Clone);
+        assert_eq!(spots[1].opacity, 0.5);
+        assert_eq!(m.unsupported, vec!["spot removal (generative or brushed)"]);
+        // Older catalogs: RetouchInfo only.
+        let old = map_develop(
+            r#"s = { RetouchInfo = { { centerX = 0.5, centerY = 0.5, radius = 0.01,
+                sourceX = 0.6, sourceY = 0.5, spotType = "clone", opacity = 1 } } }"#,
+        )
+        .unwrap();
+        assert_eq!(old.settings.spots.len(), 1);
+        assert!(old.unsupported.is_empty());
     }
 
     #[test]
