@@ -1059,14 +1059,15 @@ and Safelight dropped it.
 
       - Photos without tone edits land at ΔE 3.3–5 (L +1 to +2).
       - Three outliers (ΔE 15–19, L +10 to +13) all have Exposure/Shadows edits.
-        Either Lightroom's slider response differs from Safelight's, or those
-        DNGs' previews are older than the edit; unresolved.
+        Their previews are older than the edits: rendered with the tone sliders
+        scaled to 0, they match best (L +0.5 and +0.9 for two of them; `SWEEP` in
+        `look_check`).
 - [x] Golden tests: a synthetic look on the synthetic profile; all 11 sample raws
       within 1 level for every camera-profile case. Headless Chrome: each look
       renders distinctly on the GPU (Monochrome exactly neutral).
 - Protocol v29.
 - Not yet: the Amount slider of creative looks, 3D RGB tables (Artistic, Vintage),
-  Adaptive profiles, calibrating Exposure/Shadows against Lightroom.
+  Adaptive profiles.
 
 ### Slice V: crop-aware zoom, histogram and a straighten ruler ✅
 

@@ -107,6 +107,21 @@ fn main() {
             continue;
         }
         let (c, s) = (compare(&lr, &with), compare(&lr, &without));
+        // SWEEP=1: how the match changes with the tone sliders scaled (0, ½, 1, 1½).
+        if std::env::var("SWEEP").is_ok_and(|f| p.path.contains(&f)) {
+            for k in [0.0f32, 0.5, 1.0, 1.5] {
+                let t = render(&safelight_pipeline::DevelopSettings {
+                    exposure: settings.exposure * k,
+                    shadows: settings.shadows * k,
+                    highlights: settings.highlights * k,
+                    whites: settings.whites * k,
+                    blacks: settings.blacks * k,
+                    ..settings.clone()
+                });
+                let m = compare(&lr, &t);
+                println!("    {} tone ×{k}: ΔE {:.2} (L {:+.1})", p.path.rsplit('/').next().unwrap_or(""), m.0, m.1);
+            }
+        }
         let o = compare(&lr, &own);
         if std::env::var("DUMP").is_ok_and(|d| p.path.contains(&d)) {
             println!("settings: {}", serde_json::to_string(&settings).unwrap());
