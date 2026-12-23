@@ -808,7 +808,33 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - Spherical projection for tall or 360° panoramas.
       - Boundary warp.
       - Real panorama sets to test against (the library has none).
-- Next: AI denoise and People masks (each needs a model: license to choose).
+- Next: harden HDR and panorama; then AI denoise and People masks.
+
+### Slice O: HDR hardening ✅
+
+- [x] **Alignment:** each bracket is registered to the reference with the panorama's
+      feature matcher.
+      - It produces a full homography (turn, roll, slight perspective), accepted when
+        every corner moves less than 10% of the frame; bitmap translation remains
+        the fallback.
+      - Detector input is normalized to its median brightness, so a ¼× and a 4×
+        frame look alike to it.
+      - Registration runs at 2000 px with sub-pixel corners (a parabola through the
+        Harris response).
+      - If the homography is within 0.15 px of a whole-pixel shift at every corner
+        (a tripod), that exact shift is used and nothing is resampled. Otherwise
+        frames are sampled bilinearly.
+- [x] **Ghosts:** where a frame disagrees with a trustworthy reference by more than
+      ~0.35–0.7 EV, found on an 8 px grid, then grown and softened (±2 cells each),
+      the frame is left out smoothly. This replaces the per-pixel cut that left
+      speckle at the edges of moving things.
+- [x] **Tests:** synthetic brackets turned ±1.5° and shifted, with a dark subject
+      moving through the bright frame, merge within 5% everywhere, keep the texture's
+      contrast, and leave the subject out. Translation-only alignment fails the same
+      test at 24% error, and no ghost map fails it at 62%.
+      - Real-raw probe (half size): shifts exact; 0.26% mid-tone error; 420 ms.
+      - The panorama stitcher gets the sub-pixel corners too (inliers per pair
+        ~270 → ~450 on its probe).
 
 
 ## Later

@@ -41,9 +41,9 @@ pub struct Stitched {
     pub gains: Vec<f32>,
 }
 
-type Mat3 = [[f64; 3]; 3];
+pub(crate) type Mat3 = [[f64; 3]; 3];
 
-fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
+pub(crate) fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
     let mut out = [[0.0; 3]; 3];
     for (r, row) in out.iter_mut().enumerate() {
         for (c, v) in row.iter_mut().enumerate() {
@@ -53,7 +53,7 @@ fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
     out
 }
 
-fn invert(m: &Mat3) -> Option<Mat3> {
+pub(crate) fn invert(m: &Mat3) -> Option<Mat3> {
     let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
@@ -81,7 +81,7 @@ fn invert(m: &Mat3) -> Option<Mat3> {
     ])
 }
 
-fn apply(h: &Mat3, p: [f64; 2]) -> Option<[f64; 2]> {
+pub(crate) fn apply(h: &Mat3, p: [f64; 2]) -> Option<[f64; 2]> {
     let w = h[2][0] * p[0] + h[2][1] * p[1] + h[2][2];
     (w > 1e-9).then(|| {
         [
@@ -177,16 +177,43 @@ struct Features {
     descriptors: Vec<[f32; 64]>,
 }
 
-/// √ brightness at a long edge of at most `edge` px, and the scale (full / small).
+/// √ brightness at a long edge of at most `edge` px, scaled so its median is 0.5 (so
+/// darker and brighter exposures look alike to the detector), and the scale (full /
+/// small).
 fn small_luma(frame: &SceneImage, edge: usize) -> (Vec<f32>, usize, usize, f64) {
     let small = frame.clone().downscale(edge);
     let scale = frame.width as f64 / small.width as f64;
-    let luma = small
+    let mut luma: Vec<f32> = small
         .pixels
         .iter()
         .map(|p| (0.25 * p[0] + 0.5 * p[1] + 0.25 * p[2]).max(0.0).sqrt())
         .collect();
+    let mut sorted: Vec<f32> = luma.iter().step_by(31).copied().collect();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let median = sorted
+        .get(sorted.len() / 2)
+        .copied()
+        .unwrap_or(0.5)
+        .max(1e-4);
+    luma.iter_mut().for_each(|v| *v *= 0.5 / median);
     (luma, small.width, small.height, scale)
+}
+
+/// The homography taking `frame`'s pixels onto `reference`'s (both full resolution,
+/// any exposures), from matched features, with its inlier count.
+/// `edge`: working size (long edge, pixels); larger is more precise and slower.
+pub(crate) fn register(
+    reference: &SceneImage,
+    frame: &SceneImage,
+    edge: usize,
+) -> Option<(Mat3, usize)> {
+    let (lr, wr, hr, sr) = small_luma(reference, edge);
+    let (lf, wf, hf, sf) = small_luma(frame, edge);
+    let (fr, ff) = (features(&lr, wr, hr), features(&lf, wf, hf));
+    let (h, n) = ransac(&fr, &ff, &matches(&fr, &ff))?;
+    let s = [[sr, 0.0, 0.0], [0.0, sr, 0.0], [0.0, 0.0, 1.0]];
+    let sinv = [[1.0 / sf, 0.0, 0.0], [0.0, 1.0 / sf, 0.0], [0.0, 0.0, 1.0]];
+    Some((mul(&s, &mul(&h, &sinv)), n))
 }
 
 fn features(luma: &[f32], w: usize, h: usize) -> Features {
@@ -250,7 +277,19 @@ fn features(luma: &[f32], w: usize, h: usize) -> Features {
             }
             let sd = var.sqrt();
             d.iter_mut().for_each(|v| *v = (*v - mean) / sd);
-            points.push([x as f64 + 0.5, y as f64 + 0.5]);
+            // Sub-pixel: the peak of a parabola through the response either side.
+            let peak = |a: f32, b: f32, c: f32| {
+                let d = 2.0 * b - a - c;
+                if d > 1e-12 {
+                    ((c - a) / (2.0 * d)).clamp(-0.5, 0.5)
+                } else {
+                    0.0
+                }
+            };
+            let r = |x: usize, y: usize| response[y * w + x];
+            let dx = peak(r(x - 1, y), r(x, y), r(x + 1, y));
+            let dy = peak(r(x, y - 1), r(x, y), r(x, y + 1));
+            points.push([x as f64 + 0.5 + dx as f64, y as f64 + 0.5 + dy as f64]);
             descriptors.push(d);
         }
     }
