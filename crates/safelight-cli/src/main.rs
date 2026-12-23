@@ -605,7 +605,11 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Denoise { targets, amount } => {
             for id in resolve_all(&cat, &targets)? {
-                let (new, r) = cat.denoise(id, amount)?;
+                let (new, r) = cat.denoise(id, amount, &|done, total| {
+                    eprint!("\r  photo {id}: {}%", done * 100 / total.max(1));
+                    true
+                })?;
+                eprint!("\r");
                 println!(
                     "Denoised photo {id} in {:.1} s: photo {new}, {}",
                     r.elapsed_ms as f64 / 1000.0,

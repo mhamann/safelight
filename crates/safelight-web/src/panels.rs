@@ -249,6 +249,8 @@ pub fn Inspector(app: App) -> impl IntoView {
         });
     };
     let hdr_count = move || app.selection.with(|s| s.len());
+    // Busy here, or with work started elsewhere (another tab).
+    let busy = Signal::derive(move || hdr_busy.get() || app.work.with(Option::is_some));
     // AI denoise: the selection (or the focused photo).
     let denoise_amount = RwSignal::new(50.0f32);
     let denoise = move |_| {
@@ -263,11 +265,8 @@ pub fn Inspector(app: App) -> impl IntoView {
         ids.sort_unstable();
         let amount = denoise_amount.get_untracked();
         hdr_busy.set(true);
-        hdr_status.set(Some(format!(
-            "Denoising {} photo{}… (about a minute each)",
-            ids.len(),
-            if ids.len() == 1 { "" } else { "s" }
-        )));
+        // The server reports progress (see `WorkStatus`).
+        hdr_status.set(None);
         leptos::task::spawn_local(async move {
             let result =
                 crate::api::request(safelight_protocol::Request::Denoise { ids, amount }).await;
@@ -402,7 +401,7 @@ pub fn Inspector(app: App) -> impl IntoView {
                     <Show when=move || s.kind.is_raw()>
                         <h3>"Enhance"</h3>
                         <div class="export-row">
-                            <button class="export-btn" disabled=move || hdr_busy.get()
+                            <button class="export-btn" disabled=move || busy.get()
                                 title="AI denoise into a new raw (DNG) beside this one"
                                 on:click=denoise>"Denoise"</button>
                             <label class="denoise-amount" title="How much of the denoised result to use">
@@ -419,15 +418,16 @@ pub fn Inspector(app: App) -> impl IntoView {
                         <h3>"Merge"</h3>
                         <div class="export-row">
                             <Show when=move || { hdr_count() <= 9 }>
-                                <button class="export-btn" disabled=move || hdr_busy.get()
+                                <button class="export-btn" disabled=move || busy.get()
                                     title="Merge the selected exposures of one scene into an HDR raw (DNG) beside the middle one"
                                     on:click=merge_hdr>"HDR"</button>
                             </Show>
-                            <button class="export-btn" disabled=move || hdr_busy.get()
+                            <button class="export-btn" disabled=move || busy.get()
                                 title="Stitch the selected overlapping photos into a panorama raw (DNG)"
                                 on:click=stitch_pano>"Panorama"</button>
                         </div>
                     </Show>
+                    <WorkStatus app=app />
                     {move || hdr_status.get().map(|t| view! { <p class="dev-hint">{t}</p> })}
 
                     <h3>"Files"</h3>
@@ -510,5 +510,50 @@ mod tests {
             ]
         );
         assert_eq!(tree[2].path, "/p/Pictures/2026/2026-04-25");
+    }
+}
+
+/// Long-running work on the server: what, how far, about how long is left, and a
+/// way to stop it.
+#[component]
+pub fn WorkStatus(app: App) -> impl IntoView {
+    let cancelling = RwSignal::new(false);
+    Effect::new(move || {
+        if app.work.with(Option::is_none) {
+            cancelling.set(false);
+        }
+    });
+    move || {
+        app.work.get().map(|w| {
+            let left = w.remaining_s.map(|s| match s {
+                0..=4 => "almost done".to_owned(),
+                5..=59 => format!("about {s} s left"),
+                _ => format!("about {} min left", s.div_ceil(60)),
+            });
+            let percent = w.fraction.map(|f| format!("{:.0}%", f * 100.0));
+            let detail = [percent, left].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            view! {
+                <div class="work-status">
+                    <div class="work-label">{w.label.clone()}</div>
+                    <div class="work-row">
+                        {match w.fraction {
+                            Some(f) => view! { <progress max="1" value=f.to_string()></progress> }.into_any(),
+                            None => view! { <progress></progress> }.into_any(),
+                        }}
+                        <Show when=move || w.cancellable>
+                            <button class="export-btn" disabled=move || cancelling.get()
+                                title="Stop; photos already finished are kept"
+                                on:click=move |_| {
+                                    cancelling.set(true);
+                                    api::fire(Request::CancelWork);
+                                }>"Cancel"</button>
+                        </Show>
+                    </div>
+                    <div class="work-detail">
+                        {move || if cancelling.get() { "Stopping…".to_owned() } else { detail.clone() }}
+                    </div>
+                </div>
+            }
+        })
     }
 }

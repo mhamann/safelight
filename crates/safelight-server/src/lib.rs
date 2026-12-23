@@ -30,7 +30,7 @@ use safelight_catalog::{Catalog, CatalogError, ScanEvent, ScanOptions};
 use safelight_core::{CollectionKind, Flag, PhotoFilter, PhotoId};
 use safelight_protocol::{
     ClientMessage, Event, GRID_EDGE, LOUPE_EDGE, PROTOCOL_VERSION, Request, Response,
-    ServerMessage, Sidebar, decode, encode,
+    ServerMessage, Sidebar, WorkProgress, decode, encode,
 };
 use tokio::sync::{broadcast, mpsc};
 use tower_http::compression::predicate::{NotForContentType, Predicate};
@@ -69,6 +69,13 @@ pub struct AppState {
     exports: tokio::sync::Semaphore,
     scene_cache: develop::SceneCache,
     pub(crate) proxies: proxy::ProxyCache,
+    /// Long-running work (denoise, merges) runs one job at a time: each saturates the
+    /// CPU on its own.
+    heavy: tokio::sync::Mutex<()>,
+    /// The work under way, for clients that connect while it runs.
+    work: Mutex<Option<WorkProgress>>,
+    /// Set by `CancelWork`; the running job checks it.
+    cancel: AtomicBool,
 }
 
 /// Where editing proxies are cached: next to the catalog, like previews
@@ -104,6 +111,9 @@ impl AppState {
             exports: tokio::sync::Semaphore::new(2),
             scene_cache: develop::SceneCache::default(),
             proxies: proxy::ProxyCache::new(proxies_dir(catalog)),
+            heavy: tokio::sync::Mutex::new(()),
+            work: Mutex::new(None),
+            cancel: AtomicBool::new(false),
         }))
     }
 
@@ -119,6 +129,138 @@ impl AppState {
     fn emit(&self, event: Event) {
         // No receivers is fine: nobody is connected.
         let _ = self.events.send(event);
+    }
+
+    /// Report long-running work (`None`: it's over) to everyone.
+    fn set_work(&self, work: Option<WorkProgress>) {
+        *self.work.lock().unwrap_or_else(PoisonError::into_inner) = work.clone();
+        self.emit(Event::Work(work));
+    }
+
+    /// Run heavy work `f` (blocking, on its own thread) after any already running,
+    /// reporting it as `label` meanwhile.
+    async fn heavy<T: Send + 'static>(
+        self: &Arc<Self>,
+        label: String,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let _turn = self.heavy.lock().await;
+        self.set_work(Some(WorkProgress {
+            label,
+            fraction: None,
+            remaining_s: None,
+            cancellable: false,
+        }));
+        let result = tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        self.set_work(None);
+        result
+    }
+
+    /// Denoise photos one after another into new photos, reporting progress (with an
+    /// estimate of the time left) and stopping on `CancelWork`.
+    async fn denoise(self: &Arc<Self>, ids: Vec<PhotoId>, amount: f32) -> Result<Response, String> {
+        let files = self.read(move |c| c.hdr_sources(&ids)).await?;
+        let _turn = self.heavy.lock().await;
+        self.cancel.store(false, Ordering::Relaxed);
+        let count = files.len();
+        let (mut new_ids, mut names) = (Vec::new(), Vec::new());
+        let mut result = Ok(());
+        // Seconds per photo, from those done (for the estimate across photos).
+        let mut per_photo: Option<f64> = None;
+        for (i, file) in files.into_iter().enumerate() {
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let label = if count == 1 {
+                format!("Denoising {name}")
+            } else {
+                format!("Denoising {name} ({} of {count})", i + 1)
+            };
+            // `estimate`: this photo's (time left, time in all), once known; photos
+            // after it are taken to be like those done (or this one).
+            let report = move |fraction: f64, estimate: Option<(f64, f64)>| WorkProgress {
+                label: label.clone(),
+                fraction: Some(((i as f64 + fraction) / count as f64) as f32),
+                remaining_s: estimate.or(per_photo.map(|t| (t, t))).map(|(left, all)| {
+                    let rest = per_photo.unwrap_or(all) * (count - i - 1) as f64;
+                    (left + rest).round() as u32
+                }),
+                cancellable: true,
+            };
+            self.set_work(Some(report(0.0, None)));
+            let state = self.clone();
+            let started = Instant::now();
+            // (Last report, first tile done): the rate is timed from the first tile,
+            // so decoding the raw doesn't skew it.
+            let clock = Mutex::new((Instant::now(), None::<(Instant, usize)>));
+            let progress = move |done: usize, total: usize| -> bool {
+                let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
+                let (last, first) = &mut *clock;
+                let (first_at, first_done) = *first.get_or_insert((Instant::now(), done));
+                if last.elapsed() >= Duration::from_millis(250) || done == total {
+                    *last = Instant::now();
+                    let fraction = done as f64 / total.max(1) as f64;
+                    let timed = first_at.elapsed().as_secs_f64();
+                    let tiles = done - first_done;
+                    // Once there's a fair sample: the rate so far.
+                    let estimate = (tiles >= (total / 30).max(3) && timed >= 2.0).then(|| {
+                        let per_tile = timed / tiles as f64;
+                        let left = per_tile * (total - done) as f64;
+                        (left, started.elapsed().as_secs_f64() + left)
+                    });
+                    state.set_work(Some(report(fraction, estimate)));
+                }
+                !state.cancel.load(Ordering::Relaxed)
+            };
+            let made = tokio::task::spawn_blocking(move || {
+                safelight_catalog::enhance::denoise_file(&file, amount, &progress)
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let made = match made {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    result = Err(e.to_string());
+                    break;
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            per_photo = Some(started.elapsed().as_secs_f64());
+            let path = made.path.clone();
+            match self.write(move |c| c.add_file(&path)).await {
+                Ok(id) => new_ids.push(id),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+            names.push(
+                made.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            self.emit(Event::LibraryChanged);
+        }
+        self.set_work(None);
+        match result {
+            // Photos finished before a failure (or cancel) stay; say what happened.
+            Err(e) if e == "cancelled" && names.is_empty() => Err("Cancelled.".into()),
+            Err(e) if e == "cancelled" => Err(format!("Cancelled; kept {}.", names.join(", "))),
+            Err(e) if !names.is_empty() => Err(format!("{e} (made {})", names.join(", "))),
+            Err(e) => Err(e),
+            Ok(()) => Ok(Response::Denoised {
+                ids: new_ids,
+                names,
+            }),
+        }
     }
 
     /// Run `f` on an idle read connection (or wait for one).
@@ -440,11 +582,12 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
         Request::MergeHdr { ids } => {
             let files = state.read(move |c| c.hdr_sources(&ids)).await?;
             // The merge is seconds of CPU: off the database.
-            let result =
-                tokio::task::spawn_blocking(move || safelight_catalog::hdr::merge_files(&files))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+            let label = format!("Merging {} exposures into HDR", files.len());
+            let result = state
+                .heavy(label, move || {
+                    safelight_catalog::hdr::merge_files(&files).map_err(|e| e.to_string())
+                })
+                .await?;
             let path = result.path.clone();
             let id = state.write(move |c| c.add_file(&path)).await?;
             state.emit(Event::LibraryChanged);
@@ -462,39 +605,19 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 },
             })
         }
-        Request::Denoise { ids, amount } => {
-            let files = state.read(move |c| c.hdr_sources(&ids)).await?;
-            let (mut new_ids, mut names) = (Vec::new(), Vec::new());
-            for file in files {
-                let result = tokio::task::spawn_blocking(move || {
-                    safelight_catalog::enhance::denoise_file(&file, amount, &|_, _| {})
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-                let path = result.path.clone();
-                new_ids.push(state.write(move |c| c.add_file(&path)).await?);
-                names.push(
-                    result
-                        .path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                );
-                state.emit(Event::LibraryChanged);
-            }
-            Ok(Response::Denoised {
-                ids: new_ids,
-                names,
-            })
+        Request::Denoise { ids, amount } => state.denoise(ids, amount).await,
+        Request::CancelWork => {
+            state.cancel.store(true, Ordering::Relaxed);
+            Ok(Response::Changed { count: 0 })
         }
         Request::MergePano { ids } => {
             let files = state.read(move |c| c.hdr_sources(&ids)).await?;
-            let result =
-                tokio::task::spawn_blocking(move || safelight_catalog::pano::stitch_files(&files))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+            let label = format!("Stitching {} photos into a panorama", files.len());
+            let result = state
+                .heavy(label, move || {
+                    safelight_catalog::pano::stitch_files(&files).map_err(|e| e.to_string())
+                })
+                .await?;
             let path = result.path.clone();
             let id = state.write(move |c| c.add_file(&path)).await?;
             state.emit(Event::LibraryChanged);
@@ -535,6 +658,12 @@ async fn client_session(socket: WebSocket, state: Arc<AppState>, user: AuthUser)
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
     let mut events = state.subscribe();
+    // Work already under way: say so first.
+    let work = state
+        .work
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
 
     // One task owns the socket's write half: responses and broadcast events both go here.
     let writer = tokio::spawn(async move {
@@ -561,6 +690,11 @@ async fn client_session(socket: WebSocket, state: Arc<AppState>, user: AuthUser)
         }
     });
 
+    if work.is_some() {
+        let _ = out_tx
+            .send(encode(&ServerMessage::Event(Event::Work(work))))
+            .await;
+    }
     while let Some(Ok(message)) = stream.next().await {
         match message {
             Message::Binary(bytes) => match decode::<ClientMessage>(&bytes) {

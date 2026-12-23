@@ -215,6 +215,11 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .signout:hover { color: var(--text); }
 
 .export-row { display: flex; gap: 6px; padding: 0 16px; flex-wrap: wrap; }
+.work-status { padding: 8px 16px 0; font-size: 12px; }
+.work-label { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-row { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+.work-row progress { flex: 1; min-width: 0; height: 6px; accent-color: var(--accent); }
+.work-detail { color: var(--muted); min-height: 1em; }
 .export-btn {
   color: var(--text); text-decoration: none; font-size: 12px; padding: 4px 9px; border-radius: 6px;
   background: var(--panel-2); border: 1px solid var(--line);

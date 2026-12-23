@@ -15,6 +15,7 @@ fn main() {
         if d % 50 == 0 || d == n {
             eprintln!("  {d}/{n}");
         }
+        true
     })
     .unwrap();
     println!("denoised in {:?}", t.elapsed());

@@ -257,11 +257,7 @@ const MP_CLOTHES: usize = 4;
 
 /// People's parts in a `w × h` sRGB image (display orientation): one alpha map per
 /// [`Part`], the image's size, plus the faces found.
-pub fn people(
-    rgb: &[u8],
-    w: usize,
-    h: usize,
-) -> Result<(Parts, Vec<Face>), SegmentError> {
+pub fn people(rgb: &[u8], w: usize, h: usize) -> Result<(Parts, Vec<Face>), SegmentError> {
     let m = shared()?;
     let img = to_float(rgb);
     let faces = faces(&m, &img, w, h)?;

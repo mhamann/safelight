@@ -48,6 +48,8 @@ pub enum CatalogError {
     Invalid(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;

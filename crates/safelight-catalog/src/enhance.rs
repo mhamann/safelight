@@ -16,28 +16,38 @@ pub struct DenoiseResult {
 }
 
 impl Catalog {
-    /// Denoise a raw photo into a new photo beside it (`amount` 0–100).
-    pub fn denoise(&mut self, id: PhotoId, amount: f32) -> Result<(PhotoId, DenoiseResult)> {
+    /// Denoise a raw photo into a new photo beside it (`amount` 0–100; `progress` as
+    /// for [`denoise_file`]).
+    pub fn denoise(
+        &mut self,
+        id: PhotoId,
+        amount: f32,
+        progress: &(dyn Fn(usize, usize) -> bool + Sync),
+    ) -> Result<(PhotoId, DenoiseResult)> {
         let file = self.hdr_sources(&[id])?.remove(0);
-        let result = denoise_file(&file, amount, &|_, _| {})?;
+        let result = denoise_file(&file, amount, progress)?;
         let new = self.add_file(&result.path)?;
         Ok((new, result))
     }
 }
 
 /// Denoise one raw file and write `<stem>-Denoised.dng` beside it. `progress(done,
-/// total)` counts model tiles.
+/// total)` counts model tiles; returning `false` cancels (nothing is written).
 pub fn denoise_file(
     file: &Path,
     amount: f32,
-    progress: &(dyn Fn(usize, usize) + Sync),
+    progress: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> Result<DenoiseResult> {
     let started = std::time::Instant::now();
     let invalid = |e: String| CatalogError::Invalid(format!("{}: {e}", file.display()));
     let data = Arc::new(std::fs::read(file)?);
     let scene = raw::decode(data.clone(), Demosaicing::Full).map_err(|e| invalid(e.to_string()))?;
-    let out = safelight_segment::denoise::denoise(&scene, amount / 100.0, progress)
-        .map_err(|e| invalid(e.to_string()))?;
+    let out = safelight_segment::denoise::denoise(&scene, amount / 100.0, progress).map_err(
+        |e| match e {
+            safelight_segment::SegmentError::Cancelled => CatalogError::Cancelled,
+            e => invalid(e.to_string()),
+        },
+    )?;
     let preview = {
         let small = out.clone().downscale(1024);
         let img = image::DynamicImage::ImageRgb8(safelight_pipeline::render_srgb8(

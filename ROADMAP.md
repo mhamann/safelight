@@ -902,8 +902,8 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - Real photo (your ISO 3200 `IMG_7291`, 18 MP): 75 s on 10 cores. The heavy
         luminance and color noise is gone and fabric weave and edges are kept; the
         output is 70 MB.
-- Not yet: progress in the UI (the request just waits), a GPU path, denoising on the
-  raw mosaic before demosaic (as Lightroom does).
+- Not yet: a GPU path, denoising on the raw mosaic before demosaic (as Lightroom
+  does).
 
 ### Slice R: People masks ✅
 
@@ -948,6 +948,29 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
 - Protocol v26.
 - Not yet: per-person selection (Lightroom can pick one person), facial hair, other
   landscape categories (water, vegetation...).
+
+### Slice S: Work progress ✅
+
+- [x] **`Event::Work(Option<WorkProgress>)`:** what's being done, how far (0–1, or
+      unknown), about how long is left, and whether it can be cancelled.
+      - Clients that connect mid-job get the current state first.
+      - Denoise reports by model tile, at most 4 times a second. The rate is timed
+        from the first tile, so decoding the raw doesn't skew it. Later photos are
+        estimated from those already done.
+      - HDR merges and panoramas report what's running (no fraction).
+      - Heavy jobs run one at a time; a second request waits its turn.
+- [x] **`Request::CancelWork`:** denoise stops at the next tile and writes nothing for
+      that photo; photos already finished are kept ("Cancelled; kept
+      B-Denoised.dng."). Denoise progress callbacks return `false` to stop
+      (`SegmentError::Cancelled`, `CatalogError::Cancelled`).
+- [x] **Inspector:** a progress bar under Enhance/Merge with the label ("Denoising
+      A.dng (2 of 2)"), percent, "about 40 s left", and Cancel. The buttons stay
+      disabled while any heavy job runs, including one started in another tab.
+      - The CLI prints a percentage.
+      - Verified in headless Chrome on two raws: the estimate settles within a few
+        seconds of each photo starting and tracks to the end. Cancelling during the
+        second photo kept the first.
+- Protocol v27.
 
 ## Later
 

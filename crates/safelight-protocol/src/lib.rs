@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -173,6 +173,9 @@ pub enum Request {
         ids: Vec<PhotoId>,
         amount: f32,
     },
+    /// Stop the long-running work in progress (a denoise), if any: its request then
+    /// fails with "cancelled". Answered with `Changed { count: 0 }`.
+    CancelWork,
 }
 
 // Messages are decoded, handled and dropped one at a time; boxing the big variant
@@ -444,6 +447,21 @@ pub enum Event {
         error: Option<String>,
     },
     PresetsChanged(Vec<PresetInfo>),
+    /// Long-running work (denoise, merges) under way, or `None` when it's over.
+    Work(Option<WorkProgress>),
+}
+
+/// How far along long-running work is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkProgress {
+    /// What's being done, e.g. "Denoising IMG_7291.CR3 (1 of 2)".
+    pub label: String,
+    /// 0–1, or `None` when there's no telling.
+    pub fraction: Option<f32>,
+    /// Estimated seconds left, once there's enough to go on.
+    pub remaining_s: Option<u32>,
+    /// Whether `CancelWork` stops it.
+    pub cancellable: bool,
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {

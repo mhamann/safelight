@@ -32,6 +32,8 @@ pub enum SegmentError {
     Model(String, String),
     #[error("download: {0}")]
     Download(String),
+    #[error("cancelled")]
+    Cancelled,
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }

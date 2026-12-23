@@ -79,11 +79,12 @@ fn shared() -> Result<Plan, SegmentError> {
 }
 
 /// Denoise a scene (camera RGB, any orientation). `amount` 0–1 blends the result
-/// with the original (1 = fully denoised). `progress(done, total)` counts tiles.
+/// with the original (1 = fully denoised). `progress(done, total)` counts tiles, and
+/// returning `false` from it stops the work ([`SegmentError::Cancelled`]).
 pub fn denoise(
     scene: &SceneImage,
     amount: f32,
-    progress: &(dyn Fn(usize, usize) + Sync),
+    progress: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> Result<SceneImage, SegmentError> {
     let plan = shared()?;
     let model = |input: Vec<f32>| -> Result<Vec<f32>, SegmentError> {
@@ -108,7 +109,7 @@ fn denoise_with(
     scene: &SceneImage,
     amount: f32,
     model: &(dyn Fn(Vec<f32>) -> Result<Vec<f32>, SegmentError> + Sync),
-    progress: &(dyn Fn(usize, usize) + Sync),
+    progress: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> Result<SceneImage, SegmentError> {
     let (w, h) = (scene.width, scene.height);
     // White balance, scaled so the brightest channel tops out at 1.
@@ -169,7 +170,9 @@ fn denoise_with(
             .map(|i| decode([v[i], v[plane + i], v[2 * plane + i]]))
             .collect();
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        progress(n, total);
+        if !progress(n, total) {
+            return Err(SegmentError::Cancelled);
+        }
         Ok((x0, y0, tile))
     };
     #[cfg(feature = "parallel")]
@@ -284,10 +287,16 @@ mod tests {
         let tiles = std::sync::atomic::AtomicUsize::new(0);
         let identity = |v: Vec<f32>| Ok(v);
         let out = denoise_with(&img, 1.0, &identity, &|_, n| {
-            tiles.store(n, std::sync::atomic::Ordering::Relaxed)
+            tiles.store(n, std::sync::atomic::Ordering::Relaxed);
+            true
         })
         .unwrap();
         assert_eq!(tiles.into_inner(), 6, "3 × 2 tiles");
+        // Saying stop stops it.
+        assert!(matches!(
+            denoise_with(&img, 1.0, &identity, &|done, _| done < 2),
+            Err(SegmentError::Cancelled)
+        ));
         let worst = img
             .pixels
             .iter()
@@ -307,8 +316,8 @@ mod tests {
                 .map(|i| 0.95 * (v[i] + v[i ^ 1]) / 2.0)
                 .collect())
         };
-        let half = denoise_with(&img, 0.5, &flat, &|_, _| {}).unwrap();
-        let none = denoise_with(&img, 0.0, &flat, &|_, _| {}).unwrap();
+        let half = denoise_with(&img, 0.5, &flat, &|_, _| true).unwrap();
+        let none = denoise_with(&img, 0.0, &flat, &|_, _| true).unwrap();
         assert_eq!(none.pixels, img.pixels);
         assert_eq!(half.pixels[5], img.pixels[5], "clipped");
         // Local means are kept: the darkening is taken back out.

@@ -8,7 +8,7 @@ use safelight_core::{
     CollectionId, ColorLabel, Flag, GridItem, PhotoDetail, PhotoFilter, PhotoId, RatingFilter,
     SortOrder,
 };
-use safelight_protocol::{Event, Request, Response, Sidebar};
+use safelight_protocol::{Event, Request, Response, Sidebar, WorkProgress};
 
 use crate::api::{self, Status};
 
@@ -63,6 +63,8 @@ pub struct App {
     pub detail: RwSignal<Option<PhotoDetail>>,
     pub connection: RwSignal<Status>,
     pub scan_status: RwSignal<Option<String>>,
+    /// Long-running work on the server (denoise, merges), as it reports.
+    pub work: RwSignal<Option<WorkProgress>>,
     pub loading: RwSignal<bool>,
     /// Photo to focus once it appears in the grid (from a deep link).
     pub pending_focus: RwSignal<Option<PhotoId>>,
@@ -105,6 +107,7 @@ impl App {
             detail: RwSignal::new(None),
             connection: RwSignal::new(Status::Connecting),
             scan_status: RwSignal::new(None),
+            work: RwSignal::new(None),
             loading: RwSignal::new(false),
             pending_focus: RwSignal::new(None),
             import_open: RwSignal::new(false),
@@ -390,6 +393,7 @@ impl App {
     pub fn handle_event(&self, event: Event) {
         match event {
             Event::PresetsChanged(list) => self.presets.set(Some(list)),
+            Event::Work(work) => self.work.set(work),
             Event::PhotosChanged(changed) => {
                 let by_id: HashMap<PhotoId, GridItem> =
                     changed.into_iter().map(|i| (i.id, i)).collect();
