@@ -416,3 +416,57 @@ pub fn ColorGradingPanel(
         </div>
     }
 }
+
+/// The parametric (region) curve: four region sliders and the three splits.
+#[component]
+pub fn ParametricCurve(
+    settings: RwSignal<DevelopSettings>,
+    last_label: RwSignal<String>,
+) -> impl IntoView {
+    use safelight_pipeline::adjust::Parametric;
+    let slider = move |label: &'static str,
+                       min: f32,
+                       max: f32,
+                       reset: f32,
+                       get: fn(&Parametric) -> f32,
+                       put: fn(&mut Parametric, f32)| {
+        let set = move |v: f32| {
+            last_label.set(format!("Curve {}", label.to_lowercase()));
+            settings.update(|s| put(&mut s.curves.parametric, v));
+        };
+        view! {
+            <div class="dev-slider">
+                <label title="Double-click to reset" on:dblclick=move |_| set(reset)>
+                    <span>{label}</span>
+                    <span class="value">{move || {
+                        let v = settings.with(|s| get(&s.curves.parametric));
+                        if min < 0.0 && v.abs() >= 0.5 { format!("{v:+.0}") } else { format!("{v:.0}") }
+                    }}</span>
+                </label>
+                <input type="range" min=min max=max step="1"
+                    prop:value=move || settings.with(|s| get(&s.curves.parametric)).to_string()
+                    on:input=move |ev| {
+                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                            set(v);
+                        }
+                    } />
+            </div>
+        }
+    };
+    view! {
+        <div class="parametric">
+            <h4>"Region"</h4>
+            {slider("Highlights", -100.0, 100.0, 0.0, |p| p.highlights, |p, v| p.highlights = v)}
+            {slider("Lights", -100.0, 100.0, 0.0, |p| p.lights, |p, v| p.lights = v)}
+            {slider("Darks", -100.0, 100.0, 0.0, |p| p.darks, |p, v| p.darks = v)}
+            {slider("Shadows", -100.0, 100.0, 0.0, |p| p.shadows, |p, v| p.shadows = v)}
+            <details class="splits">
+                <summary>"Splits"</summary>
+                {slider("Shadow split", 5.0, 95.0, 25.0, |p| p.shadow_split, |p, v| p.shadow_split = v.min(p.midtone_split - 5.0))}
+                {slider("Midtone split", 5.0, 95.0, 50.0, |p| p.midtone_split,
+                    |p, v| p.midtone_split = v.clamp(p.shadow_split + 5.0, p.highlight_split - 5.0))}
+                {slider("Highlight split", 5.0, 95.0, 75.0, |p| p.highlight_split, |p, v| p.highlight_split = v.max(p.midtone_split + 5.0))}
+            </details>
+        </div>
+    }
+}

@@ -1088,6 +1088,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 <details class="dev-section">
                     <summary>"Curve"</summary>
                     <crate::adjust_panels::CurveEditor settings=settings last_label=last_label />
+                    <crate::adjust_panels::ParametricCurve settings=settings last_label=last_label />
                 </details>
                 <details class="dev-section">
                     <summary>"Color mixer"</summary>

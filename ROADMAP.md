@@ -722,7 +722,21 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       now: combined masks (3 photos), a parametric curve (1), third-party camera
       profiles (3).
 - Protocol v21.
-- Next: parametric curve; HDR merge, panorama; AI denoise.
+
+### Slice L: parametric curve ✅
+
+- [x] `adjust::Parametric` (in `Curves`): Shadows, Darks, Lights and Highlights
+      (−100…100) with three splits, like Lightroom's region curve.
+      - Each region adds a cos² bump, centered in the region and reaching into its
+        neighbors, of up to ±0.15 (display units). The ends stay fixed.
+      - It is folded into the tone LUT before the point curves (kept monotone), so it
+        costs nothing per pixel on either renderer.
+- [x] Develop: a "Region" block under the curve editor (four sliders; splits folded
+      away). Lightroom `Parametric*` import (splits alone are no edit). Real catalog:
+      `IMG_6543` (lights −49, splits 10/54/90) carries over.
+- The real catalog's remaining gaps are now only combined masks (3 photos) and
+  third-party camera profiles (3). Protocol v22.
+- Next: HDR merge, panorama; AI denoise; combined masks.
 
 
 ## Later

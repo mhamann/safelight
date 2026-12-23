@@ -358,7 +358,20 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
         red: points("ToneCurvePV2012Red"),
         green: points("ToneCurvePV2012Green"),
         blue: points("ToneCurvePV2012Blue"),
+        parametric: safelight_pipeline::adjust::Parametric {
+            shadows: num("ParametricShadows").unwrap_or(0.0),
+            darks: num("ParametricDarks").unwrap_or(0.0),
+            lights: num("ParametricLights").unwrap_or(0.0),
+            highlights: num("ParametricHighlights").unwrap_or(0.0),
+            shadow_split: num("ParametricShadowSplit").unwrap_or(25.0),
+            midtone_split: num("ParametricMidtoneSplit").unwrap_or(50.0),
+            highlight_split: num("ParametricHighlightSplit").unwrap_or(75.0),
+        },
     };
+    if s.curves.parametric.is_identity() {
+        // Splits alone are no edit.
+        s.curves.parametric = Default::default();
+    }
     // HSL: the same eight bands and ranges.
     for (i, c) in safelight_pipeline::adjust::BAND_NAMES.iter().enumerate() {
         s.hsl.hue[i] = num(&format!("HueAdjustment{c}")).unwrap_or(0.0);
@@ -402,18 +415,7 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
     }
 
     // What Lightroom has that Safelight doesn't map yet.
-    let checks: [(&'static str, bool); 8] = [
-        (
-            "parametric curve",
-            [
-                "ParametricShadows",
-                "ParametricDarks",
-                "ParametricLights",
-                "ParametricHighlights",
-            ]
-            .iter()
-            .any(|k| set(k)),
-        ),
+    let checks: [(&'static str, bool); 7] = [
         (
             "black & white mixer",
             grayscale
@@ -866,7 +868,14 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
             "ToneCurvePV2012Red",
             "ToneCurvePV2012Green",
             "ToneCurvePV2012Blue",
-        ]),
+        ]) || [
+            "ParametricShadows",
+            "ParametricDarks",
+            "ParametricLights",
+            "ParametricHighlights",
+        ]
+        .iter()
+        .any(|k| has(k)),
         color_mixer: safelight_pipeline::adjust::BAND_NAMES.iter().any(|c| {
             has(&format!("HueAdjustment{c}"))
                 || has(&format!("SaturationAdjustment{c}"))
@@ -1260,6 +1269,24 @@ Whites2012 = 6 }
             .unwrap();
         assert!(none.settings.color_grading.is_identity());
         assert_eq!(none.settings.color_grading, Default::default());
+    }
+
+    #[test]
+    fn maps_the_parametric_curve() {
+        let m = map_develop(
+            r#"s = { ParametricShadows = 20, ParametricHighlights = -30, ParametricDarks = 0,
+                ParametricLights = 0, ParametricShadowSplit = 30, ParametricMidtoneSplit = 50,
+                ParametricHighlightSplit = 70 }"#,
+        )
+        .unwrap();
+        let p = m.settings.curves.parametric;
+        assert!(m.unsupported.is_empty());
+        assert_eq!(
+            (p.shadows, p.highlights, p.shadow_split, p.highlight_split),
+            (20.0, -30.0, 30.0, 70.0)
+        );
+        let splits = map_develop(r#"s = { ParametricShadowSplit = 30 }"#).unwrap();
+        assert!(splits.settings.curves.is_identity());
     }
 
     #[test]

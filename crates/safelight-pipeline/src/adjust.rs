@@ -21,6 +21,8 @@ pub struct Curves {
     pub red: Curve,
     pub green: Curve,
     pub blue: Curve,
+    /// Region sliders, applied before the point curves.
+    pub parametric: Parametric,
 }
 
 impl Curves {
@@ -28,6 +30,7 @@ impl Curves {
         [&self.master, &self.red, &self.green, &self.blue]
             .iter()
             .all(|c| curve_is_identity(c))
+            && self.parametric.is_identity()
     }
 }
 
@@ -131,12 +134,93 @@ pub fn apply_curves(tone: &[f32], curves: &Curves) -> Vec<[f32; 3]> {
             spline(&curves.blue),
         ],
     );
+    let parametric = (!curves.parametric.is_identity()).then_some(&curves.parametric);
+    // The tone LUT rises with its index; keep the parametric curve's output rising too.
+    let mut floor = f32::NEG_INFINITY;
     tone.iter()
         .map(|&t| {
+            let t = match parametric {
+                Some(p) => {
+                    floor = floor.max(p.eval(t).clamp(0.0, 1.0));
+                    floor
+                }
+                None => t,
+            };
             let m = master.as_ref().map_or(t, |s| s.eval(t));
             [0, 1, 2].map(|c| channels[c].as_ref().map_or(m, |s| s.eval(m)))
         })
         .collect()
+}
+
+/// Lightroom's parametric (region) curve: shadows, darks, lights and highlights
+/// (−100…100) raise or lower their part of the tone range, which the three splits
+/// (0–100, in display units) divide.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Parametric {
+    pub shadows: f32,
+    pub darks: f32,
+    pub lights: f32,
+    pub highlights: f32,
+    pub shadow_split: f32,
+    pub midtone_split: f32,
+    pub highlight_split: f32,
+}
+
+impl Default for Parametric {
+    fn default() -> Self {
+        Self {
+            shadows: 0.0,
+            darks: 0.0,
+            lights: 0.0,
+            highlights: 0.0,
+            shadow_split: 25.0,
+            midtone_split: 50.0,
+            highlight_split: 75.0,
+        }
+    }
+}
+
+/// A region slider at ±100 moves its region's middle by this much (display units).
+const PARAMETRIC_RANGE: f32 = 0.15;
+
+impl Parametric {
+    pub fn is_identity(&self) -> bool {
+        [self.shadows, self.darks, self.lights, self.highlights]
+            .iter()
+            .all(|v| *v == 0.0)
+    }
+
+    /// The curve at `x` (display units, 0–1). Each region adds a smooth bump centered
+    /// in it and reaching into its neighbors; the ends stay put. Not necessarily
+    /// monotone at extreme settings: [`apply_curves`] makes the result so.
+    pub fn eval(&self, x: f32) -> f32 {
+        let s = [
+            0.0,
+            (self.shadow_split / 100.0).clamp(0.05, 0.95),
+            (self.midtone_split / 100.0).clamp(0.05, 0.95),
+            (self.highlight_split / 100.0).clamp(0.05, 0.95),
+            1.0,
+        ];
+        let amounts = [self.shadows, self.darks, self.lights, self.highlights];
+        let mut y = x;
+        for (r, a) in amounts.iter().enumerate() {
+            if *a == 0.0 {
+                continue;
+            }
+            let (lo, hi) = (s[r], s[r + 1].max(s[r] + 1e-3));
+            let center = (lo + hi) / 2.0;
+            let half = hi - lo;
+            let d = (x - center) / half;
+            if d.abs() < 1.0 {
+                let bump = (std::f32::consts::FRAC_PI_2 * d).cos().powi(2);
+                y += a / 100.0 * PARAMETRIC_RANGE * bump;
+            }
+        }
+        // Keep black and white where they are.
+        let ends = (x / 0.04).min((1.0 - x) / 0.04).clamp(0.0, 1.0);
+        x + (y - x) * ends
+    }
 }
 
 /// The color mixer: −100…100 per band (red, orange, yellow, green, aqua, blue,
@@ -387,6 +471,40 @@ pub fn apply_grading(g: &GradePlan, c: [f32; 3], luma: [f32; 3]) -> [f32; 3] {
         out = [0, 1, 2].map(|k| out[k] * (1.0 + strength * (tint[k] - 1.0)));
     }
     out
+}
+
+#[cfg(test)]
+mod parametric_tests {
+    use super::*;
+
+    #[test]
+    fn regions_move_their_tones_and_keep_the_ends() {
+        let p = Parametric {
+            shadows: 100.0,
+            highlights: -100.0,
+            ..Default::default()
+        };
+        assert!(p.eval(0.125) > 0.125 + 0.1, "shadows up");
+        assert!(p.eval(0.875) < 0.875 - 0.1, "highlights down");
+        assert!((p.eval(0.5) - 0.5).abs() < 1e-6, "middle untouched");
+        assert_eq!((p.eval(0.0), p.eval(1.0)), (0.0, 1.0));
+        // Folded into the LUT, monotone even when pushed hard.
+        let tone: Vec<f32> = (0..=255).map(|i| i as f32 / 255.0).collect();
+        let hard = Curves {
+            parametric: Parametric {
+                darks: -100.0,
+                lights: 100.0,
+                shadow_split: 10.0,
+                midtone_split: 20.0,
+                highlight_split: 30.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lut = apply_curves(&tone, &hard);
+        assert!(lut.windows(2).all(|w| w[1][0] >= w[0][0]));
+        assert!(!hard.is_identity() && Curves::default().is_identity());
+    }
 }
 
 #[cfg(test)]
