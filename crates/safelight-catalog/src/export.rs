@@ -111,7 +111,8 @@ impl Catalog {
                 ExportFormat::Tiff16 => DynamicImage::ImageRgb16(render_srgb16(&scene, &develop)),
             }
         } else {
-            let decoded = image::load_from_memory(&data).map_err(|e| invalid(e.to_string()))?;
+            let decoded =
+                safelight_decode::load_bitmap(&data).map_err(|e| invalid(e.to_string()))?;
             if develop.is_default() {
                 decoded
             } else {
@@ -285,5 +286,43 @@ mod tests {
                 .is_some(),
             "ICC"
         );
+    }
+}
+
+#[cfg(test)]
+mod heif_tests {
+    use crate::{Catalog, ExportOptions, ScanOptions};
+
+    /// A phone photo (HEIC; here one of macOS's wallpapers): cataloged with its size,
+    /// previewed and exported upright.
+    #[test]
+    fn heic_photos_are_previewed_and_exported() {
+        let src = std::path::Path::new("/System/Library/Desktop Pictures/Mac Blue.heic");
+        if !src.is_file() {
+            eprintln!("no system HEIC: skipping");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Pictures");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::copy(src, lib.join("IMG_0001.HEIC")).unwrap();
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        let report = cat.scan(&lib, &ScanOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!(report.added, 1, "{report:?}");
+        let id = cat.query(&Default::default()).unwrap()[0].id;
+        let d = cat.photo(id).unwrap();
+        assert!(d.metadata.width.unwrap() >= 1000);
+        assert_eq!(d.metadata.orientation, Some(1));
+        assert!(cat.best_preview(id, 256).is_some(), "previewed");
+        let e = cat
+            .export_photo(
+                id,
+                &ExportOptions {
+                    max_edge: Some(800),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(e.width.max(e.height), 800);
     }
 }

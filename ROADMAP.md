@@ -49,7 +49,7 @@ Remaining for Stage 1:
 - [ ] Videos (MOV/MP4): catalog with poster frames (338 of the Lightroom catalog's entries are videos or missing files).
 - [ ] Smart collections (store a `PhotoFilter` as JSON; the schema already allows it).
 - [x] Filesystem watcher (`notify`) so new imports appear without a manual scan. *(Stage 7 Slice AE.)*
-- [ ] HEIF/AVIF decode (phone photos) — metadata already works.
+- [x] HEIF/AVIF decode (phone photos). *(Stage 7 Slice AF.)*
 - [ ] Bounded worker memory for low-RAM NAS boxes (cap concurrent full-size decodes).
 - [ ] Report the rawler DNG `dummy`-decode issue upstream (see Findings).
 
@@ -1315,6 +1315,21 @@ Lightroom edits that use them carry over):
       a watched library appears in the catalog by itself.
 - Protocol 32 (`ExclusionImpact`, `ExcludeFolder`, `IncludeFolder`,
       `Sidebar.excluded`).
+
+### Slice AF: HEIC and AVIF ✅
+
+- [x] Decoded by a converter already on the system instead of linking C libraries:
+      macOS's `sips` (always present), libheif's `heif-dec` / `heif-convert`, or
+      `ffmpeg`, the first that works (`safelight_decode::heif`). `.avif` files are
+      cataloged as HEIF too.
+- [x] `safelight_decode::load_bitmap` reads any rendered file, sniffing HEIF by its
+      `ftyp` brand; previews, export, detection and the server's develop scenes go
+      through it.
+- [x] HEIF applies its rotation when decoding, so decoded images are upright and
+      their orientation is recorded as 1 (never rotated twice).
+- [x] Tests: brand sniffing (HEIC, AVIF, compatible brands; not MP4 or JPEG); a
+      system HEIC decodes; scanning a HEIC catalogs it with its size, previews it
+      and exports it.
 
 ## Findings log
 

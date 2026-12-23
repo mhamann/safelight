@@ -151,7 +151,8 @@ impl MediaKind {
             "tif" | "tiff" => MediaKind::Tiff,
             "png" => MediaKind::Png,
             "webp" => MediaKind::Webp,
-            "heic" | "heif" | "hif" => MediaKind::Heif,
+            // (AVIF is a HEIF too, decoded the same way.)
+            "heic" | "heif" | "hif" | "avif" => MediaKind::Heif,
             e if RAW_EXTENSIONS.contains(&e) => MediaKind::Raw,
             _ => return None,
         })

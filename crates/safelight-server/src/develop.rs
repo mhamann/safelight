@@ -167,7 +167,7 @@ fn decode_at(path: &str, is_raw: bool, demosaic: Demosaicing) -> Result<SceneIma
     let scene = if is_raw {
         raw::decode(data, demosaic).map_err(|e| e.to_string())?
     } else {
-        let rgb = image::load_from_memory(&data)
+        let rgb = safelight_decode::load_bitmap(&data)
             .map_err(|e| e.to_string())?
             .to_rgb8();
         SceneImage::from_srgb8(rgb.width() as usize, rgb.height() as usize, rgb.as_raw(), 1)

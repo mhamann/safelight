@@ -483,7 +483,7 @@ fn detection_image(
             &DevelopSettings::default(),
         ))
     } else {
-        let img = image::load_from_memory(&data).map_err(|e| e.to_string())?;
+        let img = safelight_decode::load_bitmap(&data).map_err(|e| e.to_string())?;
         safelight_decode::resize_to_fit(img, edge as u32).map_err(|e| e.to_string())?
     };
     Ok(safelight_decode::apply_orientation(img, meta.orientation).to_rgb8())

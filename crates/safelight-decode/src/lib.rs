@@ -9,6 +9,7 @@
 //! uses the same buffer for hashing and decoding, which matters on network storage.
 
 pub mod exif_out;
+pub mod heif;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -32,6 +33,8 @@ pub enum DecodeError {
     Image(#[from] image::ImageError),
     #[error("resize: {0}")]
     Resize(String),
+    #[error("HEIF: {0}")]
+    Heif(String),
 }
 
 pub type Result<T> = std::result::Result<T, DecodeError>;
@@ -173,6 +176,15 @@ fn probe_raw(path: &Path, kind: MediaKind, data: Arc<Vec<u8>>) -> Result<Probe> 
     })
 }
 
+/// A rendered (non-raw) image: whatever the `image` crate reads, plus HEIF/AVIF
+/// ([`heif`]; those come out upright).
+pub fn load_bitmap(data: &[u8]) -> Result<DynamicImage> {
+    if heif::is_heif(data) {
+        return heif::decode(data).map_err(DecodeError::Heif);
+    }
+    Ok(image::load_from_memory(data)?)
+}
+
 fn probe_bitmap(kind: MediaKind, data: &[u8]) -> Result<Probe> {
     let mut warnings = Vec::new();
     let mut metadata = match exif::Reader::new().read_from_container(&mut Cursor::new(data)) {
@@ -189,9 +201,28 @@ fn probe_bitmap(kind: MediaKind, data: &[u8]) -> Result<Probe> {
         MediaKind::Tiff => Some(ImageFormat::Tiff),
         MediaKind::Png => Some(ImageFormat::Png),
         MediaKind::Webp => Some(ImageFormat::WebP),
-        // HEIF decoding needs libheif; metadata still works.
         MediaKind::Heif | MediaKind::Raw | MediaKind::Dng => None,
     };
+    if kind == MediaKind::Heif {
+        // Decoded upright: the EXIF orientation is already applied.
+        let preview = match heif::decode(data) {
+            Ok(img) => {
+                metadata.width = Some(img.width());
+                metadata.height = Some(img.height());
+                metadata.orientation = Some(1);
+                Some(img)
+            }
+            Err(e) => {
+                warnings.push(format!("decode: {e}"));
+                None
+            }
+        };
+        return Ok(Probe {
+            metadata,
+            preview,
+            warnings,
+        });
+    }
     let preview = match format {
         Some(format) => match image::load_from_memory_with_format(data, format) {
             Ok(img) => {
