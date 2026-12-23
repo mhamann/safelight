@@ -100,9 +100,10 @@ impl Catalog {
             } else {
                 Demosaicing::Full
             };
+            let format = safelight_decode::crop_factor_in(&data, meta);
             let scene = raw::decode(data, mode).map_err(|e| invalid(e.to_string()))?;
             let scene = match crate::scan::lens_model(&develop, meta) {
-                Some(m) => m.correct(&scene),
+                Some(m) => m.for_photo(format).correct(&scene),
                 None => scene,
             };
             match opts.format {

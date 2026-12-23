@@ -412,11 +412,12 @@ fn detection_image(
     edge: usize,
 ) -> std::result::Result<image::RgbImage, String> {
     let img = if kind.is_raw() {
+        let format = safelight_decode::crop_factor_in(&data, meta);
         let scene = raw::decode(data, Demosaicing::HalfSize)
             .map_err(|e| e.to_string())?
             .downscale(edge);
         let scene = match lens {
-            Some(m) => m.correct(&scene),
+            Some(m) => m.for_photo(format).correct(&scene),
             None => scene,
         };
         DynamicImage::ImageRgb8(safelight_pipeline::render_srgb8(

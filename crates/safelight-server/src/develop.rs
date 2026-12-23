@@ -98,11 +98,16 @@ impl FullScene {
 }
 
 /// The correction for a photo's lens, if Adobe's profile for it is installed.
-fn lens_for(meta: &safelight_core::PhotoMetadata) -> (Option<LensModel>, Option<String>) {
+fn lens_for(
+    meta: &safelight_core::PhotoMetadata,
+    path: &std::path::Path,
+) -> (Option<LensModel>, Option<String>) {
     let Some(lens) = meta.lens.as_deref() else {
         return (None, None);
     };
-    let model = safelight_pipeline::lens::model_for(lens, meta.focal_length_mm, meta.aperture);
+    // Scaled to the photo's sensor size when the profile was measured on another.
+    let model = safelight_pipeline::lens::model_for(lens, meta.focal_length_mm, meta.aperture)
+        .map(|m| m.for_photo(safelight_decode::crop_factor_of(path, meta)));
     let name = model.and(safelight_pipeline::lens::profile_name(lens));
     (model, name)
 }
@@ -212,7 +217,7 @@ impl AppState {
             let guide = ToneGuide::compute(&full);
             // Raw files only: rendered ones (JPEG...) were usually corrected in camera.
             let (lens, lens_name) = if is_raw {
-                lens_for(&metadata)
+                lens_for(&metadata, std::path::Path::new(&path))
             } else {
                 (None, None)
             };
@@ -262,7 +267,7 @@ impl AppState {
         let is_raw = detail.summary.kind.is_raw();
         let orientation = detail.metadata.orientation;
         let lens = if is_raw {
-            lens_for(&detail.metadata).0
+            lens_for(&detail.metadata, std::path::Path::new(&path)).0
         } else {
             None
         };

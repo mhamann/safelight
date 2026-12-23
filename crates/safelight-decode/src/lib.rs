@@ -432,6 +432,60 @@ fn metadata_from_exif(exif: &exif::Exif) -> PhotoMetadata {
 }
 
 /// Parse EXIF's `YYYY:MM:DD HH:MM:SS` (some writers use `-` in the date or `T`).
+/// The camera's crop factor (its sensor's diagonal against 36 × 24 mm), from the
+/// EXIF focal-plane resolution of a `width × height` image; `None` when the file
+/// doesn't say (Canon CR3, phones...). For lens profiles measured on another sensor
+/// size.
+pub fn crop_factor<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    width: u32,
+    height: u32,
+) -> Option<f32> {
+    use exif::{In, Tag, Value};
+    let exif = exif::Reader::new().read_from_container(reader).ok()?;
+    let rational = |t: Tag| match exif.get_field(t, In::PRIMARY).map(|f| &f.value) {
+        Some(Value::Rational(v)) => v.first().map(|r| r.to_f64()),
+        _ => None,
+    };
+    let (xres, yres) = (
+        rational(Tag::FocalPlaneXResolution)?,
+        rational(Tag::FocalPlaneYResolution)?,
+    );
+    let unit_mm = match exif
+        .get_field(Tag::FocalPlaneResolutionUnit, In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(2)
+    {
+        3 => 10.0,
+        4 => 1.0,
+        5 => 0.001,
+        _ => 25.4,
+    };
+    if xres <= 0.0 || yres <= 0.0 || width == 0 || height == 0 {
+        return None;
+    }
+    // The resolution is along the sensor's long side.
+    let (long, short) = (width.max(height) as f64, width.min(height) as f64);
+    let (w_mm, h_mm) = (long / xres * unit_mm, short / yres * unit_mm);
+    let crop = (36f64.hypot(24.0) / w_mm.hypot(h_mm)) as f32;
+    (0.3..=12.0).contains(&crop).then_some(crop)
+}
+
+/// [`crop_factor`] of a file.
+pub fn crop_factor_of(path: &Path, meta: &PhotoMetadata) -> Option<f32> {
+    let file = std::fs::File::open(path).ok()?;
+    crop_factor(
+        &mut std::io::BufReader::new(file),
+        meta.width?,
+        meta.height?,
+    )
+}
+
+/// [`crop_factor`] of a file already read.
+pub fn crop_factor_in(data: &[u8], meta: &PhotoMetadata) -> Option<f32> {
+    crop_factor(&mut Cursor::new(data), meta.width?, meta.height?)
+}
+
 pub fn parse_exif_datetime(s: &str, subsec: Option<&str>) -> Option<NaiveDateTime> {
     let s = s.trim().trim_end_matches('\0');
     if s.len() < 19 {

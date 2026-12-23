@@ -75,7 +75,12 @@ impl ProxyCache {
 }
 
 fn cache_key(hash: &str, orientation: u16, lens: bool) -> String {
-    let lens = if lens { "-lens" } else { "" };
+    // Corrected proxies also depend on how corrections are made.
+    let lens = if lens {
+        format!("-lens{}", safelight_pipeline::lens::VERSION)
+    } else {
+        String::new()
+    };
     format!("{hash}-o{orientation}{lens}-v{}", proxy::VERSION)
 }
 

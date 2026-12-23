@@ -432,7 +432,8 @@ color grading. These are candidates for Stage 6.
       Profile Corrections" maps onto it. Protocol v10.
 - [x] Browser: GPU vs server with corrections on, mean 1.6 levels.
 - Not yet: chromatic aberration (LCP has the model), amount sliders, manual
-      corrections, lensfun's database for lenses Adobe lacks.
+      corrections, lensfun's database for lenses Adobe lacks. *(Chromatic aberration,
+      element-spelled profiles and other sensor sizes: Stage 6 Slice W.)*
 
 ### Slice G: Lightroom / Camera Raw presets ✅
 
@@ -1096,6 +1097,36 @@ The Stage 5 crop leftovers.
       plumb if it's nearer vertical. Lines have no direction, and the angle adds to
       the current one, within ±45°.
       - Verified in headless Chrome: a line drawn 4° off level sets −4.0°.
+
+### Slice W: lens profiles: coverage, chromatic aberration, sensor sizes ✅
+
+- [x] **Element-spelled profiles.** 587 of Adobe's 3,656 `.lcp` files write fields as
+      elements (`<stCamera:FocalLength>50</…>`), and the reader only knew attributes.
+      Leaf elements are now rewritten as attributes in place, in the parser and the
+      lens-name index, and each model is read from its own section.
+      - Your Canon EF 50mm f/1.8 II, used for 466 photos, is one of them; lens
+        corrections were unavailable for all of them.
+- [x] **Lateral chromatic aberration** from the profile (899 profiles carry it):
+      red's and blue's models relative to green (`ScaleFactor` and three radial
+      terms, each with its own center and focal), interpolated across focal lengths
+      like distortion.
+      - Applied with the lens correction, each channel resampled at its own source.
+      - Test: on a soft-edged disc with ±2% channel scaling, the fringes drop below
+        a quarter.
+- [x] **Profiles measured on another sensor size.** A profile measured on a
+      full-frame camera (`SensorFormatFactor` ≈ 1) treated an APS-C photo's corner
+      as the full frame's corner, over-lifting it close to white.
+      - The model is now rescaled about the center by the ratio of crop factors.
+      - The photo's crop factor comes from its EXIF focal-plane resolution
+        (`safelight_decode::crop_factor`): the T5i reads 1.59.
+      - Files without it (Canon CR3) keep the profile's scale; your R5/R6 are full
+        frame like their RF lens profiles.
+      - On a T5i + 50mm photo at f/3.2, the corner lifts about ⅓ stop instead of
+        blowing out.
+- [x] `lens::VERSION` is in the corrected-proxy cache key, so cached corrected proxies
+      are remade.
+- Not yet: amount sliders, manual corrections, lensfun for lenses Adobe lacks (your
+  EF 24mm f/2.8, 260 photos, has no Adobe profile).
 
 ## Later
 

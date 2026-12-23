@@ -466,13 +466,15 @@ pub(crate) fn make_previews(
                     .is_none_or(|p| p.width().max(p.height()) < want),
             });
     if develop {
+        // The sensor size, for lens profiles measured on another.
+        let format = safelight_decode::crop_factor_in(&data, &probe.metadata);
         match safelight_pipeline::raw::decode(data, safelight_pipeline::raw::Demosaicing::HalfSize)
         {
             Ok(scene) => {
                 // Shrink in linear light first: develop only the pixels we'll keep.
                 let scene = scene.downscale(develop_edge);
                 let scene = match lens_model(settings, &probe.metadata) {
-                    Some(m) => m.correct(&scene),
+                    Some(m) => m.for_photo(format).correct(&scene),
                     None => scene,
                 };
                 let rgb = safelight_pipeline::render_srgb8(&scene, settings);
