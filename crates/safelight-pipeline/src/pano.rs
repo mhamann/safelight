@@ -210,7 +210,8 @@ pub(crate) fn register(
     let (lr, wr, hr, sr) = small_luma(reference, edge);
     let (lf, wf, hf, sf) = small_luma(frame, edge);
     let (fr, ff) = (features(&lr, wr, hr), features(&lf, wf, hf));
-    let (h, n) = ransac(&fr, &ff, &matches(&fr, &ff))?;
+    let (h, inliers) = ransac(&fr, &ff, &matches(&fr, &ff))?;
+    let n = inliers.len();
     let s = [[sr, 0.0, 0.0], [0.0, sr, 0.0], [0.0, 0.0, 1.0]];
     let sinv = [[1.0 / sf, 0.0, 0.0], [0.0, 1.0 / sf, 0.0], [0.0, 0.0, 1.0]];
     Some((mul(&s, &mul(&h, &sinv)), n))
@@ -329,8 +330,11 @@ fn matches(a: &Features, b: &Features) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// RANSAC homography from `b`'s points to `a`'s and its inlier count.
-fn ransac(a: &Features, b: &Features, m: &[(usize, usize)]) -> Option<(Mat3, usize)> {
+/// Matched point pairs `(in b, in a)`.
+type Pairs = Vec<([f64; 2], [f64; 2])>;
+
+/// RANSAC homography from `b`'s points to `a`'s and its inlier pairs.
+fn ransac(a: &Features, b: &Features, m: &[(usize, usize)]) -> Option<(Mat3, Pairs)> {
     if m.len() < 8 {
         return None;
     }
@@ -380,42 +384,72 @@ fn ransac(a: &Features, b: &Features, m: &[(usize, usize)]) -> Option<(Mat3, usi
     }
     // Refit on the inliers, then count again.
     let h = homography(&ins.iter().map(|&k| pairs[k]).collect::<Vec<_>>())?;
-    let n = inliers(&h).len();
+    let ins = inliers(&h);
+    let n = ins.len();
     // Inliers should be a real share of the matches, not a coincidence.
-    (n >= 12 && n * 10 >= m.len() * 2).then_some((h, n))
+    (n >= 12 && n * 10 >= m.len() * 2).then(|| (h, ins.iter().map(|&k| pairs[k]).collect()))
 }
 
-/// Focal length (pixels) implied by a rotation homography between centered images
-/// (Szeliski & Shum 1997; as OpenCV's `focalsFromHomography`).
-fn focal_from(h: &Mat3) -> Option<f64> {
-    let h = [
-        h[0][0], h[0][1], h[0][2], h[1][0], h[1][1], h[1][2], h[2][0], h[2][1], h[2][2],
-    ];
-    let pick = |d1: f64, d2: f64, v1: f64, v2: f64| {
-        let (v1, v2) = if v1 < v2 { (v2, v1) } else { (v1, v2) };
-        if v1 > 0.0 && v2 > 0.0 {
-            Some(if d1.abs() > d2.abs() { v1 } else { v2 }.sqrt())
-        } else if v1 > 0.0 {
-            Some(v1.sqrt())
-        } else {
-            None
-        }
-    };
-    let d1 = h[6] * h[7];
-    let d2 = (h[7] - h[6]) * (h[7] + h[6]);
-    let f1 = pick(
-        d1,
-        d2,
-        -(h[0] * h[1] + h[3] * h[4]) / d1,
-        (h[0] * h[0] + h[3] * h[3] - h[1] * h[1] - h[4] * h[4]) / d2,
-    );
-    let d1 = h[0] * h[3] + h[1] * h[4];
-    let d2 = h[0] * h[0] + h[1] * h[1] - h[3] * h[3] - h[4] * h[4];
-    let f0 = pick(d1, d2, -h[2] * h[5] / d1, (h[5] * h[5] - h[2] * h[2]) / d2);
-    match (f0, f1) {
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some((a * b).sqrt()),
-        _ => None,
+/// How far `K⁻¹ · H · K` is from a rotation, for focal length `f` (centered `H`).
+fn rotation_misfit(h: &Mat3, f: f64) -> f64 {
+    let k = [[f, 0.0, 0.0], [0.0, f, 0.0], [0.0, 0.0, 1.0]];
+    let kinv = [[1.0 / f, 0.0, 0.0], [0.0, 1.0 / f, 0.0], [0.0, 0.0, 1.0]];
+    let m = mul(&kinv, &mul(h, &k));
+    // Scale to determinant 1, then measure M·Mᵀ against the identity.
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det.abs() < 1e-12 {
+        return f64::INFINITY;
     }
+    let m = m.map(|r| r.map(|v| v / det.cbrt()));
+    let mut err = 0.0;
+    for r in 0..3 {
+        for c in 0..3 {
+            let v: f64 = (0..3).map(|k| m[r][k] * m[c][k]).sum();
+            err += (v - if r == c { 1.0 } else { 0.0 }).powi(2);
+        }
+    }
+    err
+}
+
+/// The focal length (pixels) that makes all the centered homographies most like
+/// camera rotations (`H = K R K⁻¹`): a log-spaced scan from 0.2 to 10 frame widths,
+/// then golden-section refinement. `None` if nothing fits (e.g. a flat scan of a
+/// document).
+fn focal_fit(hs: &[Mat3], width: f64) -> Option<f64> {
+    if hs.is_empty() {
+        return None;
+    }
+    let cost = |f: f64| hs.iter().map(|h| rotation_misfit(h, f)).sum::<f64>();
+    let (lo, hi) = ((0.2 * width).ln(), (10.0 * width).ln());
+    let steps = 80;
+    let (mut best_k, mut best) = (0, f64::INFINITY);
+    for k in 0..=steps {
+        let c = cost((lo + (hi - lo) * k as f64 / steps as f64).exp());
+        if c < best {
+            best = c;
+            best_k = k;
+        }
+    }
+    let step = (hi - lo) / steps as f64;
+    let (mut a, mut b) = (
+        lo + step * (best_k as f64 - 1.0),
+        lo + step * (best_k as f64 + 1.0),
+    );
+    let g = (5f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..40 {
+        let (x1, x2) = (b - g * (b - a), a + g * (b - a));
+        if cost(x1.exp()) < cost(x2.exp()) {
+            b = x2;
+        } else {
+            a = x1;
+        }
+    }
+    let f = ((a + b) / 2.0).exp();
+    // An edge of the range means no rotation fits (translation, a flat subject).
+    let at_edge = best_k == 0 || best_k == steps;
+    (!at_edge && best.is_finite()).then_some(f)
 }
 
 /// Largest axis-aligned rectangle with every pixel covered (greedy: drop the border
@@ -446,6 +480,22 @@ fn covered_rect(cover: &[bool], w: usize, h: usize) -> (usize, usize, usize, usi
         }
     }
     (l, t, r.saturating_sub(l), b.saturating_sub(t))
+}
+
+/// A soft copy of a frame: two box blurs of `radius` per channel.
+fn low_pass(f: &SceneImage, radius: usize) -> SceneImage {
+    use crate::local::box_filter;
+    let (w, h) = (f.width, f.height);
+    let channel = |k: usize| {
+        let v: Vec<f32> = f.pixels.iter().map(|p| p[k]).collect();
+        box_filter(&box_filter(&v, w, h, radius), w, h, radius)
+    };
+    let (r, g, b) = (channel(0), channel(1), channel(2));
+    SceneImage {
+        pixels: (0..w * h).map(|i| [r[i], g[i], b[i]]).collect(),
+        color: f.color.clone(),
+        ..*f
+    }
 }
 
 /// Most output pixels (memory: 16 bytes each while blending).
@@ -486,17 +536,26 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
     let pairs: Vec<(usize, usize)> = (0..n)
         .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
         .collect();
-    let found = |&(i, j): &(usize, usize)| {
+    // (i, j, homography j → i at the working scale, inliers, inlier pairs in full-
+    // resolution pixels: (in j, in i)).
+    type Link = (usize, usize, Mat3, usize, Pairs);
+    let found = |&(i, j): &(usize, usize)| -> Option<Link> {
         let m = matches(&feats[i], &feats[j]);
-        ransac(&feats[i], &feats[j], &m).map(|(h, k)| (i, j, h, k))
+        let (h, ins) = ransac(&feats[i], &feats[j], &m)?;
+        let (si, sj) = (small[i].3, small[j].3);
+        let full = ins
+            .iter()
+            .map(|(b, a)| ([b[0] * sj, b[1] * sj], [a[0] * si, a[1] * si]))
+            .collect();
+        Some((i, j, h, ins.len(), full))
     };
     #[cfg(feature = "parallel")]
-    let links: Vec<(usize, usize, Mat3, usize)> = {
+    let links: Vec<Link> = {
         use rayon::prelude::*;
         pairs.par_iter().filter_map(found).collect()
     };
     #[cfg(not(feature = "parallel"))]
-    let links: Vec<(usize, usize, Mat3, usize)> = pairs.iter().filter_map(found).collect();
+    let links: Vec<Link> = pairs.iter().filter_map(found).collect();
     // Homographies between full-resolution frames: H_full = S · H · S⁻¹.
     let to_full = |h: &Mat3, si: f64, sj: f64| {
         let s = [[si, 0.0, 0.0], [0.0, si, 0.0], [0.0, 0.0, 1.0]];
@@ -504,7 +563,7 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
         mul(&s, &mul(h, &sinv))
     };
     let mut strength = vec![0usize; n];
-    for (i, j, _, k) in &links {
+    for (i, j, _, k, _) in &links {
         strength[*i] += k;
         strength[*j] += k;
     }
@@ -514,12 +573,17 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
     let mut to_ref: Vec<Option<Mat3>> = vec![None; n];
     to_ref[reference] = Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     let mut used = Vec::new();
+    // Frames in the order they were placed.
+    let mut order: Vec<usize> = Vec::new();
     loop {
         let next = links
             .iter()
-            .filter(|(i, j, _, _)| to_ref[*i].is_some() != to_ref[*j].is_some())
+            .filter(|(i, j, ..)| to_ref[*i].is_some() != to_ref[*j].is_some())
             .max_by_key(|l| l.3);
-        let Some(&(i, j, h, k)) = next else { break };
+        let Some(&(i, j, h, k, _)) = next.map(|l| (l.0, l.1, l.2, l.3, ())).as_ref() else {
+            break;
+        };
+        let placed = if to_ref[i].is_some() { j } else { i };
         let (si, sj) = (small[i].3, small[j].3);
         let h_ji = to_full(&h, si, sj); // frame j → frame i
         if let Some(ri) = to_ref[i] {
@@ -528,11 +592,39 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
             to_ref[i] = Some(mul(&rj, &inv));
         }
         used.push((i, j, k));
+        order.push(placed);
     }
     if let Some(i) = to_ref.iter().position(Option::is_none) {
         return Err(PanoError::Unplaced(i + 1));
     }
-    let to_ref: Vec<Mat3> = to_ref.into_iter().map(|h| h.expect("placed")).collect();
+    let mut to_ref: Vec<Mat3> = to_ref.into_iter().map(|h| h.expect("placed")).collect();
+    // Refine: a tree places each frame by one link, so errors pile up around loops
+    // (grids, 360°s). Refit each frame to all its links' matches, mapped into the
+    // reference through its neighbors' placements; a few sweeps settle it.
+    for _ in 0..4 {
+        for &f in &order {
+            let mut pts: Pairs = Vec::new();
+            for (i, j, _, _, pairs) in &links {
+                for (pj, pi) in pairs {
+                    let (own, other, at_other) = if *j == f {
+                        (*pj, *i, *pi)
+                    } else if *i == f {
+                        (*pi, *j, *pj)
+                    } else {
+                        break;
+                    };
+                    if let Some(q) = apply(&to_ref[other], at_other) {
+                        pts.push((own, q));
+                    }
+                }
+            }
+            if pts.len() >= 12
+                && let Some(h) = homography(&pts)
+            {
+                to_ref[f] = h;
+            }
+        }
+    }
     let from_ref: Vec<Mat3> = to_ref
         .iter()
         .map(|h| invert(h).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]))
@@ -541,9 +633,9 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
     // Focal length from the pairwise homographies (centered coordinates).
     let r = &frames[reference];
     let (cx, cy) = (r.width as f64 / 2.0, r.height as f64 / 2.0);
-    let mut focals: Vec<f64> = links
+    let centered: Vec<Mat3> = links
         .iter()
-        .filter_map(|(i, j, h, _)| {
+        .map(|(i, j, h, _, _)| {
             let (fi, fj) = (&frames[*i], &frames[*j]);
             let hf = to_full(h, small[*i].3, small[*j].3);
             let ci = [
@@ -556,20 +648,50 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
                 [0.0, 1.0, fj.height as f64 / 2.0],
                 [0.0, 0.0, 1.0],
             ];
-            focal_from(&mul(&ci, &mul(&hf, &cj)))
+            mul(&ci, &mul(&hf, &cj))
         })
-        .filter(|f| *f > 0.2 * r.width as f64 && *f < 20.0 * r.width as f64)
         .collect();
-    focals.sort_by(f64::total_cmp);
-    let focal = focals.get(focals.len() / 2).copied();
+    let focal = focal_fit(&centered, r.width.max(r.height) as f64);
 
-    // Projection: reference-plane point ↔ output coordinates (cylindrical: angle and
-    // height in focal units; planar: reference pixels).
+    // Which way the panorama runs: the cylinder's axis is across its longer angular
+    // extent (upright for a horizontal sweep, lying down for a vertical one).
+    let vertical = focal.is_some_and(|f| {
+        let (mut ax, mut ay) = (
+            [f64::INFINITY, f64::NEG_INFINITY],
+            [f64::INFINITY, f64::NEG_INFINITY],
+        );
+        for (i, fr) in frames.iter().enumerate() {
+            let (w, h) = (fr.width as f64, fr.height as f64);
+            for p in [
+                [0.0, 0.0],
+                [w, 0.0],
+                [0.0, h],
+                [w, h],
+                [w / 2.0, 0.0],
+                [w / 2.0, h],
+                [0.0, h / 2.0],
+                [w, h / 2.0],
+            ] {
+                if let Some(q) = apply(&to_ref[i], p) {
+                    let (x, y) = ((q[0] - cx).atan2(f), (q[1] - cy).atan2(f));
+                    ax = [ax[0].min(x), ax[1].max(x)];
+                    ay = [ay[0].min(y), ay[1].max(y)];
+                }
+            }
+        }
+        ay[1] - ay[0] > ax[1] - ax[0]
+    });
+    // Projection: reference-plane point ↔ output coordinates (cylindrical: angle
+    // around the axis and height along it, in focal units; planar: reference pixels).
     let project = |p: [f64; 2]| -> [f64; 2] {
         match focal {
             Some(f) => {
                 let (x, y) = (p[0] - cx, p[1] - cy);
-                [x.atan2(f), y / (x * x + f * f).sqrt()]
+                if vertical {
+                    [x / (y * y + f * f).sqrt(), y.atan2(f)]
+                } else {
+                    [x.atan2(f), y / (x * x + f * f).sqrt()]
+                }
             }
             None => p,
         }
@@ -612,10 +734,18 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
         let (a, b) = (lo[0] + u / scale, lo[1] + v / scale);
         match focal {
             Some(f) => {
-                if a.abs() >= std::f64::consts::FRAC_PI_2 * 0.98 {
-                    return None;
+                let limit = std::f64::consts::FRAC_PI_2 * 0.98;
+                if vertical {
+                    if b.abs() >= limit {
+                        return None;
+                    }
+                    Some([cx + f * a / b.cos(), cy + f * b.tan()])
+                } else {
+                    if a.abs() >= limit {
+                        return None;
+                    }
+                    Some([cx + f * a.tan(), cy + f * b / a.cos()])
                 }
-                Some([cx + f * a.tan(), cy + f * b / a.cos()])
             }
             None => Some([a, b]),
         }
@@ -695,26 +825,54 @@ pub fn stitch(frames: Vec<SceneImage>) -> Result<Stitched, PanoError> {
     }
     let gains: Vec<f32> = log_gain.iter().map(|g| g.exp() as f32).collect();
 
-    // Blend.
+    // Blend in two bands. The low band (each frame blurred, radius ~½% of its long
+    // edge) is feathered across the overlaps, so exposure and vignetting differences
+    // fade out over a wide seam. The detail on top comes from one frame per pixel, the
+    // one weighing most there, so moving things and small misalignments never show
+    // twice.
+    let lows: Vec<SceneImage> = frames
+        .iter()
+        .map(|f| low_pass(f, (f.width.max(f.height) / 200).max(3)))
+        .collect();
     let blend_row = |v: usize, row: &mut [[f32; 3]], cover: &mut [bool]| {
         for u in 0..ow {
             let Some(p) = to_plane(u as f64 + 0.5, v as f64 + 0.5) else {
                 continue;
             };
-            let (mut acc, mut total) = ([0.0f32; 3], 0.0f32);
+            // Every frame here: (feather weight, full and low-band color, gain applied).
+            let mut seen: Vec<(f32, [f32; 3], [f32; 3])> = Vec::with_capacity(n);
             for i in 0..n {
                 let Some(q) = apply(&from_ref[i], p) else {
                     continue;
                 };
-                if let Some((c, wgt)) = sample(&frames[i], q[0], q[1])
-                    && wgt > 0.0
-                {
-                    (0..3).for_each(|k| acc[k] += wgt * c[k] * gains[i]);
-                    total += wgt;
+                let Some((c, wgt)) = sample(&frames[i], q[0], q[1]) else {
+                    continue;
+                };
+                if wgt <= 0.0 {
+                    continue;
                 }
+                let (l, _) = sample(&lows[i], q[0], q[1]).unwrap_or((c, wgt));
+                seen.push((wgt, c.map(|v| v * gains[i]), l.map(|v| v * gains[i])));
             }
+            let Some(best) = seen.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0)) else {
+                continue;
+            };
+            // The low band agrees with the detail frame's, or that frame saw something
+            // move there: leave it out (softly).
+            // Per channel, so a change of color counts as much as one of brightness.
+            let (mut low, mut total) = ([0.0f32; 3], 0.0f32);
+            for (wgt, _, l) in &seen {
+                let off = (0..3)
+                    .map(|k| ((l[k] + 0.01) / (best.2[k] + 0.01)).log2().abs())
+                    .fold(0.0f32, f32::max);
+                let t = ((off - 0.3) / 0.3).clamp(0.0, 1.0);
+                let wgt = wgt * (1.0 - t * t * (3.0 - 2.0 * t));
+                (0..3).for_each(|k| low[k] += wgt * l[k]);
+                total += wgt;
+            }
+            let detail = (best.0, [0, 1, 2].map(|k| best.1[k] - best.2[k]));
             if total > 0.0 {
-                row[u] = acc.map(|x| x / total);
+                row[u] = [0, 1, 2].map(|k| (low[k] / total + detail.1[k]).max(0.0));
                 cover[u] = true;
             }
         }
@@ -783,6 +941,17 @@ mod tests {
     }
 
     #[test]
+    fn focal_comes_back_from_a_pure_pitch_too() {
+        let f = 1500.0;
+        let (s, c) = 12f64.to_radians().sin_cos();
+        let k = [[f, 0.0, 0.0], [0.0, f, 0.0], [0.0, 0.0, 1.0]];
+        let kinv = [[1.0 / f, 0.0, 0.0], [0.0, 1.0 / f, 0.0], [0.0, 0.0, 1.0]];
+        let pitch = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+        let got = focal_fit(&[mul(&k, &mul(&pitch, &kinv))], 1600.0).unwrap();
+        assert!((got - f).abs() / f < 0.01, "{got}");
+    }
+
+    #[test]
     fn focal_comes_back_from_a_rotation() {
         // H = K R K⁻¹ for a 20° pan, f = 800, centered coordinates.
         let f = 800.0;
@@ -794,8 +963,113 @@ mod tests {
         let (ts, tc) = 3f64.to_radians().sin_cos();
         let tilt = [[1.0, 0.0, 0.0], [0.0, tc, -ts], [0.0, ts, tc]];
         let h = mul(&k, &mul(&mul(&tilt, &r), &kinv));
-        let got = focal_from(&h).unwrap();
+        let got = focal_fit(&[h], 1000.0).unwrap();
         assert!((got - f).abs() / f < 0.02, "{got}");
+    }
+
+    /// A textured "world": pseudo-random blocks at three scales over a gradient, so
+    /// corners are distinctive (not a repeating pattern).
+    fn world(w: usize, h: usize) -> SceneImage {
+        let hash = |x: usize, y: usize, salt: usize| {
+            let mut v = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ (salt as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+            v ^= v >> 29;
+            v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            v ^= v >> 32;
+            (v % 1000) as f32 / 1000.0
+        };
+        let mut img = SceneImage::from_srgb8(w, h, &vec![0u8; w * h * 3], 1);
+        for y in 0..h {
+            for x in 0..w {
+                let n = 0.5 * hash(x / 7, y / 7, 1)
+                    + 0.3 * hash(x / 17, y / 17, 2)
+                    + 0.2 * hash(x / 41, y / 41, 3);
+                let g = 0.04 + 0.12 * (x as f32 / w as f32) + 0.5 * n;
+                img.pixels[y * w + x] = [g * 0.9, g, g * 0.8];
+            }
+        }
+        img
+    }
+
+    /// The world seen by a camera turned by `yaw`/`pitch` (degrees), focal `f`.
+    fn view(
+        src: &SceneImage,
+        f: f64,
+        size: (usize, usize),
+        yaw: f64,
+        pitch: f64,
+        blob: Option<[f64; 2]>,
+    ) -> SceneImage {
+        let (sw, sh) = (src.width as f64, src.height as f64);
+        let (ys, yc) = yaw.to_radians().sin_cos();
+        let (ps, pc) = pitch.to_radians().sin_cos();
+        let (vw, vh) = size;
+        let mut out = SceneImage::from_srgb8(vw, vh, &vec![0u8; vw * vh * 3], 1);
+        for y in 0..vh {
+            for x in 0..vw {
+                let d = [
+                    x as f64 + 0.5 - vw as f64 / 2.0,
+                    y as f64 + 0.5 - vh as f64 / 2.0,
+                    f,
+                ];
+                let d = [d[0], pc * d[1] + ps * d[2], -ps * d[1] + pc * d[2]];
+                let d = [yc * d[0] + ys * d[2], d[1], -ys * d[0] + yc * d[2]];
+                let (px, py) = (sw / 2.0 + f * d[0] / d[2], sh / 2.0 + f * d[1] / d[2]);
+                let (ix, iy) = (
+                    (px.max(0.0) as usize).min(src.width - 1),
+                    (py.max(0.0) as usize).min(src.height - 1),
+                );
+                let mut p = src.pixels[iy * src.width + ix];
+                if let Some(b) = blob
+                    && ((x as f64 - b[0]).powi(2) + (y as f64 - b[1]).powi(2)).sqrt() < 30.0
+                {
+                    p = [0.9, 0.05, 0.05];
+                }
+                out.pixels[y * vw + x] = p;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn stitches_a_grid_and_leaves_out_moving_things() {
+        let src = world(1600, 1100);
+        let f = 0.9 * 1600.0;
+        let size = (640, 480);
+        let grid = |blob: Option<[f64; 2]>| {
+            vec![
+                view(&src, f, size, -6.0, -4.0, None),
+                view(&src, f, size, 6.0, -4.0, None),
+                // Something passes near this view's right edge, where its neighbor
+                // also looks.
+                view(&src, f, size, -6.0, 4.0, blob),
+                view(&src, f, size, 6.0, 4.0, None),
+            ]
+        };
+        let clean = stitch(grid(None)).unwrap();
+        let moved = stitch(grid(Some([600.0, 200.0]))).unwrap();
+        assert_eq!(clean.links.len(), 3);
+        let focal = clean.focal.unwrap();
+        assert!((focal - f as f32).abs() / (f as f32) < 0.03, "{focal}");
+        assert_eq!(
+            (clean.scene.width, clean.scene.height),
+            (moved.scene.width, moved.scene.height)
+        );
+        // The red blob is nowhere in the stitch: the world's red is always below its
+        // green, the blob's far above (a half-blended ghost would be ~0.4 above).
+        let red = |p: &SceneImage| {
+            p.pixels
+                .iter()
+                .map(|c| c[0] - c[1])
+                .fold(f32::MIN, f32::max)
+        };
+        assert!(red(&clean.scene) < 0.01);
+        let worst = red(&moved.scene);
+        assert!(worst < 0.05, "blob leaked: {worst}");
+        // …and it's really there to leave out: a plain average shows it.
+        let blob_view = view(&src, f, size, -6.0, 4.0, Some([600.0, 200.0]));
+        assert!(red(&blob_view) > 0.8);
     }
 
     #[test]

@@ -808,7 +808,7 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - Spherical projection for tall or 360° panoramas.
       - Boundary warp.
       - Real panorama sets to test against (the library has none).
-- Next: harden HDR and panorama; then AI denoise and People masks.
+- Next: harden HDR and panorama (Slices O, P); then AI denoise and People masks.
 
 ### Slice O: HDR hardening ✅
 
@@ -836,6 +836,38 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - The panorama stitcher gets the sub-pixel corners too (inliers per pair
         ~270 → ~450 on its probe).
 
+
+### Slice P: panorama hardening ✅
+
+- [x] **Two-band blending.**
+      - Each frame gets a low-pass copy (two box blurs, ~½% of its long edge).
+      - The low band is feathered across overlaps, so exposure and vignetting steps
+        fade over a wide seam.
+      - The detail on top comes from one frame per pixel, the one weighing most
+        there, so moving things and small misalignments never show twice.
+      - In the low band, a frame is softly left out where it disagrees with the
+        detail frame by more than ~0.3–0.6 EV in any channel. That removed the faint
+        smudge a moving subject still left (a red subject at scene brightness was
+        invisible to a luminance-only check).
+- [x] **Multi-link refinement.** The strongest-link tree places frames, then four
+      sweeps refit each frame's homography to every link's inlier matches, mapped
+      into the reference through its neighbors. This settles loops in grids instead
+      of piling errors on one link.
+- [x] **Focal length:** the value that makes all centered pair homographies closest
+      to rotations (`K⁻¹HK` vs orthonormal), by a log scan and golden section. The
+      closed-form Szeliski–Shum estimates degenerate on pure pitch: a 2 × 2 grid came
+      out 12% off. The fit is now within 0.3–0.7% on every probe scenario.
+- [x] **Vertical panoramas:** a horizontal-axis cylinder when the sweep is taller than
+      wide.
+- [x] **Tests:**
+      - A procedural 2 × 2 grid with a red subject passing near one frame's edge:
+        all frames placed, focal within 3%, no trace of the subject. Without the
+        low-band check it leaks (0.094).
+      - The focal fit recovers a pure pitch.
+      - Real-raw probe (horizontal, moving subject, 2 × 2 grid, vertical): all
+        seamless and correctly framed, 0.2–0.35 s each at half size.
+- Not yet: full bundle adjustment (rotations + focal by LM), spherical / 360°
+  projection, boundary warp.
 
 ## Later
 
