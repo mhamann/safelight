@@ -6,6 +6,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+mod mcp;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use safelight_catalog::{
@@ -209,6 +211,10 @@ enum Command {
     },
     /// Check database integrity and rebuild the search index.
     Maintain,
+    /// Run a Model Context Protocol server on stdin/stdout, so an AI assistant
+    /// (Claude Desktop, Claude Code...) can search, view, organize, edit and export
+    /// this library. Add it to the assistant as a stdio server running `safelight mcp`.
+    Mcp,
     /// Run the server: web app, previews, and the live-sync API.
     Serve {
         /// Listen address. `0.0.0.0:7420` makes it reachable from your network (sign-in
@@ -570,6 +576,9 @@ fn run(cli: Cli) -> Result<()> {
             proxy_cache_bytes: proxy_cache_mb << 20,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
+    }
+    if let Command::Mcp = cli.command {
+        return mcp::serve(&catalog_path);
     }
     let mut cat = Catalog::open(&catalog_path)
         .with_context(|| format!("opening {}", catalog_path.display()))?;
@@ -1092,6 +1101,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),
+        Command::Mcp => unreachable!("handled above"),
         Command::Serve { .. } | Command::Models { .. } => unreachable!("handled above"),
         Command::User(cmd) => match cmd {
             UserCmd::Add {

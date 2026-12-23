@@ -1204,9 +1204,27 @@ Lightroom edits that use them carry over):
       (subject/sky) color tables like Adobe's.
 - Protocol 31 (`Look.adaptive`).
 
-## Later
+## Stage 7: beyond the browser
 
-- MCP server (let Claude drive the library), PWA for phones, optional Tauri desktop shell.
+### Slice AA: MCP server ✅
+
+- [x] `safelight mcp`: a Model Context Protocol server on stdin/stdout
+      (newline-delimited JSON-RPC 2.0), working on the catalog directly. Add it to an
+      assistant as a stdio server, e.g. `claude mcp add safelight -- safelight mcp`
+      (with `--catalog PATH` for another library).
+- [x] Tools: `search_photos` (text, rating, flag, label, camera, lens, folder,
+      keyword, collection, dates, sort, paging), `get_photo`, `view_photo` (the
+      edited photo as a JPEG image), `set_rating`, `set_flag`, `set_color_label`,
+      `set_caption`, `tag_photos`, `list_keywords`, `list_collections`,
+      `collect_photos`, `list_folders`, `library_stats`, `get_develop`,
+      `set_develop` (a partial edit merged into each photo's), `auto_adjust`,
+      `list_profiles`, `export_photos`. Read-only tools carry `readOnlyHint`.
+- [x] Edits are recorded in history ("Assistant: …") and previews remade. Bad input
+      is a tool error the assistant can read, not a protocol error.
+- [x] Tests: a session over a real catalog (initialize, tools/list, search, rate,
+      tag, collect, edit, view, errors); base64; edit merging. Checked over stdio on
+      the bench library.
+- Not yet: live push to open browsers (they see changes after reloading).
 
 ## Findings log
 
