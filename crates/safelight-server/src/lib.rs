@@ -871,9 +871,20 @@ async fn export(
                     }
                 })
                 .collect();
+            // (Videos export as they are.)
+            let mime = if name
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", format.extension()))
+            {
+                format.mime().to_owned()
+            } else {
+                mime_guess::from_path(&name)
+                    .first_or_octet_stream()
+                    .to_string()
+            };
             (
                 [
-                    (header::CONTENT_TYPE, format.mime().to_owned()),
+                    (header::CONTENT_TYPE, mime),
                     (
                         header::CONTENT_DISPOSITION,
                         format!("attachment; filename=\"{name}\""),
@@ -905,6 +916,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/proxy/{id}/region", get(proxy::get_region_proxy))
         .route("/profile/{id}", get(develop::get_profile))
         .route("/look/{name}", get(develop::get_look))
+        .route("/video/{id}", get(develop::get_video))
         .route("/adaptive/{id}", get(develop::get_adaptive))
         .route("/detect/{id}/{target}", get(develop::get_detection))
         .route("/health", get(|| async { "ok" }))

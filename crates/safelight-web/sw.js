@@ -9,7 +9,7 @@ const CACHE = "safelight-app-v1";
 // app (the page, the worker scripts, icons) is fetched first and cached as a fallback.
 const HASHED = /-[0-9a-f]{16}(_bg)?\.(js|wasm|css)$/;
 const APP_FILE = /\.(js|wasm|css|png|svg|webmanifest)$/;
-const API = /^\/(ws|auth|health|preview|render|proxy|export|detect|adaptive|look|profile)\b/;
+const API = /^\/(ws|auth|health|preview|render|proxy|export|detect|adaptive|look|profile|video)\b/;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

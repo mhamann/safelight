@@ -10,6 +10,7 @@
 
 pub mod exif_out;
 pub mod heif;
+pub mod video;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -56,6 +57,9 @@ const GOOD_ENOUGH_PREVIEW_EDGE: u32 = 2048;
 
 /// Metadata only (no preview decoding): cheap enough to run on every file of a card.
 pub fn read_metadata(path: &Path, kind: MediaKind, data: Arc<Vec<u8>>) -> Result<PhotoMetadata> {
+    if kind.is_video() {
+        return Ok(video::probe(path).metadata);
+    }
     if kind.is_raw() {
         let src = RawSource::new_from_shared_vec(data).with_path(path);
         let decoder = rawler::get_decoder(&src).map_err(|e| DecodeError::Raw(e.to_string()))?;
@@ -74,6 +78,14 @@ pub fn read_metadata(path: &Path, kind: MediaKind, data: Arc<Vec<u8>>) -> Result
 }
 
 pub fn probe(path: &Path, kind: MediaKind, data: Arc<Vec<u8>>) -> Result<Probe> {
+    if kind.is_video() {
+        let v = video::probe(path);
+        return Ok(Probe {
+            metadata: v.metadata,
+            preview: v.poster,
+            warnings: v.warnings,
+        });
+    }
     if kind.is_raw() {
         probe_raw(path, kind, data)
     } else {
@@ -201,7 +213,7 @@ fn probe_bitmap(kind: MediaKind, data: &[u8]) -> Result<Probe> {
         MediaKind::Tiff => Some(ImageFormat::Tiff),
         MediaKind::Png => Some(ImageFormat::Png),
         MediaKind::Webp => Some(ImageFormat::WebP),
-        MediaKind::Heif | MediaKind::Raw | MediaKind::Dng => None,
+        MediaKind::Heif | MediaKind::Raw | MediaKind::Dng | MediaKind::Video => None,
     };
     if kind == MediaKind::Heif {
         // Decoded upright: the EXIF orientation is already applied.
@@ -364,6 +376,7 @@ fn metadata_from_raw(md: &RawMetadata) -> PhotoMetadata {
         .unwrap_or((None, None));
 
     PhotoMetadata {
+        duration: None,
         width: None,
         height: None,
         orientation: e.orientation,
@@ -438,6 +451,7 @@ fn metadata_from_exif(exif: &exif::Exif) -> PhotoMetadata {
     let lens = ascii(Tag::LensModel)
         .map(|m| join_make_model(ascii(Tag::LensMake).as_deref().unwrap_or(""), &m));
     PhotoMetadata {
+        duration: None,
         width: None,
         height: None,
         orientation: uint(Tag::Orientation).and_then(|v| u16::try_from(v).ok()),

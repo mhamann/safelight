@@ -134,6 +134,8 @@ pub enum MediaKind {
     Png,
     Webp,
     Heif,
+    /// Movies (MOV, MP4...): cataloged with a poster frame, played as they are.
+    Video,
 }
 
 const RAW_EXTENSIONS: &[&str] = &[
@@ -153,6 +155,9 @@ impl MediaKind {
             "webp" => MediaKind::Webp,
             // (AVIF is a HEIF too, decoded the same way.)
             "heic" | "heif" | "hif" | "avif" => MediaKind::Heif,
+            "mov" | "mp4" | "m4v" | "mts" | "m2ts" | "avi" | "3gp" | "mkv" | "webm" => {
+                MediaKind::Video
+            }
             e if RAW_EXTENSIONS.contains(&e) => MediaKind::Raw,
             _ => return None,
         })
@@ -160,6 +165,10 @@ impl MediaKind {
 
     pub fn is_raw(self) -> bool {
         matches!(self, MediaKind::Raw | MediaKind::Dng)
+    }
+
+    pub fn is_video(self) -> bool {
+        self == MediaKind::Video
     }
 
     pub fn as_str(self) -> &'static str {
@@ -171,6 +180,7 @@ impl MediaKind {
             MediaKind::Png => "png",
             MediaKind::Webp => "webp",
             MediaKind::Heif => "heif",
+            MediaKind::Video => "video",
         }
     }
 }
@@ -186,6 +196,7 @@ impl FromStr for MediaKind {
             "png" => MediaKind::Png,
             "webp" => MediaKind::Webp,
             "heif" => MediaKind::Heif,
+            "video" => MediaKind::Video,
             _ => return Err(ParseError::new("media kind", s)),
         })
     }
@@ -219,6 +230,9 @@ pub struct PhotoMetadata {
     pub copyright: Option<String>,
     /// Star rating embedded in the file's XMP (e.g. written by Lightroom).
     pub rating: Option<u8>,
+    /// A video's length in seconds.
+    #[serde(default)]
+    pub duration: Option<f32>,
 }
 
 impl PhotoMetadata {
@@ -285,6 +299,9 @@ pub struct GridItem {
     pub preview_rev: u32,
     /// Has develop settings (an edit).
     pub edited: bool,
+    /// A video's length in seconds (`None`: a photo).
+    #[serde(default)]
+    pub duration: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -461,7 +478,8 @@ mod tests {
         assert_eq!(MediaKind::from_extension("CR3"), Some(MediaKind::Raw));
         assert_eq!(MediaKind::from_extension("dng"), Some(MediaKind::Dng));
         assert_eq!(MediaKind::from_extension("JPG"), Some(MediaKind::Jpeg));
-        assert_eq!(MediaKind::from_extension("mov"), None);
+        assert_eq!(MediaKind::from_extension("MOV"), Some(MediaKind::Video));
+        assert_eq!(MediaKind::from_extension("avif"), Some(MediaKind::Heif));
         assert_eq!(MediaKind::from_extension("xmp"), None);
     }
 

@@ -221,7 +221,7 @@ impl Catalog {
         let sql = format!(
             "SELECT p.id, p.width, p.height, p.orientation, p.rating, p.flag, p.color_label,
                     p.capture_time, p.preview_rev,
-                    EXISTS (SELECT 1 FROM develop dv WHERE dv.photo_id = p.id)
+                    EXISTS (SELECT 1 FROM develop dv WHERE dv.photo_id = p.id), p.duration
              FROM photos p
              JOIN files f ON f.id = (SELECT x.id FROM files x WHERE x.photo_id = p.id ORDER BY x.missing, x.id LIMIT 1)
              {} ORDER BY {} LIMIT {} OFFSET {}",
@@ -252,6 +252,7 @@ impl Catalog {
                 capture_time: r.get(7)?,
                 preview_rev: r.get(8)?,
                 edited: r.get(9)?,
+                duration: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -302,7 +303,7 @@ impl Catalog {
         let (metadata, title, caption, imported_at) = self.conn.query_row(
             "SELECT width, height, orientation, capture_time, capture_offset, camera_make, camera_model,
                     camera_serial, lens, focal_length, aperture, exposure_time, iso, exposure_bias, gps_lat,
-                    gps_lon, artist, copyright, rating, title, caption, imported_at
+                    gps_lon, artist, copyright, rating, title, caption, imported_at, duration
              FROM photos WHERE id = ?1",
             [id],
             |r| {
@@ -327,6 +328,7 @@ impl Catalog {
                         artist: r.get(16)?,
                         copyright: r.get(17)?,
                         rating: r.get(18)?,
+                        duration: r.get(22)?,
                     },
                     r.get(19)?,
                     r.get(20)?,

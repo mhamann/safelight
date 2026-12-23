@@ -65,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/005_develop.sql"),
     include_str!("../migrations/006_snapshots_presets.sql"),
     include_str!("../migrations/007_excluded_folders.sql"),
+    include_str!("../migrations/008_video_duration.sql"),
 ];
 
 /// A top-level folder Safelight watches.

@@ -73,6 +73,19 @@ impl Catalog {
             detail.files.iter().find(|f| !f.missing).ok_or_else(|| {
                 CatalogError::NotFound(format!("photo {id}: every copy is missing"))
             })?;
+        // Videos aren't rendered: they export as they are.
+        if detail.summary.kind.is_video() {
+            let (width, height) = detail.metadata.display_dimensions().unwrap_or((0, 0));
+            return Ok(Exported {
+                file_name: std::path::Path::new(&file.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{id}.mov")),
+                bytes: std::fs::read(&file.path)?,
+                width,
+                height,
+            });
+        }
         let data = Arc::new(std::fs::read(&file.path)?);
         let mut develop = match &opts.develop {
             Some(d) => d.clone(),
@@ -307,7 +320,9 @@ mod heif_tests {
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::copy(src, lib.join("IMG_0001.HEIC")).unwrap();
         let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
-        let report = cat.scan(&lib, &ScanOptions::default(), &mut |_| {}).unwrap();
+        let report = cat
+            .scan(&lib, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
         assert_eq!(report.added, 1, "{report:?}");
         let id = cat.query(&Default::default()).unwrap()[0].id;
         let d = cat.photo(id).unwrap();
@@ -324,5 +339,56 @@ mod heif_tests {
             )
             .unwrap();
         assert_eq!(e.width.max(e.height), 800);
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use crate::{Catalog, ExportOptions, ScanOptions};
+
+    /// With ffmpeg: a clip is cataloged as a video with its length and a poster,
+    /// shows in the grid with its duration, and exports as itself.
+    #[test]
+    fn videos_are_cataloged_with_a_poster() {
+        let Some(ffmpeg) = safelight_decode::video::find_tool("ffmpeg") else {
+            eprintln!("no ffmpeg: skipping");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Pictures");
+        std::fs::create_dir_all(&lib).unwrap();
+        let clip = lib.join("IMG_0002.MOV");
+        let made = std::process::Command::new(ffmpeg)
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=10",
+                "-t",
+                "4",
+            ])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-y"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        if !made.success() {
+            eprintln!("this ffmpeg can't make the test clip: skipping");
+            return;
+        }
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&lib, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        let grid = cat.grid(&Default::default()).unwrap();
+        assert_eq!(grid.len(), 1);
+        assert!((grid[0].duration.unwrap() - 4.0).abs() < 0.2);
+        assert_eq!((grid[0].width, grid[0].height), (320, 240));
+        let id = grid[0].id;
+        assert!(cat.photo(id).unwrap().summary.kind.is_video());
+        assert!(cat.best_preview(id, 128).is_some(), "a poster");
+        let e = cat.export_photo(id, &ExportOptions::default()).unwrap();
+        assert_eq!(e.file_name, "IMG_0002.MOV");
+        assert_eq!(e.bytes, std::fs::read(&clip).unwrap());
     }
 }

@@ -46,7 +46,7 @@ Benchmarks (M2 Max, local SSD, 1,215 photos / 22 GB, mostly DNG):
 
 Remaining for Stage 1:
 - [ ] XMP sidecars: read on import; optionally write ratings/keywords back for interop.
-- [ ] Videos (MOV/MP4): catalog with poster frames (338 of the Lightroom catalog's entries are videos or missing files).
+- [x] Videos (MOV/MP4): catalog with poster frames. *(Stage 7 Slice AG.)*
 - [ ] Smart collections (store a `PhotoFilter` as JSON; the schema already allows it).
 - [x] Filesystem watcher (`notify`) so new imports appear without a manual scan. *(Stage 7 Slice AE.)*
 - [x] HEIF/AVIF decode (phone photos). *(Stage 7 Slice AF.)*
@@ -1330,6 +1330,31 @@ Lightroom edits that use them carry over):
 - [x] Tests: brand sniffing (HEIC, AVIF, compatible brands; not MP4 or JPEG); a
       system HEIC decodes; scanning a HEIC catalogs it with its size, previews it
       and exports it.
+
+### Slice AG: videos ✅
+
+- [x] `MediaKind::Video` (MOV, MP4, M4V, MTS/M2TS, AVI, 3GP, MKV, WebM). Cataloged,
+      not edited.
+- [x] **Metadata from `ffprobe`:** the displayed size (with the rotation applied),
+      length (`duration`, migration 8), capture time (the phone's local time and
+      offset from `com.apple.quicktime.creationdate`, else UTC), make/model, GPS
+      (ISO 6709).
+- [x] **Poster frame** from `ffmpeg` (about a second in, upright, at most 2048 px),
+      or on macOS without ffmpeg, Quick Look's thumbnail. Tools are also looked
+      for in Homebrew's folders, since a login service gets a minimal `PATH`.
+- [x] Videos are hashed from disk (memory-mapped), never read into memory whole.
+- [x] **Playback:** `GET /video/{id}` streams the file with range requests (signed in
+      only); the loupe shows a `<video>` with the poster. The grid shows ▶ and the
+      length; Develop says videos aren't edited; export gives the original file
+      (with its own type). The service worker leaves `/video` alone.
+- [x] Tests: ffprobe parsing (rotation, local time and offset, GPS, UTC-only); a real
+      rotated clip probed upright with a poster; scanning catalogs a clip with its
+      length and poster and exports it unchanged; streaming (401 signed out, 206 for
+      a range, `video/mp4`, 404 for a photo). Checked in Chrome: the badge, the clip
+      loading upright in the loupe, Develop's message.
+- Not yet: transcoding (Chrome can't play HEVC), trimming. Importing from a card
+      still reads a video into memory to copy it.
+- Protocol 33 (`MediaKind::Video`, `GridItem.duration`, `PhotoMetadata.duration`).
 
 ## Findings log
 

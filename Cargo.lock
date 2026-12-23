@@ -4956,6 +4956,8 @@ dependencies = [
  "kamadak-exif",
  "rawler",
  "safelight-core",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -5050,6 +5052,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
 ]

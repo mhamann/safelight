@@ -12,6 +12,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 kamadak-exif = "0.6.2"
 rawler = { version = "0.8.0", default-features = false }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 
 [lints]
@@ -19,3 +20,4 @@ workspace = true
 
 [dev-dependencies]
 blake3 = "1.8.9"
+tempfile = "3.27.0"

@@ -392,7 +392,10 @@ pub fn Inspector(app: App) -> impl IntoView {
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let dims = s.width.zip(s.height).map(|(w, h)| format!("{w} × {h}  ({:.1} MP)", (w * h) as f64 / 1e6));
+                let dims = s.width.zip(s.height).map(|(w, h)| match m.duration {
+                    Some(d) => format!("{w} × {h}  ·  {}", crate::grid::duration_label(d)),
+                    None => format!("{w} × {h}  ({:.1} MP)", (w * h) as f64 / 1e6),
+                });
                 let rating = s.rating;
                 let flag = s.flag;
                 let label = s.color_label;
@@ -455,9 +458,17 @@ pub fn Inspector(app: App) -> impl IntoView {
 
                     <h3>"Export"</h3>
                     <div class="export-row">
-                        <a class="export-btn" href=format!("/export/{}", s.id) download>"Full-size JPEG"</a>
-                        <a class="export-btn" href=format!("/export/{}?size=2048", s.id) download>"2048 px"</a>
-                        <a class="export-btn" href=format!("/export/{}?format=tiff", s.id) download title="16-bit TIFF">"TIFF"</a>
+                        {if s.kind.is_video() {
+                            view! {
+                                <a class="export-btn" href=format!("/export/{}", s.id) download>"Original video"</a>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <a class="export-btn" href=format!("/export/{}", s.id) download>"Full-size JPEG"</a>
+                                <a class="export-btn" href=format!("/export/{}?size=2048", s.id) download>"2048 px"</a>
+                                <a class="export-btn" href=format!("/export/{}?format=tiff", s.id) download title="16-bit TIFF">"TIFF"</a>
+                            }.into_any()
+                        }}
                     </div>
 
                     <Show when=move || s.kind.is_raw()>

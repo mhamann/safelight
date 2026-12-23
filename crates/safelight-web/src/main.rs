@@ -259,6 +259,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     {move || match app.view.get() {
                         View::Grid => view! { <Grid app=app /> }.into_any(),
                         View::Loupe => view! { <Loupe app=app /> }.into_any(),
+                        View::Develop if app.focused_item().is_some_and(|i| i.duration.is_some()) => view! {
+                            <div class="empty">"Videos play in the loupe (E); Safelight doesn't edit them."</div>
+                        }.into_any(),
                         View::Develop => view! { <develop_view::DevelopView app=app /> }.into_any(),
                     }}
                 </div>

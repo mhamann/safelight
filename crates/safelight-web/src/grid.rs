@@ -217,7 +217,18 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
     }
 }
 
-/// The badges over a thumbnail: flag, rating, edited, color label.
+/// A video's length: `0:42`, `12:05`, `1:02:03`.
+pub fn duration_label(seconds: f32) -> String {
+    let s = seconds.round().max(0.0) as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// The badges over a thumbnail: flag, rating, edited, video length, color label.
 #[component]
 pub fn ThumbMeta(item: GridItem) -> impl IntoView {
     let flag = match item.flag {
@@ -235,6 +246,9 @@ pub fn ThumbMeta(item: GridItem) -> impl IntoView {
     let edited = item
         .edited
         .then(|| view! { <span class="badge edited" title="Edited">"◐"</span> });
+    let video = item.duration.map(|d| {
+        view! { <span class="badge video" title="Video">{format!("▶ {}", duration_label(d))}</span> }
+    });
 
-    view! { <div class="thumb-meta">{flag} {rating} {edited} {label}</div> }
+    view! { <div class="thumb-meta">{flag} {rating} {edited} {video} {label}</div> }
 }

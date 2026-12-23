@@ -700,6 +700,32 @@ pub async fn get_profile(
     }
 }
 
+/// `GET /video/{id}`: a video file as it is, with range requests (so it can seek and
+/// stream). 404 for photos.
+pub async fn get_video(
+    _user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<PhotoId>,
+    request: axum::extract::Request,
+) -> HttpResponse {
+    use tower::ServiceExt;
+    let detail = match state.read(move |c| c.photo(id)).await {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
+    };
+    let file = detail.files.iter().find(|f| !f.missing);
+    match file.filter(|_| detail.summary.kind.is_video()) {
+        Some(f) => match tower_http::services::ServeFile::new(&f.path)
+            .oneshot(request)
+            .await
+        {
+            Ok(res) => res.into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        None => (StatusCode::NOT_FOUND, "no such video").into_response(),
+    }
+}
+
 /// `GET /look/{name}`: an installed profile look (postcard `Look`), for rendering it
 /// in the browser. 404 when it isn't installed.
 pub async fn get_look(

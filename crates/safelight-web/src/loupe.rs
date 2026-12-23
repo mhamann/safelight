@@ -37,6 +37,20 @@ pub fn Loupe(app: App) -> impl IntoView {
                         let small = preview_url(it.id, GRID_EDGE, it.preview_rev);
                         let large = preview_url(it.id, LOUPE_EDGE, it.preview_rev);
                         let loaded = RwSignal::new(false);
+                        if it.duration.is_some() {
+                            // Videos play here (streamed, seekable); the poster shows first.
+                            return view! {
+                                <div class="loupe-frame video" on:dblclick=|ev| ev.stop_propagation()>
+                                    <video
+                                        src=format!("/video/{}", it.id)
+                                        poster=large
+                                        controls
+                                        playsinline
+                                        preload="metadata"
+                                    ></video>
+                                </div>
+                            }.into_any();
+                        }
                         view! {
                             <div class="loupe-frame" style:background-image=format!("url(\"{small}\")")>
                                 <img
@@ -47,7 +61,7 @@ pub fn Loupe(app: App) -> impl IntoView {
                                     alt=""
                                 />
                             </div>
-                        }
+                        }.into_any()
                     })
             }}
         </div>

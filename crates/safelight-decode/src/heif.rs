@@ -46,13 +46,13 @@ fn temp(ext: &str) -> Temp {
 }
 
 /// Converters to try: program and arguments (the output path goes last).
-fn converters(input: &Path) -> Vec<(&'static str, Vec<OsString>)> {
+fn converters(input: &Path) -> Vec<(String, Vec<OsString>)> {
     let input = input.as_os_str().to_owned();
     let os = |s: &str| OsString::from(s);
     let mut out = Vec::new();
     if cfg!(target_os = "macos") {
         out.push((
-            "/usr/bin/sips",
+            "/usr/bin/sips".into(),
             vec![
                 os("-s"),
                 os("format"),
@@ -62,10 +62,10 @@ fn converters(input: &Path) -> Vec<(&'static str, Vec<OsString>)> {
             ],
         ));
     }
-    out.push(("heif-dec", vec![input.clone()]));
-    out.push(("heif-convert", vec![input.clone()]));
+    out.push(("heif-dec".into(), vec![input.clone()]));
+    out.push(("heif-convert".into(), vec![input.clone()]));
     out.push((
-        "ffmpeg",
+        "ffmpeg".into(),
         vec![
             os("-loglevel"),
             os("error"),
@@ -86,7 +86,16 @@ pub fn decode(data: &[u8]) -> Result<DynamicImage, String> {
     let mut tried = Vec::new();
     for (program, args) in converters(&input.0) {
         let output = temp("png");
-        match Command::new(program).args(&args).arg(&output.0).output() {
+        let found = if program.starts_with('/') {
+            Some(PathBuf::from(&program))
+        } else {
+            crate::video::find_tool(&program)
+        };
+        let Some(exe) = found else {
+            tried.push(format!("{program}: not installed"));
+            continue;
+        };
+        match Command::new(exe).args(&args).arg(&output.0).output() {
             Ok(o) if o.status.success() && output.0.is_file() => {
                 return image::open(&output.0).map_err(|e| format!("{program} output: {e}"));
             }

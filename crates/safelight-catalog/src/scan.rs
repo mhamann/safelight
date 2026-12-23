@@ -387,8 +387,18 @@ fn process(
     opts: &ScanOptions,
 ) -> std::result::Result<(Outcome, Vec<String>), String> {
     let found = job.found();
-    let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
-    let hash = *blake3::hash(&data).as_bytes();
+    // Videos can be gigabytes: hash them from disk, never hold them in memory.
+    let (data, hash) = if found.kind.is_video() {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update_mmap_rayon(&found.abs)
+            .map_err(|e| format!("read: {e}"))?;
+        (Arc::new(Vec::new()), *hasher.finalize().as_bytes())
+    } else {
+        let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
+        let hash = *blake3::hash(&data).as_bytes();
+        (data, hash)
+    };
 
     let unchanged = match job {
         Job::Changed(_, e) => e.hash == hash,
@@ -596,22 +606,23 @@ impl Catalog {
                 targets.into_par_iter().for_each_with(
                     sender,
                     |tx, (id, path, kind, mut settings, source)| {
-                        let made =
+                        let made = (if kind.is_video() {
+                            Ok(Vec::new())
+                        } else {
                             fs::read(&path)
-                                .map_err(|e| format!("read: {e}"))
-                                .and_then(|data| {
-                                    let data = Arc::new(data);
-                                    if let Some(source) = &source {
-                                        for problem in crate::detect::attach(
-                                            source,
-                                            &mut settings,
-                                            Some(&data),
-                                        ) {
-                                            tracing::warn!("photo {id}: {problem}");
-                                        }
-                                    }
-                                    make_previews(&path, kind, data, opts, &settings)
-                                });
+                        })
+                        .map_err(|e| format!("read: {e}"))
+                        .and_then(|data| {
+                            let data = Arc::new(data);
+                            if let Some(source) = &source {
+                                for problem in
+                                    crate::detect::attach(source, &mut settings, Some(&data))
+                                {
+                                    tracing::warn!("photo {id}: {problem}");
+                                }
+                            }
+                            make_previews(&path, kind, data, opts, &settings)
+                        });
                         let _ = tx.send((id, path, made));
                     },
                 );
@@ -870,7 +881,8 @@ fn update_photo_metadata(
         "UPDATE photos SET width = ?2, height = ?3, orientation = ?4, capture_time = ?5, capture_offset = ?6,
              camera_make = ?7, camera_model = ?8, camera_serial = ?9, lens = ?10, focal_length = ?11,
              aperture = ?12, exposure_time = ?13, iso = ?14, exposure_bias = ?15, gps_lat = ?16,
-             gps_lon = ?17, artist = ?18, copyright = ?19, preview_edge = ?20, updated_at = ?21
+             gps_lon = ?17, artist = ?18, copyright = ?19, preview_edge = ?20, updated_at = ?21,
+             duration = ?22
          WHERE id = ?1",
         params![
             id,
@@ -894,6 +906,7 @@ fn update_photo_metadata(
             m.copyright,
             preview_edge,
             now(),
+            m.duration,
         ],
     )?;
     Ok(())
