@@ -21,6 +21,7 @@ use safelight_pipeline::masks::Alpha;
 use tract_onnx::prelude::*;
 
 pub mod denoise;
+pub mod people;
 pub mod sky;
 
 #[derive(Debug, thiserror::Error)]

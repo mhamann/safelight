@@ -679,9 +679,25 @@ fn map_component(m: &Lua, frame: LrFrame) -> Option<safelight_pipeline::masks::M
         })
     };
     Some(match what {
-        "Mask/Image" => match num(m, "MaskSubType") {
-            Some(1.0) => MaskShape::detected(Target::Subject),
-            Some(2.0) => MaskShape::detected(Target::Sky),
+        // Select Subject (1), Sky (2), People (3: by part) and Landscape (0: by
+        // category, of which Safelight has the sky).
+        "Mask/Image" => match (num(m, "MaskSubType"), num(m, "MaskSubCategoryID")) {
+            (Some(1.0), _) => MaskShape::detected(Target::Subject),
+            (Some(2.0), _) | (Some(0.0), Some(50006.0)) => MaskShape::detected(Target::Sky),
+            (Some(3.0), category) => MaskShape::detected(match category {
+                None | Some(13.0) => Target::Person,
+                Some(2.0) => Target::FaceSkin,
+                Some(3.0) => Target::Iris,
+                Some(4.0) => Target::BodySkin,
+                Some(5.0) => Target::Hair,
+                Some(6.0) => Target::Lips,
+                Some(8.0) => Target::Sclera,
+                Some(9.0) => Target::Eyebrows,
+                Some(11.0) => Target::Clothes,
+                Some(12.0) => Target::Teeth,
+                // Facial hair (7) and anything newer.
+                _ => return None,
+            }),
             _ => return None,
         },
         "Mask/Gradient" => MaskShape::Linear {
@@ -1040,12 +1056,24 @@ Whites2012 = 6 }
                   CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 12,
                     What = "Mask/Image" } },
                   LocalExposure2012 = 0.05, What = "Correction" },
+                { CorrectionActive = true, CorrectionAmount = 1,
+                  CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 7,
+                    What = "Mask/Image" } },
+                  LocalExposure2012 = 0.05, What = "Correction" },
                 { CorrectionActive = false, CorrectionMasks = { { MaskSubType = 1,
                     What = "Mask/Image" } }, LocalExposure2012 = 1 } } }"#,
         )
         .unwrap();
         let masks = &m.settings.masks;
-        assert_eq!(masks.len(), 2);
+        // Subject, sky and teeth; facial hair has no counterpart.
+        assert_eq!(masks.len(), 3);
+        assert!(matches!(
+            masks[2].shape,
+            MaskShape::Detected {
+                target: Target::Teeth,
+                ..
+            }
+        ));
         assert!(matches!(
             masks[0].shape,
             MaskShape::Detected {

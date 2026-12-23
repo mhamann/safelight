@@ -808,7 +808,7 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - Spherical projection for tall or 360° panoramas.
       - Boundary warp.
       - Real panorama sets to test against (the library has none).
-- Next: harden HDR and panorama (Slices O, P); then AI denoise (Q) and People masks.
+- Next: harden HDR and panorama (Slices O, P); then AI denoise (Q) and People masks (R).
 
 ### Slice O: HDR hardening ✅
 
@@ -904,6 +904,50 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
         output is 70 MB.
 - Not yet: progress in the UI (the request just waits), a GPU path, denoising on the
   raw mosaic before demosaic (as Lightroom does).
+
+### Slice R: People masks ✅
+
+- [x] **Models** (all permissive, so no CelebAMask-HQ, non-commercial, face parser
+      was needed; `safelight models fetch people`, 32 MB, SHA-256-checked):
+      - YuNet (MIT, 0.2 MB) finds faces.
+      - EasyPortrait SegFormer-B0 at 512 px (weights CC BY-SA 4.0, ONNX conversion
+        Apache-2.0) parses each face into skin, brows, eyes, lips and teeth. It is
+        the only open face parser with a teeth class.
+      - MediaPipe selfie multiclass (Apache-2.0) finds hair, body skin and clothes.
+      - All run in tract: faces 21 ms, a face parse 270 ms, body 70 ms.
+- [x] **`segment::people`:**
+      - Faces: YuNet on a 640 px letterbox (decoding its three strides, then NMS).
+      - Face parts: each face is cropped at 1.9× its box, parsed, and pasted back
+        (max, feathered at the crop edge).
+      - Body parts: MediaPipe on the whole photo plus a 3.2× head-and-shoulders crop
+        per face.
+      - Eyes split into sclera and iris & pupil by brightness within each face's
+        eyes.
+      - Person is the non-background plus every part.
+      - Edges are snapped with a guided filter: a fine radius for face parts, a wider
+        one for hair, body and clothes.
+      - Results: a portrait (one face) in 1.5 s; a 12-person group photo in 5.3 s
+        with every face, hair, clothes and each smile's teeth.
+- [x] `Target` gains Person, FaceSkin, BodySkin, Eyebrows, Sclera, Iris, Lips, Teeth,
+      Hair and Clothes.
+      - People are detected at 2048 px, and all ten parts are cached from one pass.
+      - Mask alpha maps (brush and detected) go from 512 to 1024 px, on the GPU too
+        (8 × 1024² `r32float`), so small parts hold up. Golden tests still within
+        1 level.
+- [x] **Develop:** a "+ People" menu beside Subject and Sky; each mask is named by its
+      part. Verified in headless Chrome: Teeth on a portrait is found in 1.3 s, and
+      the tint covers just the teeth.
+- [x] **Lightroom:** People parts import by `MaskSubCategoryID`, from the table in the
+      installed Lightroom plugin: 2 face skin, 3 iris, 4 body skin, 5 hair, 6 lips,
+      8 sclera, 9 eyebrows, 11 clothes, 12 teeth, 13 person. Facial hair (7) has no
+      counterpart. Landscape sky (`MaskSubType` 0, category 50006) maps to Sky.
+      - Real catalog: its 3 teeth-whitening photos now carry over, confined to the
+        teeth.
+      - The only Lightroom edits left behind in the whole catalog are 3 third-party
+        camera profiles.
+- Protocol v26.
+- Not yet: per-person selection (Lightroom can pick one person), facial hair, other
+  landscape categories (water, vegetation...).
 
 ## Later
 

@@ -100,8 +100,28 @@ fn detector(target: Target) -> std::result::Result<&'static str, String> {
                     .to_string()
             }),
         Target::Sky => Ok("sky1"),
+        _ if safelight_segment::people::installed(&safelight_segment::models_dir()) => {
+            Ok("people1")
+        }
+        _ => Err(format!(
+            "no people models installed (run `safelight models fetch people`, or put them in {})",
+            safelight_segment::models_dir().display()
+        )),
     }
 }
+
+/// Long edge of the image a target is detected on: people parts are small (teeth in a
+/// group photo), so they get more pixels.
+fn detect_edge(target: Target) -> usize {
+    if target.is_people() {
+        PEOPLE_EDGE
+    } else {
+        DETECT_EDGE
+    }
+}
+
+/// Long edge of the image people are detected on.
+pub const PEOPLE_EDGE: usize = 2048;
 
 /// A photo's detection of `target` (lens-corrected if `lens` and its profile is
 /// installed): from memory, the disk cache, or made now (~0.5–2 s).
@@ -118,14 +138,18 @@ pub fn detection(
     } else {
         None
     };
-    let key = format!(
-        "{}-{}-{}{}-v{VERSION}.alpha",
-        source.hash,
-        target.name(),
-        detector(target)?,
-        if lens_model.is_some() { "-lens" } else { "" }
-    );
-    let path = source.cache_dir.join(&key[..2]).join(&key);
+    let detector = detector(target)?;
+    let path_for = |t: Target| {
+        let key = format!(
+            "{}-{}-{}{}-v{VERSION}.alpha",
+            source.hash,
+            t.name(),
+            detector,
+            if lens_model.is_some() { "-lens" } else { "" }
+        );
+        source.cache_dir.join(&key[..2]).join(&key)
+    };
+    let path = path_for(target);
     let remembered = || {
         let memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
         memo.iter()
@@ -162,13 +186,44 @@ pub fn detection(
             std::fs::read(&source.path).map_err(|e| format!("{}: {e}", source.path.display()))?,
         ),
     };
-    let rgb = detection_image(data, source.kind, &source.metadata, lens_model)?;
+    let rgb = detection_image(
+        data,
+        source.kind,
+        &source.metadata,
+        lens_model,
+        detect_edge(target),
+    )?;
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let write = |path: &std::path::Path, alpha: &Alpha| {
+        if let Some(dir) = path.parent() {
+            let tmp = path.with_extension("tmp");
+            let written = std::fs::create_dir_all(dir)
+                .and_then(|_| std::fs::write(&tmp, alpha.to_bytes()))
+                .and_then(|_| std::fs::rename(&tmp, path));
+            if let Err(e) = written {
+                tracing::warn!("caching {}: {e}", path.display());
+            }
+        }
+    };
     let alpha = match target {
         Target::Subject => {
             safelight_segment::subject(rgb.as_raw(), w, h).map_err(|e| e.to_string())?
         }
         Target::Sky => safelight_segment::sky::sky(rgb.as_raw(), w, h),
+        // People: every part at once; cache the others for later.
+        _ => {
+            let (parts, _) =
+                safelight_segment::people::people(rgb.as_raw(), w, h).map_err(|e| e.to_string())?;
+            let mut wanted = None;
+            for (part, alpha) in parts {
+                if part == target {
+                    wanted = Some(alpha);
+                } else {
+                    write(&path_for(part), &alpha);
+                }
+            }
+            wanted.ok_or("people detection missed a part")?
+        }
     };
     tracing::debug!(
         "{} for photo {}: {:?}",
@@ -176,15 +231,7 @@ pub fn detection(
         source.id,
         started.elapsed()
     );
-    if let Some(dir) = path.parent() {
-        let tmp = path.with_extension("tmp");
-        let written = std::fs::create_dir_all(dir)
-            .and_then(|_| std::fs::write(&tmp, alpha.to_bytes()))
-            .and_then(|_| std::fs::rename(&tmp, &path));
-        if let Err(e) = written {
-            tracing::warn!("caching {}: {e}", path.display());
-        }
-    }
+    write(&path, &alpha);
     // What's served and rendered is what's cached (8-bit), so every path agrees.
     let alpha = Alpha::from_bytes(&alpha.to_bytes()).expect("round trip");
     Ok(remember(Arc::new(alpha)))
@@ -195,17 +242,18 @@ fn lens_model(meta: &PhotoMetadata) -> Option<safelight_pipeline::lens::LensMode
 }
 
 /// The photo as detections see it: default develop, display orientation, long edge
-/// [`DETECT_EDGE`].
+/// `edge`.
 fn detection_image(
     data: Arc<Vec<u8>>,
     kind: MediaKind,
     meta: &PhotoMetadata,
     lens: Option<safelight_pipeline::lens::LensModel>,
+    edge: usize,
 ) -> std::result::Result<image::RgbImage, String> {
     let img = if kind.is_raw() {
         let scene = raw::decode(data, Demosaicing::HalfSize)
             .map_err(|e| e.to_string())?
-            .downscale(DETECT_EDGE);
+            .downscale(edge);
         let scene = match lens {
             Some(m) => m.correct(&scene),
             None => scene,
@@ -216,7 +264,7 @@ fn detection_image(
         ))
     } else {
         let img = image::load_from_memory(&data).map_err(|e| e.to_string())?;
-        safelight_decode::resize_to_fit(img, DETECT_EDGE as u32).map_err(|e| e.to_string())?
+        safelight_decode::resize_to_fit(img, edge as u32).map_err(|e| e.to_string())?
     };
     Ok(safelight_decode::apply_orientation(img, meta.orientation).to_rgb8())
 }

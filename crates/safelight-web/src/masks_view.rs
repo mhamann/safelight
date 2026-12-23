@@ -60,14 +60,7 @@ fn mask_name(m: &Mask, i: usize) -> String {
         MaskShape::Linear { .. } => "Linear",
         MaskShape::Radial { .. } => "Radial",
         MaskShape::Brush { .. } => "Brush",
-        MaskShape::Detected {
-            target: Target::Subject,
-            ..
-        } => "Subject",
-        MaskShape::Detected {
-            target: Target::Sky,
-            ..
-        } => "Sky",
+        MaskShape::Detected { target, .. } => target.label(),
     };
     format!("{} {}", kind, i + 1)
 }
@@ -432,10 +425,7 @@ pub fn MasksPanel(
         settings.with(|s| s.masks.get(i).cloned()).map(|m| (i, m))
     };
     let add_detected = move |target: Target| {
-        last_label.set(match target {
-            Target::Subject => "Select subject".into(),
-            Target::Sky => "Select sky".into(),
-        });
+        last_label.set(format!("Select {}", target.label().to_lowercase()));
         let mut index = 0;
         settings.update(|s| {
             s.masks.push(Mask {
@@ -465,11 +455,18 @@ pub fn MasksPanel(
             crate::detect::Status::Loading => match target {
                 Target::Subject => "Finding the subject…".to_owned(),
                 Target::Sky => "Finding the sky…".to_owned(),
+                _ => "Finding people… (a few seconds the first time)".to_owned(),
             },
             crate::detect::Status::Failed(e) => e,
             crate::detect::Status::Ready(a) => {
                 let covered = a.data.iter().filter(|v| **v > 0.5).count();
-                if covered * 500 < a.data.len() {
+                // People parts can be tiny (teeth in a group photo): any will do.
+                let none = if target.is_people() {
+                    covered < 16
+                } else {
+                    covered * 500 < a.data.len()
+                };
+                if none {
                     format!("No {} found. Paint to add to the mask.", target.name())
                 } else {
                     "Paint to add to the mask; Alt (or Erase) to subtract.".to_owned()
@@ -554,6 +551,21 @@ pub fn MasksPanel(
                     <button class="mini" title="Select the sky"
                         disabled=move || { count() >= MAX_MASKS }
                         on:click=move |ev| { ev.prevent_default(); add_detected(Target::Sky) }>"+ Sky"</button>
+                    <select class="mini people-pick" title="Select a part of the people in the photo"
+                        disabled=move || { count() >= MAX_MASKS }
+                        on:click=|ev| ev.stop_propagation()
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            if let Some(t) = Target::from_name(&v) {
+                                add_detected(t);
+                            }
+                            if let Some(el) = ev.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlSelectElement>(t).ok()) {
+                                el.set_value("");
+                            }
+                        }>
+                        <option value="" selected>"+ People"</option>
+                        {Target::PEOPLE.into_iter().map(|t| view! { <option value=t.name()>{t.label()}</option> }).collect_view()}
+                    </select>
                 </span>
             </summary>
             <Show when=move || ui.drawing.get().is_some()>

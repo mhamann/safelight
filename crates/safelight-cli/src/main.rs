@@ -37,7 +37,8 @@ enum ModelsAction {
     /// Show where models live and which are installed (the default).
     List,
     /// Download a model (checksum-verified): `u2netp` (4.6 MB, the default) or `isnet`
-    /// (179 MB, cleaner edges, slower).
+    /// (179 MB, cleaner edges, slower) for Subject masks, `people` (32 MB) for People
+    /// masks, `scunet` (77 MB) for AI denoise.
     Fetch {
         #[arg(default_value = "u2netp")]
         name: String,
@@ -423,12 +424,30 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
                     "-"
                 },
             );
+            let mb: u64 = safelight_segment::people::PEOPLE
+                .iter()
+                .map(|f| f.bytes)
+                .sum();
+            println!(
+                "  people   {:>6.1} MB  {:<9}  YuNet, EasyPortrait, MediaPipe: People masks",
+                mb as f64 / 1e6,
+                if safelight_segment::people::installed(&dir) {
+                    "installed"
+                } else {
+                    "-"
+                },
+            );
             if used.is_none() {
                 println!("No subject model installed: run `safelight models fetch`.");
             }
         }
-        ModelsAction::Fetch { name } if name == "scunet" => {
-            for f in safelight_segment::denoise::SCUNET {
+        ModelsAction::Fetch { name } if name == "scunet" || name == "people" => {
+            let files: &[safelight_segment::ModelFile] = if name == "people" {
+                &safelight_segment::people::PEOPLE
+            } else {
+                &safelight_segment::denoise::SCUNET
+            };
+            for f in files.iter().copied() {
                 if !dir.join(f.file).is_file() {
                     println!(
                         "Downloading {} ({:.1} MB) from {}",
@@ -445,7 +464,9 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
             let spec = safelight_segment::MODELS
                 .iter()
                 .find(|m| m.name == name)
-                .with_context(|| format!("unknown model {name} (u2netp, isnet or scunet)"))?;
+                .with_context(|| {
+                    format!("unknown model {name} (u2netp, isnet, scunet or people)")
+                })?;
             if !dir.join(spec.file).is_file() {
                 println!(
                     "Downloading {} ({:.1} MB) from {}",

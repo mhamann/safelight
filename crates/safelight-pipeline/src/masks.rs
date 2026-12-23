@@ -93,20 +93,90 @@ impl MaskShape {
     }
 }
 
-/// What a detected mask selects.
+/// What a detected mask selects: the subject, the sky, or a part of the people in
+/// the photo (as Lightroom's Select People offers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Target {
     Subject,
     Sky,
+    Person,
+    FaceSkin,
+    BodySkin,
+    Eyebrows,
+    Sclera,
+    Iris,
+    Lips,
+    Teeth,
+    Hair,
+    Clothes,
 }
 
 impl Target {
-    pub const ALL: [Target; 2] = [Target::Subject, Target::Sky];
+    pub const ALL: [Target; 12] = [
+        Target::Subject,
+        Target::Sky,
+        Target::Person,
+        Target::FaceSkin,
+        Target::BodySkin,
+        Target::Eyebrows,
+        Target::Sclera,
+        Target::Iris,
+        Target::Lips,
+        Target::Teeth,
+        Target::Hair,
+        Target::Clothes,
+    ];
+
+    /// The people parts (found together, by the people models).
+    pub const PEOPLE: [Target; 10] = [
+        Target::Person,
+        Target::FaceSkin,
+        Target::BodySkin,
+        Target::Eyebrows,
+        Target::Sclera,
+        Target::Iris,
+        Target::Lips,
+        Target::Teeth,
+        Target::Hair,
+        Target::Clothes,
+    ];
+
+    pub fn is_people(self) -> bool {
+        Target::PEOPLE.contains(&self)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Target::Subject => "subject",
             Target::Sky => "sky",
+            Target::Person => "person",
+            Target::FaceSkin => "face-skin",
+            Target::BodySkin => "body-skin",
+            Target::Eyebrows => "eyebrows",
+            Target::Sclera => "sclera",
+            Target::Iris => "iris",
+            Target::Lips => "lips",
+            Target::Teeth => "teeth",
+            Target::Hair => "hair",
+            Target::Clothes => "clothes",
+        }
+    }
+
+    /// For people: what's shown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Target::Subject => "Subject",
+            Target::Sky => "Sky",
+            Target::Person => "People",
+            Target::FaceSkin => "Face skin",
+            Target::BodySkin => "Body skin",
+            Target::Eyebrows => "Eyebrows",
+            Target::Sclera => "Eye sclera",
+            Target::Iris => "Iris & pupil",
+            Target::Lips => "Lips",
+            Target::Teeth => "Teeth",
+            Target::Hair => "Hair",
+            Target::Clothes => "Clothes",
         }
     }
 
@@ -153,7 +223,7 @@ pub struct Stroke {
 pub type MaskAt<'a> = ([f32; 2], [f32; 2], &'a [Option<Alpha>]);
 
 /// Long edge of brush masks' alpha maps.
-pub const BRUSH_EDGE: usize = 512;
+pub const BRUSH_EDGE: usize = 1024;
 
 /// A rasterized brush mask on the displayed photo (`width × height` covers it).
 #[derive(Debug, Clone, PartialEq)]
@@ -772,7 +842,7 @@ mod tests {
             erase: true,
         };
         let a = Alpha::paint(std::slice::from_ref(&paint), size);
-        assert_eq!((a.width, a.height), (512, 256));
+        assert_eq!((a.width, a.height), (BRUSH_EDGE, BRUSH_EDGE / 2));
         // On the line: full; far off it: none.
         assert!(a.sample([0.5, 0.25], size) > 0.99);
         assert!(a.sample([0.5, 0.45], size) < 0.01);
@@ -817,7 +887,7 @@ mod tests {
             });
         }
         let a = shape.alpha(size).unwrap();
-        assert_eq!((a.width, a.height), (512, 256));
+        assert_eq!((a.width, a.height), (BRUSH_EDGE, BRUSH_EDGE / 2));
         assert!(a.sample([0.1, 0.25], size) > 0.99, "detected");
         assert!(a.sample([0.25, 0.25], size) < 0.01, "erased");
         assert!(a.sample([0.75, 0.25], size) > 0.99, "painted");

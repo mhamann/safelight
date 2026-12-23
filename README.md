@@ -70,6 +70,10 @@ Denoise (Inspector → Enhance, or `safelight denoise <photos>`) runs SCUNet, a 
 model (`safelight models fetch scunet`, 77 MB, Apache-2.0), and writes a
 `-Denoised.dng` beside the raw: about a minute per 20 MP on the CPU.
 
+People masks (face skin, body skin, eyebrows, eye sclera, iris, lips, teeth, hair,
+clothes, whole person) need `safelight models fetch people` (32 MB: YuNet, EasyPortrait,
+MediaPipe; all permissively licensed).
+
 Subject masks need a detection model, downloaded once with `safelight models fetch`
 (U²-Netp, 4.6 MB; `safelight models fetch isnet` gets ISNet, 179 MB, for cleaner edges).
 Models live in `models/` next to the default catalog, or in `SAFELIGHT_MODELS`. Sky masks
