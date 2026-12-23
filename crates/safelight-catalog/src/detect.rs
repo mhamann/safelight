@@ -167,6 +167,7 @@ fn detector(target: Target) -> std::result::Result<&'static str, String> {
                     .to_string()
             }),
         Target::Sky => Ok("sky1"),
+        t if t.is_landscape() => Ok("landscape1"),
         // (Whether the models are installed matters only when detecting.)
         _ => Ok("people1"),
     }
@@ -375,6 +376,38 @@ fn detect_people(
     Ok(found)
 }
 
+/// Every landscape category at once (all cached).
+fn detect_landscape(
+    source: &DetectSource,
+    lens_model: Option<safelight_pipeline::lens::LensModel>,
+    data: Option<&Arc<Vec<u8>>>,
+) -> std::result::Result<Vec<(Target, Alpha)>, String> {
+    if !safelight_segment::landscape::installed(&safelight_segment::models_dir()) {
+        return Err(format!(
+            "no landscape model installed (run `safelight models fetch landscape`, or put it in {})",
+            safelight_segment::models_dir().display()
+        ));
+    }
+    let rgb = detection_image(
+        read(source, data)?,
+        source.kind,
+        &source.metadata,
+        lens_model,
+        DETECT_EDGE,
+    )?;
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let found =
+        safelight_segment::landscape::landscape(rgb.as_raw(), w, h).map_err(|e| e.to_string())?;
+    let lens = lens_model.is_some();
+    for (category, alpha) in &found {
+        write_cached(
+            &cache_path(source, category.name(), "landscape1", lens, "alpha"),
+            &alpha.to_bytes(),
+        );
+    }
+    Ok(found)
+}
+
 fn read(
     source: &DetectSource,
     data: Option<&Arc<Vec<u8>>>,
@@ -437,6 +470,12 @@ fn detection_of(
             write_cached(&path, &alpha.to_bytes());
             alpha
         }
+        // Landscape: every category at once (all cached).
+        t if t.is_landscape() => detect_landscape(source, lens_model, data)?
+            .into_iter()
+            .find(|(c, _)| *c == t)
+            .map(|(_, a)| a)
+            .ok_or("landscape detection missed a category")?,
         // People: every part at once (all cached).
         _ => detect_people(source, lens_model, data)?
             .parts

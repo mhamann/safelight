@@ -125,10 +125,31 @@ pub enum Target {
     Teeth,
     Hair,
     Clothes,
+    // Landscape (beyond the sky):
+    Water,
+    Vegetation,
+    Mountains,
+    Architecture,
+    NaturalGround,
+    ArtificialGround,
 }
 
 impl Target {
-    pub const ALL: [Target; 12] = [
+    /// The landscape categories (found together, by the landscape model).
+    pub const LANDSCAPE: [Target; 6] = [
+        Target::Water,
+        Target::Vegetation,
+        Target::Mountains,
+        Target::Architecture,
+        Target::NaturalGround,
+        Target::ArtificialGround,
+    ];
+
+    pub fn is_landscape(self) -> bool {
+        Target::LANDSCAPE.contains(&self)
+    }
+
+    pub const ALL: [Target; 18] = [
         Target::Subject,
         Target::Sky,
         Target::Person,
@@ -141,6 +162,12 @@ impl Target {
         Target::Teeth,
         Target::Hair,
         Target::Clothes,
+        Target::Water,
+        Target::Vegetation,
+        Target::Mountains,
+        Target::Architecture,
+        Target::NaturalGround,
+        Target::ArtificialGround,
     ];
 
     /// The people parts (found together, by the people models).
@@ -175,6 +202,12 @@ impl Target {
             Target::Teeth => "teeth",
             Target::Hair => "hair",
             Target::Clothes => "clothes",
+            Target::Water => "water",
+            Target::Vegetation => "vegetation",
+            Target::Mountains => "mountains",
+            Target::Architecture => "architecture",
+            Target::NaturalGround => "natural-ground",
+            Target::ArtificialGround => "artificial-ground",
         }
     }
 
@@ -193,6 +226,12 @@ impl Target {
             Target::Teeth => "Teeth",
             Target::Hair => "Hair",
             Target::Clothes => "Clothes",
+            Target::Water => "Water",
+            Target::Vegetation => "Vegetation",
+            Target::Mountains => "Mountains",
+            Target::Architecture => "Architecture",
+            Target::NaturalGround => "Natural ground",
+            Target::ArtificialGround => "Artificial ground",
         }
     }
 

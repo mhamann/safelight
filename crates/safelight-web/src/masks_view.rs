@@ -461,6 +461,9 @@ pub fn MasksPanel(
             crate::detect::Status::Loading => match target {
                 Target::Subject => "Finding the subject…".to_owned(),
                 Target::Sky => "Finding the sky…".to_owned(),
+                t if t.is_landscape() => {
+                    "Reading the landscape… (a second or two the first time)".to_owned()
+                }
                 _ => "Finding people… (a few seconds the first time)".to_owned(),
             },
             crate::detect::Status::Failed(e) => e,
@@ -649,6 +652,21 @@ pub fn MasksPanel(
                         }>
                         <option value="" selected>"+ People"</option>
                         {Target::PEOPLE.into_iter().map(|t| view! { <option value=t.name()>{t.label()}</option> }).collect_view()}
+                    </select>
+                    <select class="mini people-pick" title="Select water, vegetation, mountains, buildings or ground"
+                        disabled=move || { count() >= MAX_MASKS }
+                        on:click=|ev| ev.stop_propagation()
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            if let Some(t) = Target::from_name(&v) {
+                                add_detected(t);
+                            }
+                            if let Some(el) = ev.target().and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlSelectElement>(t).ok()) {
+                                el.set_value("");
+                            }
+                        }>
+                        <option value="" selected>"+ Landscape"</option>
+                        {Target::LANDSCAPE.into_iter().map(|t| view! { <option value=t.name()>{t.label()}</option> }).collect_view()}
                     </select>
                 </span>
             </summary>

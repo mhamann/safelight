@@ -772,8 +772,7 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       everyone gets `LibraryChanged`. Inspector: with 2–9 photos selected, "HDR from
       N photos" reports e.g. "Made BRK_1-HDR.dng from −2.0 / +0.0 / +2.0 EV".
       Verified in headless Chrome on a throwaway library. Protocol v23.
-- Not yet: rotation/perspective alignment (hand-held brackets with roll), real
-  bracket sets to test against (the library has none), panorama.
+- *(Rotation/perspective alignment: Slice O. Panorama: Slice N.)*
 
 ### Slice N: panorama ✅
 
@@ -1450,6 +1449,28 @@ Lightroom edits that use them carry over):
 - [x] Checked in Chrome: Compare shows two with one active; Survey tiles a 4-photo
       selection; P in Survey flags one photo; a drag carries the selection's ids.
 - Later: synchronized zoom in Compare.
+
+### Slice AN: landscape masks ✅
+
+- [x] Water, Vegetation, Mountains, Architecture, Natural ground and Artificial
+      ground (Lightroom's Landscape categories beyond Sky): `segment::landscape`,
+      one pass of SegFormer-B0 trained on ADE20K (150 scene classes; NVIDIA's
+      weights, non-commercial license; 15 MB, `safelight models fetch landscape`).
+      Each category sums its classes' softmax (water, sea, river, lake, waterfall,
+      pool; tree, grass, plant, flower, palm; mountain, hill, rock; building, house,
+      skyscraper, tower, hut, bridge, wall; earth, field, sand, land, dirt track;
+      road, sidewalk, floor, path, runway), is upsampled and refined against the
+      photo's edges with the guided filter. All six are made and cached together
+      (`landscape1`); ~0.35 s for the first, the rest from cache.
+- [x] Masks panel: "+ Landscape" beside "+ People". Lightroom's Landscape masks import
+      by category ID (50001 architecture, 50002 mountains, 50003/50004
+      artificial/natural ground, 50005 vegetation, 50007 water; no snow).
+- [x] Tests: every category has classes; with the model, a synthetic lakeside gets
+      water at the bottom and vegetation in the middle. Checked on your garden group
+      photo: sky, trees and lawns, the patio as artificial ground, the brick pillars
+      and arbor as architecture.
+- Sky stays the network-free detector.
+- Protocol 36 (new `Target`s).
 
 ## Findings log
 

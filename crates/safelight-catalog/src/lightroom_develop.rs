@@ -714,10 +714,21 @@ fn map_component(m: &Lua, frame: LrFrame) -> Option<safelight_pipeline::masks::M
     };
     Some(match what {
         // Select Subject (1), Sky (2), People (3: by part) and Landscape (0: by
-        // category, of which Safelight has the sky).
+        // category: 50001 architecture, 50002 mountains, 50003 artificial ground,
+        // 50004 natural ground, 50005 vegetation, 50006 sky, 50007 water; Safelight
+        // has no snow, 50008).
         "Mask/Image" => match (num(m, "MaskSubType"), num(m, "MaskSubCategoryID")) {
             (Some(1.0), _) => MaskShape::detected(Target::Subject),
             (Some(2.0), _) | (Some(0.0), Some(50006.0)) => MaskShape::detected(Target::Sky),
+            (Some(0.0), Some(id)) => MaskShape::detected(match id as u32 {
+                50001 => Target::Architecture,
+                50002 => Target::Mountains,
+                50003 => Target::ArtificialGround,
+                50004 => Target::NaturalGround,
+                50005 => Target::Vegetation,
+                50007 => Target::Water,
+                _ => return None,
+            }),
             (Some(3.0), category) => {
                 let target = match category {
                     None | Some(13.0) => Target::Person,

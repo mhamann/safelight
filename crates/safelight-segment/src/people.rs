@@ -470,7 +470,7 @@ pub fn people(rgb: &[u8], w: usize, h: usize) -> Result<People, SegmentError> {
 }
 
 /// Guided filter of a mask against the image's luminance with radius `r`.
-fn refine_with(rgb: &[f32], w: usize, h: usize, mask: &[f32], r: usize) -> Alpha {
+pub(crate) fn refine_with(rgb: &[f32], w: usize, h: usize, mask: &[f32], r: usize) -> Alpha {
     let luma: Vec<f32> = rgb
         .chunks_exact(3)
         .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2])

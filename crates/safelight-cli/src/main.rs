@@ -42,7 +42,8 @@ enum ModelsAction {
     /// Download a model (checksum-verified): `u2netp` (4.6 MB, the default) or `isnet`
     /// (179 MB, cleaner edges, slower) for Subject masks, `people` (32 MB) for People
     /// masks, `scunet` (77 MB) for AI denoise, `lensfun` (lensfun's lens database, CC
-    /// BY-SA 3.0) for lenses Adobe hasn't profiled.
+    /// BY-SA 3.0) for lenses Adobe hasn't profiled, `landscape` (15 MB) for water,
+    /// vegetation, mountains, architecture and ground masks.
     Fetch {
         #[arg(default_value = "u2netp")]
         name: String,
@@ -534,6 +535,15 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
                     "-"
                 },
             );
+            println!(
+                "  landscape {:>6.1} MB  {:<9}  SegFormer-B0 (ADE20K): water, vegetation, mountains, architecture, ground masks",
+                safelight_segment::landscape::LANDSCAPE.bytes as f64 / 1e6,
+                if safelight_segment::landscape::installed(&dir) {
+                    "installed"
+                } else {
+                    "-"
+                },
+            );
             match safelight_pipeline::lens::lensfun_database() {
                 Some(d) => println!(
                     "  lensfun             installed  lens corrections Adobe lacks ({})",
@@ -546,6 +556,19 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
             if used.is_none() {
                 println!("No subject model installed: run `safelight models fetch`.");
             }
+        }
+        ModelsAction::Fetch { name } if name == "landscape" => {
+            let f = safelight_segment::landscape::LANDSCAPE;
+            if !dir.join(f.file).is_file() {
+                println!(
+                    "Downloading {} ({:.1} MB; SegFormer-B0 / ADE20K, non-commercial license) from {}",
+                    f.file,
+                    f.bytes as f64 / 1e6,
+                    f.url
+                );
+            }
+            let path = safelight_segment::fetch_file(&f, &dir)?;
+            println!("Installed {}", path.display());
         }
         ModelsAction::Fetch { name } if name == "lensfun" => {
             let url = safelight_pipeline::lens::LENSFUN_DB_URL;
@@ -577,7 +600,9 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
                 .iter()
                 .find(|m| m.name == name)
                 .with_context(|| {
-                    format!("unknown model {name} (u2netp, isnet, scunet, people or lensfun)")
+                    format!(
+                        "unknown model {name} (u2netp, isnet, scunet, people, landscape or lensfun)"
+                    )
                 })?;
             if !dir.join(spec.file).is_file() {
                 println!(
