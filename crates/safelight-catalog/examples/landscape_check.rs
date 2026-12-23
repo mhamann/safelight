@@ -6,7 +6,9 @@ fn main() {
     let cat = safelight_catalog::Catalog::open(&a[0]).unwrap();
     let id = a[1].parse().unwrap();
     let source = cat.detect_source(id).unwrap();
-    let preview = image::open(cat.best_preview(id, 512).unwrap()).unwrap().to_rgb8();
+    let preview = image::open(cat.best_preview(id, 512).unwrap())
+        .unwrap()
+        .to_rgb8();
     let colors = [
         (Target::Sky, [80, 160, 255]),
         (Target::Water, [0, 60, 255]),
@@ -21,8 +23,15 @@ fn main() {
     let mut tinted = preview.clone();
     for (t, c) in colors {
         let t0 = std::time::Instant::now();
-        let alpha = safelight_catalog::detect::detection(&source, Detect::all(t), false, None).unwrap();
-        println!("{}: {:.0}% in {:?}", t.label(), 100.0 * alpha.data.iter().filter(|v| **v > 0.5).count() as f32 / alpha.data.len() as f32, t0.elapsed());
+        let alpha =
+            safelight_catalog::detect::detection(&source, Detect::all(t), false, None).unwrap();
+        println!(
+            "{}: {:.0}% in {:?}",
+            t.label(),
+            100.0 * alpha.data.iter().filter(|v| **v > 0.5).count() as f32
+                / alpha.data.len() as f32,
+            t0.elapsed()
+        );
         for (x, y, p) in tinted.enumerate_pixels_mut() {
             let ax = (x as usize * alpha.width / preview.width() as usize).min(alpha.width - 1);
             let ay = (y as usize * alpha.height / preview.height() as usize).min(alpha.height - 1);

@@ -86,6 +86,9 @@ pub struct App {
     pub clipboard: RwSignal<Option<safelight_protocol::DevelopSettings>>,
     /// Bumped when the focused photo's edit changes elsewhere (paste), so Develop reloads.
     pub develop_reload: RwSignal<u32>,
+    /// Bumped when the focused photo changed on the server (maybe edited elsewhere:
+    /// another device, the assistant), so an open Develop can pick the edit up.
+    pub develop_changed: RwSignal<u32>,
     /// Develop presets (None until first loaded); kept current by `PresetsChanged`.
     pub presets: RwSignal<Option<Vec<safelight_protocol::PresetInfo>>>,
     /// Undo/redo requests for the Develop view (counter, so repeats register).
@@ -130,6 +133,7 @@ impl App {
             before: RwSignal::new(false),
             clipboard: RwSignal::new(None),
             develop_reload: RwSignal::new(0),
+            develop_changed: RwSignal::new(0),
             presets: RwSignal::new(None),
             develop_command: RwSignal::new((0, DevelopCommand::Undo)),
             crop_mode: RwSignal::new(false),
@@ -501,6 +505,9 @@ impl App {
                     .is_some_and(|i| by_id.contains_key(&i.id))
                 {
                     self.load_detail();
+                    if self.view.get_untracked() == View::Develop {
+                        self.develop_changed.update(|n| *n = n.wrapping_add(1));
+                    }
                 }
                 self.refresh_sidebar();
             }

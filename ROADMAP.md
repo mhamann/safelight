@@ -1350,8 +1350,9 @@ Lightroom edits that use them carry over):
       length and poster and exports it unchanged; streaming (401 signed out, 206 for
       a range, `video/mp4`, 404 for a photo). Checked in Chrome: the badge, the clip
       loading upright in the loupe, Develop's message.
-- Not yet: transcoding (Chrome can't play HEVC), trimming. Importing from a card
-      still reads a video into memory to copy it.
+- [x] Importing from a card copies a video file to file (memory-mapped hash, copy,
+      verify), never holding it in memory; test with a clip imported byte for byte.
+- Not yet: transcoding (Chrome can't play HEVC), trimming.
 - Protocol 33 (`MediaKind::Video`, `GridItem.duration`, `PhotoMetadata.duration`).
 
 ### Slice AH: smart collections ✅
@@ -1384,7 +1385,9 @@ Lightroom edits that use them carry over):
       within a couple of seconds.
 - [x] Test: another connection rates and tags a photo; a signed-in client gets the
       rating and the library change.
-- Not yet: an open Develop view doesn't reload an edit changed elsewhere.
+- [x] An open Develop view takes an edit changed elsewhere (another device, the
+      assistant) unless it has unsaved changes of its own; undoable. Checked in
+      Chrome: an MCP `set_develop` moved the open photo's Exposure to +1.25 live.
 
 ### Slice AJ: XMP sidecars ✅
 

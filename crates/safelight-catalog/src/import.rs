@@ -60,6 +60,8 @@ struct Ready {
     dest_name: String,
     bytes: Arc<Vec<u8>>,
     converted: bool,
+    /// Copied from `source` file to file (videos: too big to hold in memory).
+    stream: bool,
 }
 
 enum Prepared {
@@ -101,8 +103,14 @@ fn prepare(
     known: &HashSet<[u8; 32]>,
     opts: &ImportOptions,
 ) -> std::result::Result<Prepared, String> {
-    let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
-    let source_hash = *blake3::hash(&data).as_bytes();
+    let stream = found.kind.is_video();
+    let (data, source_hash) = if stream {
+        (Arc::new(Vec::new()), hash_file(&found.abs)?)
+    } else {
+        let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
+        let hash = *blake3::hash(&data).as_bytes();
+        (data, hash)
+    };
     if known.contains(&source_hash) {
         return Ok(Prepared::Known);
     }
@@ -136,6 +144,7 @@ fn prepare(
         dest_name,
         bytes,
         converted: convert,
+        stream,
     }))
 }
 
@@ -156,6 +165,52 @@ fn free_name(dir: &Path, name: &str) -> PathBuf {
         .chain((2..).map(|n| dir.join(format!("{stem}-{n}{ext}"))))
         .find(|p| !p.exists())
         .expect("some name is free")
+}
+
+/// A file's content hash, read from disk (memory-mapped) rather than into memory.
+fn hash_file(path: &Path) -> std::result::Result<[u8; 32], String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_mmap_rayon(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// [`write_verified`] for a big file: copied file to file and checked by hash.
+fn copy_verified(
+    dir: &Path,
+    name: &str,
+    source: &Path,
+    hash: &[u8; 32],
+) -> std::result::Result<Option<PathBuf>, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let (stem, ext) = name
+        .rsplit_once('.')
+        .map(|(s, e)| (s, format!(".{e}")))
+        .unwrap_or((name, String::new()));
+    let mut target = dir.join(name);
+    let mut n = 1;
+    while target.exists() {
+        if hash_file(&target).is_ok_and(|h| h == *hash) {
+            return Ok(None);
+        }
+        n += 1;
+        target = dir.join(format!("{stem}-{n}{ext}"));
+    }
+    let tmp = dir.join(format!(".{name}.safelight-import"));
+    if let Err(e) = fs::copy(source, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("copy to {}: {e}", tmp.display()));
+    }
+    if hash_file(&tmp).ok() != Some(*hash) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "verification failed writing {}: content differs after copy",
+            target.display()
+        ));
+    }
+    fs::rename(&tmp, &target).map_err(|e| format!("rename to {}: {e}", target.display()))?;
+    Ok(Some(target))
 }
 
 /// Write `bytes` to `dir/name` (or a suffixed name if a different file is there).
@@ -327,9 +382,18 @@ impl Catalog {
                             report.imported += 1;
                             report.converted += r.converted as u64;
                         } else {
-                            match write_verified(&dir, &r.dest_name, &r.bytes) {
+                            let written = if r.stream {
+                                copy_verified(&dir, &r.dest_name, &r.source, &r.source_hash)
+                            } else {
+                                write_verified(&dir, &r.dest_name, &r.bytes)
+                            };
+                            match written {
                                 Ok(Some(target)) => {
-                                    report.bytes_written += r.bytes.len() as u64;
+                                    report.bytes_written += if r.stream {
+                                        fs::metadata(&target).map_or(0, |m| m.len())
+                                    } else {
+                                        r.bytes.len() as u64
+                                    };
                                     report.imported += 1;
                                     report.converted += r.converted as u64;
                                     winners.insert(
@@ -560,5 +624,56 @@ mod tests {
         // Re-import recognizes the CR3s even though the library holds DNGs.
         let again = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
         assert_eq!((again.imported, again.already_in_library), (0, copied));
+    }
+
+    /// With ffmpeg: a phone video on a card is copied file to file (not read into
+    /// memory), byte for byte, into its dated folder and cataloged.
+    #[test]
+    fn imports_videos_by_copying_the_file() {
+        let Some(ffmpeg) = safelight_decode::video::find_tool("ffmpeg") else {
+            eprintln!("no ffmpeg: skipping");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card/DCIM");
+        fs::create_dir_all(&card).unwrap();
+        let clip = card.join("IMG_0100.MOV");
+        let made = std::process::Command::new(ffmpeg)
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10",
+                "-t",
+                "2",
+            ])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .args(["-metadata", "creation_time=2025-12-25T15:00:00Z", "-y"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        if !made.success() {
+            eprintln!("this ffmpeg can't make the test clip: skipping");
+            return;
+        }
+        let library = tmp.path().join("Pictures");
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        let opts = ImportOptions {
+            destination: library.clone(),
+            convert_to_dng: false,
+            dry_run: false,
+            scan: Default::default(),
+        };
+        let report = cat
+            .import_from(&tmp.path().join("card"), &opts, &mut |_, _| {})
+            .unwrap();
+        assert_eq!(report.imported, 1, "{report:?}");
+        let copied = library.join("2025/2025-12-25/IMG_0100.MOV");
+        assert_eq!(fs::read(&copied).unwrap(), fs::read(&clip).unwrap());
+        assert_eq!(report.bytes_written, fs::metadata(&clip).unwrap().len());
+        let items = cat.grid(&Default::default()).unwrap();
+        assert!(items.len() == 1 && items[0].duration.is_some());
     }
 }

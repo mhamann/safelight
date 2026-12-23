@@ -424,6 +424,36 @@ pub fn DevelopView(app: App) -> impl IntoView {
         });
     });
 
+    // The edit changed elsewhere (another device, the assistant): take it, unless
+    // there are changes here not saved yet (those win; they'll be saved over it).
+    // Our own saves come back as the same settings and change nothing.
+    Effect::new(move |prev: Option<()>| {
+        app.develop_changed.track();
+        if prev.is_none() {
+            return;
+        }
+        let Some(id) = photo.get_untracked() else {
+            return;
+        };
+        leptos::task::spawn_local(async move {
+            let Ok(Response::Develop(d)) = api::request(Request::GetDevelop { id }).await else {
+                return;
+            };
+            if photo.get_untracked() != Some(id) {
+                return;
+            }
+            let unsaved = settings.with_untracked(|s| saved.with_untracked(|v| s != v));
+            if !unsaved && saved.with_untracked(|v| *v != d.settings) {
+                // Undoable like any change.
+                undo_stack.update_value(|u| u.push(saved.get_untracked()));
+                redo_stack.set_value(Vec::new());
+                settings.set(d.settings.clone());
+                saved.set(d.settings);
+                load_history(id, history, photo);
+            }
+        });
+    });
+
     // Lens corrections change the pixels themselves: load the matching proxy.
     let lens_on = Memo::new(move |_| settings.with(|s| s.lens_correction));
     Effect::new(move |prev: Option<bool>| {
