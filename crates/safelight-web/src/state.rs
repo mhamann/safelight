@@ -45,6 +45,13 @@ pub enum DevelopCommand {
     DeleteSpot,
 }
 
+/// Which panel is slid over the photos on a narrow screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drawer {
+    Sidebar,
+    Inspector,
+}
+
 #[derive(Clone, Copy)]
 pub struct App {
     pub items: RwSignal<Vec<GridItem>>,
@@ -85,6 +92,9 @@ pub struct App {
     pub spot_mode: RwSignal<bool>,
     /// Filmstrip shown under Loupe and Develop (F6; remembered in localStorage).
     pub filmstrip: RwSignal<bool>,
+    /// On a phone, the sidebar or inspector slid over the photos (they don't fit
+    /// beside them).
+    pub drawer: RwSignal<Option<Drawer>>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -119,6 +129,7 @@ impl App {
             crop_mode: RwSignal::new(false),
             spot_mode: RwSignal::new(false),
             filmstrip: RwSignal::new(crate::filmstrip::remembered_open()),
+            drawer: RwSignal::new(None),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }

@@ -44,6 +44,11 @@ pub fn Grid(app: App) -> impl IntoView {
     let layout = Memo::new(move |_| {
         let size = app.thumb.get();
         let width = viewport.get().0 - 2.0 * PADDING;
+        if width < 600.0 {
+            // A phone: at least two columns, filling the width.
+            let cols = ((width / size as f64).round() as usize).max(2);
+            return (cols, (width / cols as f64).floor().max(60.0) as u32);
+        }
         let cols = ((width / size as f64).floor() as usize).max(1);
         (cols, size)
     });

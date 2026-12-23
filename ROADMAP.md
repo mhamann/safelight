@@ -1226,6 +1226,27 @@ Lightroom edits that use them carry over):
       the bench library.
 - Not yet: live push to open browsers (they see changes after reloading).
 
+### Slice AB: installable web app (PWA) and phone layout ✅
+
+- [x] Web app manifest (standalone, Safelight's colors) and icons (192, 512,
+      maskable, Apple touch, SVG favicon); iOS standalone meta tags, safe-area insets.
+- [x] Service worker (`sw.js`): caches only the app itself. Trunk's hashed builds are
+      served cache-first; the page and unhashed files (the proxy worker) network-first
+      with the cache as fallback; photos, previews, renders and the API always come
+      from the server. It registers only in a secure context: HTTPS, or localhost.
+      (An iPhone can still add the page to its home screen over plain HTTP.)
+- [x] Opened with no server (offline, or the server restarting): "Can't reach the
+      Safelight server right now. Trying again…" and it retries every 3 s, instead of
+      an error dump.
+- [x] Narrow screens (≤ 900 px): the library sidebar and the photo info slide over
+      the photos (☰ and ⓘ in the toolbar; a tap outside or picking something closes
+      them). Phones (≤ 600 px): the grid fills the width with at least two columns,
+      Develop puts the photo above its panel, controls get taller, taps don't wait
+      for double-tap zoom.
+- [x] Checked in headless Chrome as an iPhone (390 × 844, touch): no sideways
+      scrolling, both drawers, Develop, the service worker active and caching the
+      build, and the offline start.
+
 ## Findings log
 
 - **rawler's DNG decoder ignores `dummy`** and decompresses the full sensor image just to

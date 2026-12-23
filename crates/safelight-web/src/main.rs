@@ -40,17 +40,27 @@ fn main() {
 #[component]
 fn Root() -> impl IntoView {
     let phase = RwSignal::new(Phase::Checking);
-    leptos::task::spawn_local(async move {
-        match auth::status().await {
-            Ok(s) => phase.set(auth::phase_for(&s)),
-            Err(e) => phase.set(Phase::Offline(e)),
-        }
-    });
+    check_server(phase);
     move || match phase.get() {
         Phase::SignedIn(username) => view! { <Library username=username phase=phase /> }.into_any(),
         Phase::Checking => view! { <div class="auth-screen"></div> }.into_any(),
         _ => view! { <AuthScreen phase=phase /> }.into_any(),
     }
+}
+
+/// Ask the server who we are; while it can't be reached (the installed app opened
+/// offline, the server restarting), say so and keep trying.
+fn check_server(phase: RwSignal<Phase>) {
+    leptos::task::spawn_local(async move {
+        match auth::status().await {
+            Ok(s) => phase.set(auth::phase_for(&s)),
+            Err(e) => {
+                leptos::logging::warn!("server status: {e}");
+                phase.set(Phase::Offline(String::new()));
+                util::set_timeout(3000, move || check_server(phase));
+            }
+        }
+    });
 }
 
 #[component]
@@ -141,6 +151,12 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
         handle_key(app, &ev, search_box);
     });
     on_cleanup(move || keys.remove());
+    // A phone's drawer closes once something in it is picked (a folder, a view).
+    Effect::new(move |_| {
+        app.source.track();
+        app.view.track();
+        app.drawer.set(None);
+    });
 
     // Search applies after a short pause in typing.
     let search_text = RwSignal::new(String::new());
@@ -159,10 +175,18 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
 
     view! {
         <div class="app" class:loupe-mode=move || app.view.get() == View::Loupe
-            class:develop-mode=move || app.view.get() == View::Develop>
+            class:develop-mode=move || app.view.get() == View::Develop
+            class:drawer-sidebar=move || app.drawer.get() == Some(state::Drawer::Sidebar)
+            class:drawer-inspector=move || app.drawer.get() == Some(state::Drawer::Inspector)>
             <Sidebar app=app />
+            // Phones: a tap outside an open drawer closes it.
+            <div class="drawer-backdrop" on:click=move |_| app.drawer.set(None)></div>
             <main class="main">
                 <header class="toolbar">
+                    <button class="phone-only drawer-btn" title="Library"
+                        on:click=move |_| app.drawer.update(|d| {
+                            *d = (*d != Some(state::Drawer::Sidebar)).then_some(state::Drawer::Sidebar)
+                        })>"☰"</button>
                     <div class="view-switch">
                         <button class:on=move || app.view.get() == View::Grid title="Grid (G)"
                             on:click=move |_| app.view.set(View::Grid)>"▦"</button>
@@ -219,6 +243,10 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                         }
                     />
                     <span class="spacer"></span>
+                    <button class="phone-only drawer-btn" title="Info"
+                        on:click=move |_| app.drawer.update(|d| {
+                            *d = (*d != Some(state::Drawer::Inspector)).then_some(state::Drawer::Inspector)
+                        })>"ⓘ"</button>
                     <span class="count">
                         {move || {
                             let n = app.items.with(Vec::len);

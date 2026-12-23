@@ -182,8 +182,8 @@ pub fn AuthScreen(phase: RwSignal<Phase>) -> impl IntoView {
                             <code>"safelight user add <name>"</code> " on that machine."
                         </p>
                     }.into_any(),
-                    Phase::Offline(e) => view! {
-                        <p class="auth-note">"Can't reach the Safelight server. " {e}</p>
+                    Phase::Offline(_) => view! {
+                        <p class="auth-note">"Can't reach the Safelight server right now. Trying again…"</p>
                     }.into_any(),
                     _ => view! {
                         <form on:submit=on_submit>
