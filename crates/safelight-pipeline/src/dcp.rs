@@ -40,6 +40,30 @@ pub struct Profile {
     pub hue_sat1: Option<HsvTable>,
     pub hue_sat2: Option<HsvTable>,
     pub look: Option<HsvTable>,
+    /// The profile's default tone curve (`ProfileToneCurve`): linear-gamma (input,
+    /// output) pairs in 0–1. Empty: Camera Raw's default curve.
+    #[serde(default)]
+    pub tone_curve: Vec<[f32; 2]>,
+}
+
+impl Profile {
+    /// The profile's tone curve at `x` (linear, 0–1), interpolated linearly; Camera
+    /// Raw's default ([`crate::acr3`]) when it has none, as Adobe Standard doesn't.
+    pub fn tone(&self, x: f32) -> f32 {
+        let c = &self.tone_curve;
+        if c.len() < 2 {
+            return crate::acr3::acr3(x);
+        }
+        let x = x.clamp(0.0, 1.0);
+        let i = c.partition_point(|p| p[0] < x).clamp(1, c.len() - 1);
+        let (a, b) = (c[i - 1], c[i]);
+        let t = if b[0] > a[0] {
+            (x - a[0]) / (b[0] - a[0])
+        } else {
+            0.0
+        };
+        a[1] + (b[1] - a[1]) * t.clamp(0.0, 1.0)
+    }
 }
 
 /// EXIF LightSource codes → color temperature.
@@ -232,6 +256,13 @@ impl Profile {
             hue_sat1: table(50937, 50938),
             hue_sat2: table(50937, 50939),
             look: table(50981, 50982),
+            tone_curve: nums(50940)
+                .map(|n| {
+                    n.chunks_exact(2)
+                        .map(|p| [p[0] as f32, p[1] as f32])
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
         (profile.forward1.is_some() || profile.forward2.is_some()).then_some(profile)
     }
@@ -293,6 +324,7 @@ impl Profile {
             ),
             hue_sat: hue_sat.map(Arc::new),
             look: self.look.clone().map(Arc::new),
+            preset_look: None,
         }
     }
 }
@@ -335,6 +367,8 @@ pub struct ProfilePlan {
     pub cam_to_prophoto: Mat3,
     pub hue_sat: Option<Arc<HsvTable>>,
     pub look: Option<Arc<HsvTable>>,
+    /// A profile look's table ([`crate::look::Look`]), after the profile's own.
+    pub preset_look: Option<Arc<HsvTable>>,
 }
 
 /// RGB → HSV with hue in [0, 6) (the DNG SDK's convention).
@@ -449,6 +483,9 @@ impl ProfilePlan {
             pp = t.apply(pp);
         }
         if let Some(t) = &self.look {
+            pp = t.apply(pp);
+        }
+        if let Some(t) = &self.preset_look {
             pp = t.apply(pp);
         }
         pp
@@ -572,6 +609,7 @@ mod tests {
             hue_sat1: None,
             hue_sat2: None,
             look: None,
+            tone_curve: Vec::new(),
         };
         assert_eq!(p.weight1(2000.0), 1.0);
         assert_eq!(p.weight1(9000.0), 0.0);

@@ -3576,6 +3576,7 @@ dependencies = [
  "crossbeam-channel",
  "image",
  "kamadak-exif",
+ "miniz_oxide 0.9.1",
  "rawler",
  "rayon",
  "rusqlite",

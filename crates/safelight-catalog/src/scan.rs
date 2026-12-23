@@ -573,8 +573,9 @@ impl Catalog {
             .into_iter()
             .map(|p| {
                 let settings = self.develop_settings(p.id)?;
-                // Detected masks need their detections (made here if not cached).
-                let source = if settings.detections_needed().is_empty() {
+                // Detected masks need their detections (made here if not cached), a
+                // profile look its data.
+                let source = if !settings.needs_attachments() {
                     None
                 } else {
                     self.detect_source(p.id).ok()

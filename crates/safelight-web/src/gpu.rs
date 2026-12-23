@@ -163,7 +163,13 @@ pub async fn load_proxy(id: PhotoId, lens: bool) -> Result<Decoded, String> {
 
 /// The photo's camera profile, if it has one (proxies don't carry it).
 async fn fetch_profile(id: PhotoId) -> Option<std::sync::Arc<safelight_pipeline::dcp::Profile>> {
-    let bytes = fetch_url(&format!("/profile/{id}")).await.ok()?;
+    // Versioned: cached for an hour, and its format changes with the protocol.
+    let bytes = fetch_url(&format!(
+        "/profile/{id}?v={}",
+        safelight_protocol::PROTOCOL_VERSION
+    ))
+    .await
+    .ok()?;
     safelight_protocol::decode::<Option<safelight_pipeline::dcp::Profile>>(&bytes)
         .ok()
         .flatten()

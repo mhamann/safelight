@@ -33,6 +33,9 @@ pub enum Faces {
 thread_local! {
     static STORE: RefCell<HashMap<Key, Status>> = RefCell::new(HashMap::new());
     static FACES: RefCell<HashMap<(PhotoId, bool), Faces>> = RefCell::new(HashMap::new());
+    /// Profile looks by name (`None` while loading or when unavailable).
+    static LOOKS: RefCell<HashMap<String, Option<Arc<safelight_pipeline::look::Look>>>> =
+        RefCell::new(HashMap::new());
     /// Bumped whenever a detection arrives (or fails): redraw.
     static CHANGED: ArcRwSignal<u64> = ArcRwSignal::new(0);
 }
@@ -88,6 +91,7 @@ pub fn status(id: PhotoId, what: Detect, lens: bool) -> Status {
 /// arrived (the rest are fetched; [`changed`] fires when they're in).
 pub fn attach(id: PhotoId, lens: bool, settings: &DevelopSettings) -> DevelopSettings {
     let mut out = settings.clone();
+    out.attach_look(look);
     if !settings.detections_needed().is_empty() {
         out.attach_detections(|what| match status(id, what, lens) {
             Status::Ready(a) => Some(a),
@@ -117,4 +121,32 @@ pub fn faces(id: PhotoId, lens: bool) -> Faces {
         CHANGED.with(|c| c.update(|n| *n += 1));
     });
     Faces::Loading
+}
+
+/// A profile look's data, starting its download if not asked for yet ([`changed`]
+/// fires when it's in).
+fn look(name: &str) -> Option<Arc<safelight_pipeline::look::Look>> {
+    if let Some(l) = LOOKS.with(|l| l.borrow().get(name).cloned()) {
+        return l;
+    }
+    LOOKS.with(|l| l.borrow_mut().insert(name.to_owned(), None));
+    let name = name.to_owned();
+    leptos::task::spawn_local(async move {
+        let url = format!(
+            "/look/{}",
+            js_sys::encode_uri_component(&name)
+                .as_string()
+                .unwrap_or_default()
+        );
+        let look = match crate::gpu::fetch_detection(&url).await {
+            Ok(bytes) => safelight_protocol::decode(&bytes).ok().map(Arc::new),
+            Err(e) => {
+                leptos::logging::warn!("look {name}: {e}");
+                None
+            }
+        };
+        LOOKS.with(|l| l.borrow_mut().insert(name, look));
+        CHANGED.with(|c| c.update(|n| *n += 1));
+    });
+    None
 }

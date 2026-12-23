@@ -6,6 +6,7 @@
 //! - [`proxy`]: compact scene-linear editing proxies for GPU develop in the browser
 //!   (decoding works everywhere; encoding needs feature `proxy-encode`).
 
+pub mod acr3;
 pub mod adjust;
 pub mod auto;
 pub mod color;
@@ -19,6 +20,7 @@ pub mod histogram;
 pub mod icc;
 pub mod lens;
 pub mod local;
+pub mod look;
 pub mod masks;
 pub mod pano;
 pub mod proxy;

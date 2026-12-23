@@ -35,6 +35,8 @@ struct Plan {
     // Hue/sat and look tables: hue, sat, val divisions; w: 1 = on.
     hue_sat_dims: vec4f,
     look_dims: vec4f,
+    // A profile look's table (Adobe Color...), after the profile's.
+    preset_look_dims: vec4f,
     // x: 1 = a profile is in use; y: 1 = the color mixer is on.
     profile_on: vec4f,
     // Color mixer per band (red, orange, yellow, green, aqua, blue, purple, magenta):
@@ -66,6 +68,7 @@ struct Plan {
 // Profile tables: texel (hue, val * sat_divisions + sat) = (hue shift°, sat scale, val scale).
 @group(0) @binding(5) var hue_sat_table: texture_2d<f32>;
 @group(0) @binding(6) var look_table: texture_2d<f32>;
+@group(0) @binding(8) var preset_look_table: texture_2d<f32>;
 // Brush masks' alpha maps, one layer per mask slot (`masks::Alpha`).
 @group(0) @binding(7) var alphas: texture_2d_array<f32>;
 
@@ -327,6 +330,9 @@ fn to_working(balanced: vec3f) -> vec3f {
     }
     if (plan.look_dims.w > 0.5) {
         pp = apply_table(look_table, plan.look_dims, pp);
+    }
+    if (plan.preset_look_dims.w > 0.5) {
+        pp = apply_table(preset_look_table, plan.preset_look_dims, pp);
     }
     return rows(plan.pp_work0, plan.pp_work1, plan.pp_work2, pp);
 }

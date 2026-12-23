@@ -334,6 +334,12 @@ impl AppState {
             full_width: summary.width.unwrap_or(width),
             full_height: summary.height.unwrap_or(height),
             profile_name: color.profile.as_ref().map(|p| p.name.clone()),
+            // Looks go on the camera profile.
+            looks: if color.profile.is_some() {
+                safelight_catalog::looks::names()
+            } else {
+                Vec::new()
+            },
             lens_profile: scenes.lens_name.clone(),
         }))
     }
@@ -345,7 +351,7 @@ impl AppState {
         id: PhotoId,
         mut settings: DevelopSettings,
     ) -> DevelopSettings {
-        if settings.detections_needed().is_empty() {
+        if !settings.needs_attachments() {
             return settings;
         }
         let Ok(source) = self.read(move |c| c.detect_source(id)).await else {
@@ -686,6 +692,29 @@ pub async fn get_profile(
         }
         Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// `GET /look/{name}`: an installed profile look (postcard `Look`), for rendering it
+/// in the browser. 404 when it isn't installed.
+pub async fn get_look(
+    _user: AuthUser,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> HttpResponse {
+    let look = tokio::task::spawn_blocking(move || safelight_catalog::looks::find(&name))
+        .await
+        .ok()
+        .flatten();
+    match look {
+        Some(look) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+            ],
+            safelight_protocol::encode(&*look),
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "look not installed").into_response(),
     }
 }
 

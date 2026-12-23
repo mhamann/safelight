@@ -299,8 +299,31 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
     // Standard is what Safelight finds (in DNGs or Adobe's install); others aren't.
     if let Some(name) = string("CameraProfile") {
         s.profile = safelight_pipeline::ProfileChoice::Camera;
-        if name != "Adobe Standard" {
+        // "Embedded": the DNG's own profile (what Safelight uses), or a rendered
+        // file's colors as they are.
+        if name != "Adobe Standard" && name != "Embedded" {
             unsupported.push("camera profile other than Adobe Standard");
+        }
+    }
+    // A profile look (Adobe Color, the default since 2018...): on Adobe Standard
+    // with a look table, Safelight renders it from Adobe's installed copy.
+    if let Some(look) = lua.get("Look") {
+        let params = look.get("Parameters");
+        let param = |k: &str| params.and_then(|p| p.get(k));
+        let name = match look.get("Name") {
+            Some(Lua::Str(n)) if !n.is_empty() => Some(n.clone()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            let on_standard = match param("CameraProfile") {
+                Some(Lua::Str(p)) => p == "Adobe Standard",
+                _ => true,
+            };
+            if crate::looks::UNSUPPORTED.iter().any(|k| param(k).is_some()) || !on_standard {
+                unsupported.push("creative or adaptive profile");
+            } else if param("LookTable").is_some() {
+                s.look = Some(safelight_pipeline::look::LookRef::named(name));
+            }
         }
     }
     s.lens_correction = num("LensProfileEnable") == Some(1.0);
@@ -784,7 +807,7 @@ pub struct XmpPreset {
     pub groups: safelight_pipeline::SettingGroups,
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -793,7 +816,7 @@ fn unescape(s: &str) -> String {
 }
 
 /// The `x-default` text of an `<crs:{tag}><rdf:Alt><rdf:li ...>text</rdf:li>`.
-fn alt_text(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn alt_text(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&format!("<crs:{tag}>"))?;
     let rest = &xml[start..];
     let end = rest.find(&format!("</crs:{tag}>"))?;
@@ -964,7 +987,9 @@ LensBlur = {  },
 Look = { Amount = 1,
 Group = { ["x-default"] = "Profiles" },
 Name = "Adobe Color",
-Parameters = { ToneCurvePV2012 = { 0,
+Parameters = { CameraProfile = "Adobe Standard",
+LookTable = "E1095149FDB39D7A057BAB208837E2E1",
+ToneCurvePV2012 = { 0,
 0,
 22,
 16,
@@ -1027,6 +1052,10 @@ Whites2012 = 6 }
             "PV2012 highlights are local"
         );
         assert_eq!(s.profile, safelight_pipeline::ProfileChoice::Camera);
+        assert_eq!(
+            s.look.as_ref().map(|l| l.name.as_str()),
+            Some("Adobe Color")
+        );
         assert!(
             s.detail.is_identity(),
             "Lightroom's default sharpening isn't an edit"

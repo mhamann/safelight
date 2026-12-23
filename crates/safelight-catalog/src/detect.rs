@@ -62,7 +62,7 @@ impl Catalog {
         id: PhotoId,
         settings: &mut DevelopSettings,
     ) -> Result<Vec<String>> {
-        if settings.detections_needed().is_empty() {
+        if !settings.needs_attachments() {
             return Ok(Vec::new());
         }
         let source = self.detect_source(id)?;
@@ -71,14 +71,23 @@ impl Catalog {
 }
 
 /// Give `settings`' detected masks their detections, computing any not cached yet
-/// (`data`: the file's bytes, if already read). Returns why any couldn't be made; those
-/// masks then cover only what's painted on them.
+/// (`data`: the file's bytes, if already read), and its profile look its data.
+/// Returns why any detection couldn't be made; those masks then cover only what's
+/// painted on them.
 pub fn attach(
     source: &DetectSource,
     settings: &mut DevelopSettings,
     data: Option<&Arc<Vec<u8>>>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
+    // The profile look too (not installed: rendered without it, like a lens profile).
+    settings.attach_look(|name| {
+        let look = crate::looks::find(name);
+        if look.is_none() {
+            tracing::warn!("photo {}: profile look {name:?} isn't installed", source.id);
+        }
+        look
+    });
     let lens = settings.lens_correction;
     settings.attach_detections(|what| match detection(source, what, lens, data) {
         Ok(a) => Some(a),

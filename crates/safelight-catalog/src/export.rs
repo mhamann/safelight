@@ -78,7 +78,7 @@ impl Catalog {
             Some(d) => d.clone(),
             None => self.develop_settings(id)?,
         };
-        if !develop.detections_needed().is_empty() {
+        if develop.needs_attachments() {
             let source = self.detect_source(id)?;
             let problems = crate::detect::attach(&source, &mut develop, Some(&data));
             if !problems.is_empty() {

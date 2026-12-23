@@ -240,6 +240,9 @@ pub struct DevelopSettings {
     pub detail: Detail,
     /// Whose color rendering: Safelight's, or the camera's profile.
     pub profile: ProfileChoice,
+    /// A look on the camera profile (Adobe Color...), by name; only with
+    /// [`ProfileChoice::Camera`].
+    pub look: Option<crate::look::LookRef>,
     /// Correct the lens's distortion and vignetting (from its installed profile;
     /// applied to the sensor image before develop).
     pub lens_correction: bool,
@@ -294,6 +297,7 @@ impl Default for DevelopSettings {
             crop: Crop::FULL,
             detail: Detail::default(),
             profile: ProfileChoice::Safelight,
+            look: None,
             lens_correction: false,
             clarity: 0.0,
             dehaze: 0.0,
@@ -320,6 +324,30 @@ impl DevelopSettings {
     /// Highlights and Shadows act locally (process version 2 and later).
     pub fn local_tone(&self) -> bool {
         self.process >= 2
+    }
+
+    /// Whether anything must be attached before rendering (detections, a look).
+    pub fn needs_attachments(&self) -> bool {
+        self.look.is_some() || !self.detections_needed().is_empty()
+    }
+
+    /// Give the look its data before rendering (`None`: not installed; then there's
+    /// no look).
+    pub fn attach_look(
+        &mut self,
+        find: impl FnOnce(&str) -> Option<std::sync::Arc<crate::look::Look>>,
+    ) {
+        if let Some(l) = &mut self.look {
+            l.data.0 = find(&l.name);
+        }
+    }
+
+    /// The attached look, when it applies (camera profile).
+    pub fn active_look(&self) -> Option<std::sync::Arc<crate::look::Look>> {
+        self.look
+            .as_ref()
+            .filter(|_| self.profile == ProfileChoice::Camera)
+            .and_then(|l| l.data.0.clone())
     }
 
     /// Which detections the masks use (each once), for [`Self::attach_detections`].
@@ -458,6 +486,7 @@ impl SettingGroups {
             out.clarity = from.clarity;
             out.dehaze = from.dehaze;
             out.profile = from.profile;
+            out.look = from.look.clone();
         }
         if self.highlight_mode {
             out.highlight_mode = from.highlight_mode;
@@ -566,7 +595,19 @@ fn tone(x: f32, s: &DevelopSettings, contrast_strength: f32) -> f32 {
 /// encoding, the tone sliders and contrast in one table. The GPU path samples the same
 /// table, so tone rendering can't drift between preview and export.
 pub fn tone_lut(settings: &DevelopSettings, display_referred: bool) -> Vec<f32> {
-    let base = if display_referred {
+    tone_lut_on(settings, display_referred, None)
+}
+
+/// [`tone_lut`] on a camera profile's default tone curve (linear in, linear out),
+/// which then replaces Safelight's base contrast: Lightroom-like tone with Lightroom
+/// -like color.
+pub fn tone_lut_on(
+    settings: &DevelopSettings,
+    display_referred: bool,
+    profile: Option<&Profile>,
+) -> Vec<f32> {
+    let profile = profile.filter(|_| !display_referred);
+    let base = if display_referred || profile.is_some() {
         0.0
     } else {
         RAW_BASE_CONTRAST
@@ -574,12 +615,9 @@ pub fn tone_lut(settings: &DevelopSettings, display_referred: bool) -> Vec<f32> 
     let strength = (base + settings.contrast / 100.0 * RAW_BASE_CONTRAST).clamp(-0.9, 1.0);
     let mut lut: Vec<f32> = (0..LUT_SIZE)
         .map(|i| {
-            tone(
-                color::srgb_encode(i as f32 / (LUT_SIZE - 1) as f32),
-                settings,
-                strength,
-            )
-            .clamp(0.0, 1.0)
+            let x = i as f32 / (LUT_SIZE - 1) as f32;
+            let x = profile.map_or(x, |p| p.tone(x));
+            tone(color::srgb_encode(x), settings, strength).clamp(0.0, 1.0)
         })
         .collect();
     // Extreme slider combinations could fold the curve over; keep it monotonic.
@@ -708,6 +746,17 @@ pub fn resolve_white_balance(color: &CameraColor, wb: WhiteBalance) -> [f32; 3] 
 }
 
 pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
+    // A look renders as its offsets and curve on the edit, and its table after the
+    // camera profile's.
+    let look = s.active_look().filter(|_| !color.display_referred);
+    let adjusted;
+    let s = match &look {
+        Some(l) => {
+            adjusted = l.adjust(s);
+            &adjusted
+        }
+        None => s,
+    };
     let wb = resolve_white_balance(color, s.white_balance);
     // Normalize so the smallest multiplier is 1: saturated pixels then reach exactly 1
     // in every channel after clipping, and blown highlights stay neutral.
@@ -728,7 +777,12 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
                 WhiteBalance::Temperature { kelvin, .. } => kelvin,
                 _ => crate::wb::estimate(&color.xyz_to_cam, wb).0,
             };
-            Some(p.at(kelvin))
+            let mut plan = p.at(kelvin);
+            plan.preset_look = look
+                .as_ref()
+                .and_then(|l| l.table.clone())
+                .map(std::sync::Arc::new);
+            Some(plan)
         }
         _ => None,
     };
@@ -763,7 +817,18 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         vibrance: (s.vibrance / 100.0).clamp(-1.0, 1.0),
         working_to_out,
         white,
-        lut: crate::adjust::apply_curves(&tone_lut(s, color.display_referred), &s.curves),
+        lut: {
+            let base = color
+                .profile
+                .as_deref()
+                .filter(|_| s.profile == ProfileChoice::Camera);
+            let tone = tone_lut_on(s, color.display_referred, base);
+            let tone = match &look {
+                Some(l) => l.curve_tone(&tone),
+                None => tone,
+            };
+            crate::adjust::apply_curves(&tone, &s.curves)
+        },
         hsl: s.hsl.plan(),
         grading: s.color_grading.plan(),
         masks: crate::masks::MaskPlan::new(&s.masks),

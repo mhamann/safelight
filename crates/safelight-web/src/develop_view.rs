@@ -990,13 +990,20 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 <div class="dev-profile" title="Safelight's color, or the camera's profile (Adobe Standard from the DNG, or Adobe's installed profile for the camera)">
                     <span>"Profile"</span>
                     <select on:change=move |ev| {
-                        let choice = if event_target_value(&ev) == "camera" {
-                            ProfileChoice::Camera
-                        } else {
-                            ProfileChoice::Safelight
+                        let v = event_target_value(&ev);
+                        let (choice, look) = match v.as_str() {
+                            "safelight" => (ProfileChoice::Safelight, None),
+                            "camera" => (ProfileChoice::Camera, None),
+                            _ => (
+                                ProfileChoice::Camera,
+                                v.strip_prefix("look:").map(safelight_pipeline::look::LookRef::named),
+                            ),
                         };
                         last_label.set("Profile".into());
-                        settings.update(|s| s.profile = choice);
+                        settings.update(|s| {
+                            s.profile = choice;
+                            s.look = look;
+                        });
                     }>
                         <option value="safelight"
                             selected=move || settings.with(|s| s.profile == ProfileChoice::Safelight)>
@@ -1004,10 +1011,37 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         </option>
                         <option value="camera"
                             disabled=move || info.with(|i| i.as_ref().is_none_or(|d| d.profile_name.is_none()))
-                            selected=move || settings.with(|s| s.profile == ProfileChoice::Camera)>
+                            selected=move || settings.with(|s| s.profile == ProfileChoice::Camera && s.look.is_none())>
                             {move || info.with(|i| i.as_ref().and_then(|d| d.profile_name.clone()))
                                 .unwrap_or_else(|| "Camera (none)".to_owned())}
                         </option>
+                        // Looks on the camera profile (Adobe Color...), as installed; an
+                        // edit's look that isn't is listed too.
+                        {move || {
+                            let mut looks = info.with(|i| i.as_ref().map(|d| d.looks.clone()).unwrap_or_default());
+                            let current = settings.with(|s| s.look.as_ref().map(|l| l.name.clone()));
+                            let missing = current.clone().filter(|c| !looks.iter().any(|(_, n)| n == c));
+                            if let Some(m) = &missing {
+                                looks.push(("Not installed".to_owned(), m.clone()));
+                            }
+                            // Grouped as Adobe files them (Adobe Raw, B&W, Modern...).
+                            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+                            for (g, n) in looks {
+                                match groups.iter_mut().find(|(k, _)| *k == g) {
+                                    Some((_, v)) => v.push(n),
+                                    None => groups.push((g, vec![n])),
+                                }
+                            }
+                            groups.into_iter().map(|(g, names)| {
+                                let absent = g == "Not installed" && missing.is_some();
+                                let options = names.into_iter().map(|n| {
+                                    let selected = settings.with(|s| s.profile == ProfileChoice::Camera)
+                                        && current.as_deref() == Some(n.as_str());
+                                    view! { <option value=format!("look:{n}") selected=selected disabled=absent>{n.clone()}</option> }
+                                }).collect_view();
+                                view! { <optgroup label=g>{options}</optgroup> }
+                            }).collect_view()
+                        }}
                     </select>
                 </div>
                 <h3>"White balance"

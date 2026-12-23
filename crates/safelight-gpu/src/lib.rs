@@ -28,7 +28,7 @@ use safelight_pipeline::masks::MaskFrame;
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 79 * 16;
+const UNIFORM_LEN: usize = 80 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
@@ -38,7 +38,7 @@ pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (79 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (80 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -90,6 +90,7 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
     };
     v.extend_from_slice(&dims(profile.and_then(|p| p.hue_sat.as_deref())));
     v.extend_from_slice(&dims(profile.and_then(|p| p.look.as_deref())));
+    v.extend_from_slice(&dims(profile.and_then(|p| p.preset_look.as_deref())));
     v.extend_from_slice(&[
         if profile.is_some() { 1.0 } else { 0.0 },
         if plan.hsl.is_some() { 1.0 } else { 0.0 },
@@ -244,6 +245,8 @@ pub struct Renderer {
     detail_on: std::cell::Cell<bool>,
     hue_sat_table: wgpu::Texture,
     look_table: wgpu::Texture,
+    /// A profile look's table (Adobe Color...), after the profile's.
+    preset_look_table: wgpu::Texture,
     /// Brush masks' alpha maps (one layer per mask slot), and the strokes each layer
     /// was last painted from.
     alphas: wgpu::Texture,
@@ -307,6 +310,7 @@ impl Renderer {
                 texture_entry(4),
                 texture_entry(5),
                 texture_entry(6),
+                texture_entry(8),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
                     visibility: stages,
@@ -505,6 +509,7 @@ impl Renderer {
             painted: std::cell::RefCell::new(vec![None; safelight_pipeline::masks::MAX_MASKS]),
             hue_sat_table: table("hue/sat table"),
             look_table: table("look table"),
+            preset_look_table: table("profile look table"),
             format: target_format,
             detail_pipeline,
             detail_layout,
@@ -634,6 +639,10 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(&view(&self.look_table)),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&view(&self.preset_look_table)),
+                },
+                wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.alphas.create_view(
                         &wgpu::TextureViewDescriptor {
@@ -739,6 +748,7 @@ impl Renderer {
             for (table, texture) in [
                 (&p.hue_sat, &self.hue_sat_table),
                 (&p.look, &self.look_table),
+                (&p.preset_look, &self.preset_look_table),
             ] {
                 if let Some(t) = table.as_deref().filter(|t| table_fits(t)) {
                     write_2d(

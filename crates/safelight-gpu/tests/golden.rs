@@ -275,6 +275,14 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             },
         ),
         (
+            "camera profile with a look",
+            DevelopSettings {
+                profile: safelight_pipeline::ProfileChoice::Camera,
+                look: Some(synthetic_look()),
+                ..d()
+            },
+        ),
+        (
             "camera profile, tungsten, local",
             DevelopSettings {
                 profile: safelight_pipeline::ProfileChoice::Camera,
@@ -626,6 +634,38 @@ fn raw_color() -> CameraColor {
     }
 }
 
+/// A made-up look (like Adobe Color): a 3D table, a curve, a clarity offset.
+fn synthetic_look() -> safelight_pipeline::look::LookRef {
+    let mut r = safelight_pipeline::look::LookRef::named("Synthetic look");
+    r.data.0 = Some(std::sync::Arc::new(safelight_pipeline::look::Look {
+        name: r.name.clone(),
+        table: Some(safelight_pipeline::dcp::HsvTable {
+            hue_divisions: 36,
+            sat_divisions: 16,
+            val_divisions: 16,
+            data: (0..36 * 16 * 16)
+                .map(|i| {
+                    let t = i as f32 * 0.13;
+                    [
+                        6.0 * t.sin(),
+                        1.0 + 0.1 * t.cos(),
+                        1.0 + 0.05 * (t * 0.5).sin(),
+                    ]
+                })
+                .collect(),
+        }),
+        curves: safelight_pipeline::adjust::Curves {
+            master: vec![[0.0, 0.0], [0.15, 0.1], [0.5, 0.5], [0.9, 0.95], [1.0, 1.0]],
+            ..Default::default()
+        },
+        clarity: 10.0,
+        highlights: 0.0,
+        shadows: 0.0,
+        grayscale: false,
+    }));
+    r
+}
+
 /// A made-up profile with tables that do something everywhere (including a 3D look
 /// table, to cover value interpolation).
 fn synthetic_profile() -> safelight_pipeline::dcp::Profile {
@@ -654,6 +694,13 @@ fn synthetic_profile() -> safelight_pipeline::dcp::Profile {
         hue_sat1: Some(table(90, 30, 1, 0.37)),
         hue_sat2: Some(table(90, 30, 1, 0.21)),
         look: Some(table(36, 8, 16, 0.11)),
+        // Camera Raw's default curve is about this: lifted mid-tones.
+        tone_curve: (0..=16)
+            .map(|i| {
+                let x = i as f32 / 16.0;
+                [x, x.powf(0.8)]
+            })
+            .collect(),
     }
 }
 

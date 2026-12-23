@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 28;
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -303,6 +303,9 @@ pub struct DevelopInfo {
     pub full_height: u32,
     /// The camera profile available for this photo (`ProfileChoice::Camera`), if any.
     pub profile_name: Option<String>,
+    /// Profile looks installed for it as (group, name): Adobe Color... (empty without
+    /// a camera profile).
+    pub looks: Vec<(String, String)>,
     /// The installed lens profile (for lens corrections), if any.
     pub lens_profile: Option<String>,
 }

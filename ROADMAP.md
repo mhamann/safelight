@@ -401,7 +401,8 @@ color grading. These are candidates for Stage 6.
 - [x] `DevelopSettings.profile`: Safelight (default, unchanged) or Camera ("Adobe
       Standard" in the Profile menu, disabled when there's none). Camera color drops
       Safelight's extra base saturation; Safelight's tone curve applies to both (the
-      Adobe default curve isn't in the profile). Travels with the presence group.
+      Adobe default curve isn't in the profile). *(Since Slice U, the camera profile
+      gets Camera Raw's default curve instead.)* Travels with the presence group.
       Lightroom imports pick Camera, and report profiles other than Adobe Standard.
 - [x] GPU: tables as `rgba32float` textures (re-uploaded per plan since the hue/sat map
       depends on white balance), the same HSV math in WGSL. The browser fetches
@@ -1007,6 +1008,63 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       displayed photo. Your 3 teeth-whitening photos (portraits) import with a point
       that lands on the teeth Lightroom whitened.
 - Protocol v28.
+
+### Slice U: Adobe's profiles and Camera Raw's tone ✅
+
+Found while checking the last Lightroom gap. The 3 "other camera profiles" were
+TIFF/JPEG files on "Embedded" (their own colors), which needs nothing. The real gap was
+silent: 1,092 photos in the catalog use **Adobe Color**, Lightroom's default since 2018,
+and Safelight dropped it.
+
+- [x] **Camera Raw's default tone curve** (`pipeline::acr3`): the 1,025-point "ACR3"
+      curve from Adobe's DNG SDK (`dng_tone_curve_acr3_default`, DNG SDK license),
+      linear in and out.
+      - Camera Raw applies it with any profile that has no `ProfileToneCurve` of its
+        own; none of the 1,505 installed Adobe Standard DCPs nor the library's DNGs
+        has one. `Profile::tone_curve` reads the tag when there is one.
+      - With the camera profile it replaces Safelight's base contrast in the tone
+        LUT. The Contrast slider still works on top.
+- [x] **Profile looks** (`pipeline::look`, `catalog::looks`): Adobe Raw's Adobe
+      Color, Portrait, Landscape, Neutral, Vivid and Monochrome, plus the B&W and
+      Modern profiles built the same way.
+      - Each is Adobe Standard plus a look table (36 × 16 × 16, in Camera Raw's
+        base-85 + zlib "big table" text), a tone curve and hidden offsets (Clarity,
+        Highlights/Shadows, black and white).
+      - Read from Adobe's installed XMPs (or `SAFELIGHT_LOOK_DIR`); Safelight
+        doesn't ship them.
+      - Creative profiles with 3D RGB tables and the Adaptive (AI) profiles aren't
+        supported and aren't offered.
+      - `DevelopSettings.look: Option<LookRef>` (by name). The look is attached
+        before rendering, like detections. It travels with the presence group.
+      - The look's table runs after the profile's own look table, on the GPU too (a
+        second table slot, uniforms 80 vec4). Its curve goes in before the edit's
+        curves; its offsets are added to the sliders.
+- [x] **Server/browser:** `/look/{name}` (postcard) and `DevelopInfo.looks`
+      (group, name). The Profile menu lists them grouped as Adobe files them.
+      `/profile/{id}` is versioned by protocol.
+- [x] **Lightroom:** `Look.Name` imports when it's a look-table profile on Adobe
+      Standard; "Embedded" profiles no longer count as a gap.
+      - Real catalog: 783 photos import edits (was 237: 546 had Adobe Color as their
+        only edit). **Nothing in the catalog is reported as not carried over.**
+- [x] **Against Lightroom's own renders** (the previews it embeds in DNGs it
+      updated; `look_check` example; 24 photos spread over the library):
+
+      | Rendering | Mean ΔE | Lightness |
+      |---|---|---|
+      | Safelight profile (before) | 11.31 | darker |
+      | Adobe Standard + ACR3 curve | 7.45 | +3.6 |
+      | + Adobe Color | **6.85** | +2.8 |
+
+      - Photos without tone edits land at ΔE 3.3–5 (L +1 to +2).
+      - Three outliers (ΔE 15–19, L +10 to +13) all have Exposure/Shadows edits.
+        Either Lightroom's slider response differs from Safelight's, or those
+        DNGs' previews are older than the edit; unresolved.
+- [x] Golden tests: a synthetic look on the synthetic profile; all 11 sample raws
+      within 1 level for every camera-profile case. Headless Chrome: each look
+      renders distinctly on the GPU (Monochrome exactly neutral).
+- Protocol v29.
+- Not yet: the Amount slider of creative looks, 3D RGB tables (Artistic, Vintage),
+  Adaptive profiles, calibrating Exposure/Shadows against Lightroom.
 
 ## Later
 
