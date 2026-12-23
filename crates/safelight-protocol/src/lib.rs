@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -199,6 +199,15 @@ pub enum Request {
     IncludeFolder {
         path: String,
     },
+    /// This account's signed-in devices. Answered with `Sessions`.
+    Sessions,
+    /// Sign one of this account's devices out (`key` from `Sessions`). Answered with
+    /// `Changed`.
+    SignOutSession {
+        key: String,
+    },
+    /// Sign this account out everywhere but here. Answered with `Changed`.
+    SignOutOthers,
     /// The faces found in a photo, for picking one person's People masks (detects
     /// people if not done yet: a few seconds). Answered with `Faces`.
     Faces {
@@ -227,7 +236,10 @@ pub enum Response {
     Welcome {
         server_version: String,
         protocol: u32,
+        /// This account can change things (`false`: view-only).
+        can_edit: bool,
     },
+    Sessions(Vec<DeviceSession>),
     Grid {
         items: Vec<GridItem>,
     },
@@ -462,6 +474,39 @@ pub struct Sidebar {
     pub keywords: Vec<KeywordInfo>,
     /// Folders left out of the library.
     pub excluded: Vec<String>,
+}
+
+/// One signed-in device of an account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSession {
+    /// Names it in `SignOutSession`.
+    pub key: String,
+    pub user_agent: Option<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    /// The device asking.
+    pub current: bool,
+}
+
+impl Request {
+    /// Whether a view-only account may make this request: looking, and managing its
+    /// own sign-ins.
+    pub fn allowed_to_viewers(&self) -> bool {
+        matches!(
+            self,
+            Request::Hello { .. }
+                | Request::Grid { .. }
+                | Request::Photo { .. }
+                | Request::Sidebar
+                | Request::GetDevelop { .. }
+                | Request::GetHistory { .. }
+                | Request::Presets
+                | Request::Sessions
+                | Request::SignOutSession { .. }
+                | Request::SignOutOthers
+        )
+    }
 }
 
 /// Pushed to every connected client.

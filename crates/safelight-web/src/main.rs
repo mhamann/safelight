@@ -192,6 +192,7 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
         app.drawer.set(None);
     });
 
+    let devices_open = RwSignal::new(false);
     // Search applies after a short pause in typing.
     let search_text = RwSignal::new(String::new());
     let search_ticket = RwSignal::new(0u32);
@@ -295,6 +296,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     {move || match app.view.get() {
                         View::Grid => view! { <Grid app=app /> }.into_any(),
                         View::Loupe => view! { <Loupe app=app /> }.into_any(),
+                        View::Develop if !api::can_edit().get() => view! {
+                            <div class="empty">"This account can view the library but not edit it."</div>
+                        }.into_any(),
                         View::Develop if app.focused_item().is_some_and(|i| i.duration.is_some()) => view! {
                             <div class="empty">"Videos play in the loupe (E); Safelight doesn't edit them."</div>
                         }.into_any(),
@@ -319,6 +323,11 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                         }}
                     </span>
                     <span class="spacer"></span>
+                    <Show when=move || !api::can_edit().get()>
+                        <span class="view-only" title="This account can look at the library but not change it">"View only"</span>
+                    </Show>
+                    <button class="signout" title="Where this account is signed in"
+                        on:click=move |_| devices_open.set(true)>"Devices"</button>
                     <button class="signout" title="Sign out" on:click=sign_out>
                         {username.clone()} " · Sign out"
                     </button>
@@ -327,6 +336,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
             </main>
             <Show when=move || app.view.get() != View::Develop>
                 <Inspector app=app />
+            </Show>
+            <Show when=move || devices_open.get()>
+                <panels::DevicesDialog open=devices_open />
             </Show>
             <Show when=move || app.import_open.get()>
                 <import_dialog::ImportDialog app=app />

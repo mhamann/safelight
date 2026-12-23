@@ -12,6 +12,8 @@ pub struct UserInfo {
     /// Unix seconds.
     pub created_at: i64,
     pub active_sessions: u64,
+    /// View-only.
+    pub viewer: bool,
 }
 
 /// A valid (unexpired) session.
@@ -21,6 +23,18 @@ pub struct SessionInfo {
     pub username: String,
     /// Unix seconds.
     pub expires_at: i64,
+    /// The account can look but not change anything.
+    pub viewer: bool,
+}
+
+/// One signed-in device of an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub token_hash: [u8; 32],
+    pub user_agent: Option<String>,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub last_seen_at: i64,
 }
 
 /// What login needs to check a password.
@@ -94,7 +108,8 @@ impl Catalog {
         let now = now_secs();
         let mut stmt = self.conn.prepare(
             "SELECT u.id, u.username, u.created_at,
-                    (SELECT count(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?1)
+                    (SELECT count(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?1),
+                    u.role = 'viewer'
              FROM users u ORDER BY u.username",
         )?;
         let rows = stmt.query_map([now], |r| {
@@ -103,6 +118,7 @@ impl Catalog {
                 username: r.get(1)?,
                 created_at: r.get(2)?,
                 active_sessions: r.get(3)?,
+                viewer: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -152,10 +168,10 @@ impl Catalog {
         Ok(self
             .conn
             .query_row(
-                "SELECT s.user_id, u.username, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id
+                "SELECT s.user_id, u.username, s.expires_at, u.role = 'viewer' FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1 AND s.expires_at > ?2",
                 params![&token_hash[..], now_secs()],
-                |r| Ok(SessionInfo { user_id: r.get(0)?, username: r.get(1)?, expires_at: r.get(2)? }),
+                |r| Ok(SessionInfo { user_id: r.get(0)?, username: r.get(1)?, expires_at: r.get(2)?, viewer: r.get(3)? }),
             )
             .optional()?)
     }
@@ -175,6 +191,40 @@ impl Catalog {
             [&token_hash[..]],
         )?;
         Ok(())
+    }
+
+    /// Make an account view-only, or able to edit again. False if no such user.
+    pub fn set_viewer(&mut self, username: &str, viewer: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE users SET role = ?2 WHERE username = ?1",
+            params![username, if viewer { "viewer" } else { "editor" }],
+        )? > 0)
+    }
+
+    /// An account's signed-in devices (unexpired), most recently seen first.
+    pub fn sessions_of(&self, user_id: i64) -> Result<Vec<SessionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT token_hash, user_agent, created_at, last_seen_at FROM sessions
+             WHERE user_id = ?1 AND expires_at > ?2 ORDER BY last_seen_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id, now_secs()], |r| {
+            let hash: Vec<u8> = r.get(0)?;
+            Ok(SessionRecord {
+                token_hash: hash.try_into().unwrap_or([0; 32]),
+                user_agent: r.get(1)?,
+                created_at: r.get(2)?,
+                last_seen_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sign an account out everywhere except `keep`. Returns how many went.
+    pub fn delete_other_sessions(&mut self, user_id: i64, keep: &[u8; 32]) -> Result<u64> {
+        Ok(self.conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+            params![user_id, &keep[..]],
+        )? as u64)
     }
 
     pub fn purge_expired_sessions(&mut self) -> Result<u64> {

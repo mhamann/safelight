@@ -645,3 +645,106 @@ pub fn WorkStatus(app: App) -> impl IntoView {
         })
     }
 }
+
+/// A browser and system, briefly, from a user agent.
+fn describe_agent(agent: Option<&str>) -> String {
+    let Some(a) = agent else {
+        return "Unknown device".into();
+    };
+    if a == "Safelight desktop" {
+        return a.into();
+    }
+    let browser = ["Edg/", "Firefox/", "Chrome/", "Safari/"]
+        .iter()
+        .find(|b| a.contains(**b))
+        .map(|b| match *b {
+            "Edg/" => "Edge",
+            "Firefox/" => "Firefox",
+            "Chrome/" => "Chrome",
+            _ => "Safari",
+        })
+        .unwrap_or("Browser");
+    let system = if a.contains("iPhone") {
+        "iPhone"
+    } else if a.contains("iPad") {
+        "iPad"
+    } else if a.contains("Android") {
+        "Android"
+    } else if a.contains("Mac OS") {
+        "Mac"
+    } else if a.contains("Windows") {
+        "Windows"
+    } else if a.contains("Linux") {
+        "Linux"
+    } else {
+        "device"
+    };
+    format!("{browser} on {system}")
+}
+
+fn ago(unix: i64) -> String {
+    let now = (js_sys::Date::now() / 1000.0) as i64;
+    let s = (now - unix).max(0);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86400 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86400),
+    }
+}
+
+/// Where this account is signed in, with sign-out buttons.
+#[component]
+pub fn DevicesDialog(open: RwSignal<bool>) -> impl IntoView {
+    let list = RwSignal::new(None::<Vec<safelight_protocol::DeviceSession>>);
+    let load = move || {
+        leptos::task::spawn_local(async move {
+            if let Ok(safelight_protocol::Response::Sessions(s)) =
+                api::request(Request::Sessions).await
+            {
+                let _ = list.try_set(Some(s));
+            }
+        });
+    };
+    load();
+    let sign_out = move |req: Request| {
+        leptos::task::spawn_local(async move {
+            let _ = api::request(req).await;
+            load();
+        });
+    };
+    view! {
+        <div class="modal-backdrop" on:click=move |_| open.set(false)>
+            <div class="modal devices" on:click=|ev| ev.stop_propagation()>
+                <header>
+                    <h2>"Signed in on"</h2>
+                    <button class="close" on:click=move |_| open.set(false)>"✕"</button>
+                </header>
+                <ul class="device-list">
+                    {move || list.get().map(|l| l.into_iter().map(|d| {
+                        let key = d.key.clone();
+                        view! {
+                            <li>
+                                <span class="device-name">{describe_agent(d.user_agent.as_deref())}</span>
+                                <span class="when">{if d.current { "this device".to_owned() } else { ago(d.last_seen_at) }}</span>
+                                <Show when=move || !d.current>
+                                    {
+                                        let key = key.clone();
+                                        view! {
+                                            <button class="export-btn" on:click=move |_| sign_out(Request::SignOutSession { key: key.clone() })>"Sign out"</button>
+                                        }
+                                    }
+                                </Show>
+                            </li>
+                        }
+                    }).collect_view())}
+                </ul>
+                <footer>
+                    <button class="primary"
+                        disabled=move || list.with(|l| l.as_ref().is_none_or(|l| l.len() < 2))
+                        on:click=move |_| sign_out(Request::SignOutOthers)>"Sign out all other devices"</button>
+                </footer>
+            </div>
+        </div>
+    }
+}

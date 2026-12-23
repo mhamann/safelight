@@ -169,6 +169,8 @@ pub struct AuthUser {
     pub user_id: i64,
     pub username: String,
     pub token_hash: [u8; 32],
+    /// View-only account.
+    pub viewer: bool,
 }
 
 struct Cached {
@@ -223,6 +225,11 @@ impl Auth {
             .zip(expected)
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
+    }
+
+    /// Drop a signed-out session from the cache at once.
+    pub(crate) fn forget(&self, token_hash: &[u8; 32]) {
+        self.revoke(token_hash);
     }
 
     fn revoke(&self, token_hash: &[u8; 32]) {
@@ -304,6 +311,7 @@ impl AppState {
             user_id: session.user_id,
             username: session.username,
             token_hash,
+            viewer: session.viewer,
         };
         self.auth
             .cache

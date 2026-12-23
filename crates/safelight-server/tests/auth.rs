@@ -375,3 +375,63 @@ async fn built_in_web_app_is_served() {
         Some("no-cache")
     );
 }
+
+/// A view-only account looks but can't change anything; an account sees its devices
+/// and can sign the others out.
+#[tokio::test(flavor = "multi_thread")]
+async fn viewers_and_devices() {
+    let (_tmp, catalog) = fresh_catalog();
+    add_user(&catalog, "matt", "correct horse battery");
+    add_user(&catalog, "guest", "correct horse battery");
+    assert!(
+        safelight_catalog::Catalog::open(&catalog)
+            .unwrap()
+            .set_viewer("guest", true)
+            .unwrap()
+    );
+    let addr = start(&catalog).await;
+
+    let guest = login(addr, "guest", "correct horse battery").await;
+    let mut ws = connect(addr, &guest).await;
+    send(
+        &mut ws,
+        1,
+        Request::Grid {
+            filter: Default::default(),
+        },
+    )
+    .await;
+    let Response::Grid { items } = response(&mut ws, 1).await else {
+        panic!("a grid")
+    };
+    send(
+        &mut ws,
+        2,
+        Request::SetRating {
+            ids: vec![items[0].id],
+            rating: 5,
+        },
+    )
+    .await;
+    let refused = loop {
+        if let ServerMessage::Response { id: 2, body } = next(&mut ws).await {
+            break body;
+        }
+    };
+    assert!(refused.unwrap_err().contains("view"));
+
+    // Two devices for matt; from one, the other is signed out.
+    let laptop = login(addr, "matt", "correct horse battery").await;
+    let phone = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &laptop).await;
+    send(&mut ws, 3, Request::Sessions).await;
+    let Response::Sessions(list) = response(&mut ws, 3).await else {
+        panic!("sessions")
+    };
+    assert_eq!(list.len(), 2);
+    assert_eq!(list.iter().filter(|d| d.current).count(), 1);
+    send(&mut ws, 4, Request::SignOutOthers).await;
+    assert_eq!(response(&mut ws, 4).await, Response::Changed { count: 1 });
+    assert_eq!(try_connect(addr, Some(&phone), None).await.err(), Some(401));
+    assert!(try_connect(addr, Some(&laptop), None).await.is_ok());
+}

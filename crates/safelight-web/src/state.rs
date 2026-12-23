@@ -314,7 +314,15 @@ impl App {
         });
     }
 
+    /// Whether this account can change things (view-only accounts can't).
+    pub fn editable(&self) -> bool {
+        api::can_edit().get_untracked()
+    }
+
     pub fn set_rating(&self, rating: u8) {
+        if !self.editable() {
+            return;
+        }
         let ids = self.targets();
         if ids.is_empty() {
             return;
@@ -324,6 +332,9 @@ impl App {
     }
 
     pub fn set_flag(&self, flag: Flag) {
+        if !self.editable() {
+            return;
+        }
         let ids = self.targets();
         if ids.is_empty() {
             return;
@@ -334,6 +345,9 @@ impl App {
 
     /// Lightroom behavior: applying the label every target already has clears it.
     pub fn toggle_label(&self, label: ColorLabel) {
+        if !self.editable() {
+            return;
+        }
         let ids = self.targets();
         if ids.is_empty() {
             return;

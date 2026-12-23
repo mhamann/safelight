@@ -80,7 +80,7 @@ Remaining for Stage 2:
       checks on login/logout/setup and the WebSocket; first account creatable only from
       the server's own machine (not via a proxy) or with `safelight user add`; logout
       and password changes revoke open WebSockets; `Secure` cookies behind HTTPS proxies.
-- [ ] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor).
+- [x] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor). *(Stage 7 Slice AK.)*
 - [x] Embed the built web app in the server binary (single-file deploy). *(Stage 7 Slice AD.)*
 - [x] Filmstrip (Stage 4, Slice D). Compare/survey views (side-by-side culling) build on it.
 - [ ] Page grid results for very large libraries (>100k) instead of one response.
@@ -1406,6 +1406,24 @@ Lightroom edits that use them carry over):
       writing keeps develop settings, removes a cleared label, escapes text, is
       idempotent, and works from nothing; scanning takes a sidecar in, and writing
       after a change updates it.
+
+### Slice AK: devices and view-only accounts ✅
+
+- [x] **Devices:** "Devices" in the status bar lists where this account is signed in
+      (browser and system from the user agent, last seen, "this device"), with Sign
+      out per device and "Sign out all other devices". Sessions are named by the
+      first 8 bytes of their hash, never their secret; signed-out ones leave the
+      server's cache at once, so their connections end on the next request.
+- [x] **View-only accounts** (`users.role`, migration 10): `safelight user add NAME
+      --viewer`, `safelight user role NAME viewer|editor`; `user ls` shows roles.
+      The server refuses anything but looking (grid, photo, sidebar, develop
+      settings, history, presets) and managing one's own devices
+      (`Request::allowed_to_viewers`); photos, previews, renders and downloads
+      still work. The web app learns it from the handshake (`Welcome.can_edit`),
+      shows "View only", ignores rating/flag/label keys and doesn't open Develop.
+- [x] Test: a viewer can list photos but rating is refused; an account with two
+      devices lists both, signs the other out, and that one can no longer connect.
+- Protocol 35.
 
 ## Findings log
 

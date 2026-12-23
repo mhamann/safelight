@@ -55,6 +55,17 @@ thread_local! {
     });
 }
 
+thread_local! {
+    /// Whether this account may change things (from the handshake; view-only
+    /// accounts may not).
+    static CAN_EDIT: leptos::prelude::ArcRwSignal<bool> = leptos::prelude::ArcRwSignal::new(true);
+}
+
+/// Track this to know whether the signed-in account can edit.
+pub fn can_edit() -> leptos::prelude::ArcRwSignal<bool> {
+    CAN_EDIT.with(Clone::clone)
+}
+
 /// Install listeners and open the connection.
 pub fn start(on_event: impl Fn(Event) + 'static, on_status: impl Fn(Status) + 'static) {
     CONN.with(|c| {
@@ -168,6 +179,13 @@ fn connect() {
                 body: Err(e),
             }) => {
                 leptos::logging::error!("server rejected handshake: {e}");
+            }
+            Ok(ServerMessage::Response {
+                id: 0,
+                body: Ok(safelight_protocol::Response::Welcome { can_edit, .. }),
+            }) => {
+                use leptos::prelude::Set;
+                CAN_EDIT.with(|c| c.set(can_edit));
             }
             Ok(ServerMessage::Response { id, body }) => {
                 let tx = CONN.with(|c| c.borrow_mut().pending.remove(&id));

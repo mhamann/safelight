@@ -292,7 +292,12 @@ enum UserCmd {
         /// Read the password from the first line of stdin instead of prompting.
         #[arg(long)]
         password_stdin: bool,
+        /// The account can look at the library but not change anything.
+        #[arg(long)]
+        viewer: bool,
     },
+    /// Make an account view-only (`viewer`) or able to edit (`editor`).
+    Role { username: String, role: String },
     /// List accounts and their active sessions.
     Ls,
     /// Delete an account and sign it out everywhere.
@@ -1215,6 +1220,7 @@ fn run(cli: Cli) -> Result<()> {
             UserCmd::Add {
                 username,
                 password_stdin,
+                viewer,
             } => {
                 safelight_catalog::auth::validate_username(&username)?;
                 if cat.credentials(&username)?.is_some() {
@@ -1222,7 +1228,27 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 let hash = new_password_hash(password_stdin)?;
                 cat.create_user(&username, &hash)?;
-                println!("created {username}");
+                if viewer {
+                    cat.set_viewer(&username, true)?;
+                }
+                println!(
+                    "created {username}{}",
+                    if viewer { " (view only)" } else { "" }
+                );
+            }
+            UserCmd::Role { username, role } => {
+                let viewer = match role.as_str() {
+                    "viewer" => true,
+                    "editor" => false,
+                    other => bail!("role is `viewer` or `editor`, not {other:?}"),
+                };
+                if !cat.set_viewer(&username, viewer)? {
+                    bail!("no user {username:?}");
+                }
+                println!(
+                    "{username} is now a{} {role}",
+                    if viewer { "" } else { "n" }
+                );
             }
             UserCmd::Ls => {
                 let users = cat.users()?;
@@ -1234,8 +1260,10 @@ fn run(cli: Cli) -> Result<()> {
                         .map(|t| t.format("%Y-%m-%d").to_string())
                         .unwrap_or_default();
                     println!(
-                        "{:<24} created {created}  {} active session(s)",
-                        u.username, u.active_sessions
+                        "{:<24} {:<7} created {created}  {} active session(s)",
+                        u.username,
+                        if u.viewer { "viewer" } else { "editor" },
+                        u.active_sessions
                     );
                 }
             }

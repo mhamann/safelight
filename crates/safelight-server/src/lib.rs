@@ -471,8 +471,63 @@ impl AppState {
     }
 }
 
-async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, String> {
+async fn handle(
+    state: &Arc<AppState>,
+    user: &AuthUser,
+    request: Request,
+) -> Result<Response, String> {
+    if user.viewer && !request.allowed_to_viewers() {
+        return Err("This account can view the library but not change it.".into());
+    }
     match request {
+        Request::Sessions => {
+            let (id, current) = (user.user_id, user.token_hash);
+            state.read(move |c| c.sessions_of(id)).await.map(|list| {
+                Response::Sessions(
+                    list.into_iter()
+                        .map(|s| safelight_protocol::DeviceSession {
+                            key: session_key(&s.token_hash),
+                            user_agent: s.user_agent,
+                            created_at: s.created_at,
+                            last_seen_at: s.last_seen_at,
+                            current: s.token_hash == current,
+                        })
+                        .collect(),
+                )
+            })
+        }
+        Request::SignOutSession { key } => {
+            let id = user.user_id;
+            let gone = state
+                .read(move |c| c.sessions_of(id))
+                .await?
+                .into_iter()
+                .find(|s| session_key(&s.token_hash) == key)
+                .map(|s| s.token_hash);
+            let Some(hash) = gone else {
+                return Err("no such device".into());
+            };
+            state.write(move |c| c.delete_session(&hash)).await?;
+            state.auth.forget(&hash);
+            Ok(Response::Changed { count: 1 })
+        }
+        Request::SignOutOthers => {
+            let (id, keep) = (user.user_id, user.token_hash);
+            let others: Vec<[u8; 32]> = state
+                .read(move |c| c.sessions_of(id))
+                .await?
+                .into_iter()
+                .map(|s| s.token_hash)
+                .filter(|h| *h != keep)
+                .collect();
+            let count = state
+                .write(move |c| c.delete_other_sessions(id, &keep))
+                .await?;
+            for h in &others {
+                state.auth.forget(h);
+            }
+            Ok(Response::Changed { count })
+        }
         Request::Hello { protocol } => {
             if protocol != PROTOCOL_VERSION {
                 return Err(format!(
@@ -482,6 +537,7 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
             Ok(Response::Welcome {
                 server_version: env!("CARGO_PKG_VERSION").into(),
                 protocol: PROTOCOL_VERSION,
+                can_edit: !user.viewer,
             })
         }
         Request::Grid { filter } => state
@@ -814,9 +870,9 @@ async fn client_session(socket: WebSocket, state: Arc<AppState>, user: AuthUser)
                         break;
                     }
                     // Requests run concurrently; a slow query never blocks a rating change.
-                    let (state, out_tx) = (state.clone(), out_tx.clone());
+                    let (state, out_tx, user) = (state.clone(), out_tx.clone(), user.clone());
                     tokio::spawn(async move {
-                        let body = handle(&state, request).await;
+                        let body = handle(&state, &user, request).await;
                         let _ = out_tx
                             .send(encode(&ServerMessage::Response { id, body }))
                             .await;
@@ -978,6 +1034,11 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
     // Proxies are already compressed (JPEG + zstd); gzipping 8 MB again only burns CPU.
     let predicate = DefaultPredicate::new().and(NotForContentType::const_new(proxy::CONTENT_TYPE));
     app.layer(CompressionLayer::new().compress_when(predicate))
+}
+
+/// A short public name for a session (never its secret): the start of its hash.
+fn session_key(hash: &[u8; 32]) -> String {
+    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl AppState {
