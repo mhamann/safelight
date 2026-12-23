@@ -561,16 +561,25 @@ impl Catalog {
             ids: ids.map(<[i64]>::to_vec),
             ..Default::default()
         };
-        let targets: Vec<(i64, PathBuf, MediaKind, safelight_pipeline::DevelopSettings)> = self
+        type Target = (
+            i64,
+            PathBuf,
+            MediaKind,
+            safelight_pipeline::DevelopSettings,
+            Option<crate::detect::DetectSource>,
+        );
+        let targets: Vec<Target> = self
             .query(&filter)?
             .into_iter()
             .map(|p| {
-                Ok((
-                    p.id,
-                    PathBuf::from(p.path),
-                    p.kind,
-                    self.develop_settings(p.id)?,
-                ))
+                let settings = self.develop_settings(p.id)?;
+                // Detected masks need their detections (made here if not cached).
+                let source = if settings.detections_needed().is_empty() {
+                    None
+                } else {
+                    self.detect_source(p.id).ok()
+                };
+                Ok((p.id, PathBuf::from(p.path), p.kind, settings, source))
             })
             .collect::<Result<_>>()?;
         let total = targets.len();
@@ -578,43 +587,55 @@ impl Catalog {
         let (sender, receiver) = crossbeam_channel::bounded(16);
         let previews_dir = self.previews_dir.clone();
         let conn = &mut self.conn;
-        let result: Result<()> =
-            std::thread::scope(|s| {
-                s.spawn(move || {
-                    targets.into_par_iter().for_each_with(
-                        sender,
-                        |tx, (id, path, kind, settings)| {
-                            let made = fs::read(&path).map_err(|e| format!("read: {e}")).and_then(
-                                |data| make_previews(&path, kind, Arc::new(data), opts, &settings),
-                            );
-                            let _ = tx.send((id, path, made));
-                        },
-                    );
-                });
-                let mut done = 0;
-                for (id, path, made) in receiver {
-                    done += 1;
-                    match made {
-                        Ok(m) if !m.previews.is_empty() => {
-                            write_previews(&previews_dir, id, &m.previews)?;
-                            bump_preview_rev(conn, id, &m.previews)?;
-                            conn.execute(
-                                "UPDATE photos SET preview_edge = ?2 WHERE id = ?1",
-                                params![id, m.preview_edge],
-                            )?;
-                            report.rebuilt += 1;
-                        }
-                        Ok(m) => report.failed.push((path, m.warnings.join("; "))),
-                        Err(e) if !path.exists() => {
-                            let _ = e;
-                            report.skipped_missing += 1;
-                        }
-                        Err(e) => report.failed.push((path, e)),
-                    }
-                    progress(done, total);
-                }
-                Ok(())
+        let result: Result<()> = std::thread::scope(|s| {
+            s.spawn(move || {
+                targets.into_par_iter().for_each_with(
+                    sender,
+                    |tx, (id, path, kind, mut settings, source)| {
+                        let made =
+                            fs::read(&path)
+                                .map_err(|e| format!("read: {e}"))
+                                .and_then(|data| {
+                                    let data = Arc::new(data);
+                                    if let Some(source) = &source {
+                                        for problem in crate::detect::attach(
+                                            source,
+                                            &mut settings,
+                                            Some(&data),
+                                        ) {
+                                            tracing::warn!("photo {id}: {problem}");
+                                        }
+                                    }
+                                    make_previews(&path, kind, data, opts, &settings)
+                                });
+                        let _ = tx.send((id, path, made));
+                    },
+                );
             });
+            let mut done = 0;
+            for (id, path, made) in receiver {
+                done += 1;
+                match made {
+                    Ok(m) if !m.previews.is_empty() => {
+                        write_previews(&previews_dir, id, &m.previews)?;
+                        bump_preview_rev(conn, id, &m.previews)?;
+                        conn.execute(
+                            "UPDATE photos SET preview_edge = ?2 WHERE id = ?1",
+                            params![id, m.preview_edge],
+                        )?;
+                        report.rebuilt += 1;
+                    }
+                    Ok(m) => report.failed.push((path, m.warnings.join("; "))),
+                    Err(e) if !path.exists() => {
+                        let _ = e;
+                        report.skipped_missing += 1;
+                    }
+                    Err(e) => report.failed.push((path, e)),
+                }
+                progress(done, total);
+            }
+            Ok(())
+        });
         result?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(report)

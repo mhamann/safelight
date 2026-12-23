@@ -450,7 +450,7 @@ color grading. These are candidates for Stage 6.
 ## Stage 6: Advanced
 
 Order: curves & color mixer → clarity/texture/dehaze → local masks (gradient, radial,
-brush) → AI subject/sky masks (ONNX) → HDR merge, panorama → AI denoise. The first
+brush) → AI subject/sky masks (ONNX) ✅ → HDR merge, panorama → AI denoise. The first
 two close the most common gaps in Lightroom edits (counted on the real catalog).
 
 ### Slice A: point curves & color mixer ✅
@@ -537,9 +537,54 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
 - [x] Develop: "+ Brush" starts painting (strokes thinned to ¼ radius), with
       Paint/Erase toggles, Alt to erase, size and feather, a cursor ring, and strokes
       shown as translucent red (erase dashed). Protocol v16.
-- Next in Stage 6: AI subject/sky masks (needs a model choice and an inference
-      runtime: e.g. U²-Net via pure-Rust `tract`), spot removal / heal, HDR/panorama,
-      AI denoise.
+
+### Slice F: subject & sky masks ✅
+
+- [x] `MaskShape::Detected { target, strokes }`: what a detector found, plus brush strokes
+      painted over it (add, or subtract with Erase/Alt). The detection is not part of
+      the edit. Renders attach it (`DevelopSettings::attach_detections`), and attaching
+      never makes settings compare as changed. Unattached, the mask covers only its
+      strokes.
+- [x] `safelight-segment`:
+      - **Subject**: U²-Netp (4.6 MB, ~0.5 s) or ISNet (179 MB, ~1.7 s, cleaner edges;
+        preferred when installed). Both Apache-2.0, run with pure-Rust `tract` on the
+        CPU. The model output is snapped to the photo's edges with a guided filter at
+        512 px.
+      - **Sky**: no model. It grows from the top edge through smooth, sky-colored pixels
+        with gradual color steps (so it passes sunset gradients and stops at horizons
+        and trees). Gaps between branches fill by color. Checks for area, top coverage
+        and relative brightness turn away most indoor walls.
+      - `safelight models [fetch u2netp|isnet]` downloads models with `curl`,
+        SHA-256-verified.
+- [x] `catalog::detect`: detections are made from the default develop at 512 px, in
+      display orientation, keyed by content hash, target, detector and lens
+      correction. They're cached as 8-bit maps under `previews/detect/` and the last 24
+      are kept in memory. Previews and exports attach them; an export fails rather than
+      silently dropping a mask.
+- [x] Server: `/render` attaches detections. `GET /detect/{id}/{subject|sky}` returns the
+      map (raw for the GPU, or `png=1` with the map as alpha for the overlay); 409 means
+      no model is installed.
+- [x] Browser: the GPU fetches detections once per photo, target and lens, and paints
+      them into the brush alpha layers (repainted only when the detection or strokes
+      change). Golden tests: within 1 level on all sample raws. Browser GPU vs server:
+      0.36 levels.
+- [x] Develop:
+      - "+ Subject" / "+ Sky" buttons.
+      - A status line: "Finding the subject…", "No sky found", or the server's error,
+        e.g. no model.
+      - "Show selection" tints what was found (CSS mask).
+      - Brush tools to refine the mask. Protocol v17.
+- [x] Lightroom: a correction with a single Select Subject / Select Sky mask imports, with
+      exposure, contrast, temperature, tint and saturation (local sliders are stored as
+      ±1, exposure as ±4 EV, scaled by the correction amount). Real catalog: 1 sky mask
+      carried over. Not carried over: people parts (6 Teeth masks), radial masks,
+      combined masks.
+- Limits:
+      - The sky heuristic can take pale walls or murals indoors. It is meant for photos
+        that have a sky.
+      - Detection works at 512 px, so fine hair edges are soft at 100%.
+- Next in Stage 6: Lightroom radial/gradient mask import, spot removal / heal,
+      HDR/panorama, AI denoise.
 
 
 ## Later

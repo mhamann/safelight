@@ -15,6 +15,7 @@ rpassword = "7.5.5"
 safelight-catalog = { version = "0.1.0", path = "../safelight-catalog" }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
 safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline" }
+safelight-segment = { version = "0.1.0", path = "../safelight-segment" }
 safelight-server = { version = "0.1.0", path = "../safelight-server" }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread"] }

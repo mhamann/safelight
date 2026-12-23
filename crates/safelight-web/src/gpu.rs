@@ -91,6 +91,27 @@ async fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
+/// Download a detection (`/detect/...`); errors carry the server's explanation.
+pub async fn fetch_detection(url: &str) -> Result<Vec<u8>, String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let response: web_sys::Response = JsFuture::from(window.fetch_with_str(url))
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .dyn_into()
+        .map_err(|_| "not a Response")?;
+    if !response.ok() {
+        let text = match response.text() {
+            Ok(p) => JsFuture::from(p).await.ok().and_then(|t| t.as_string()),
+            Err(_) => None,
+        };
+        return Err(text.unwrap_or_else(|| format!("HTTP {}", response.status())));
+    }
+    let buffer = JsFuture::from(response.array_buffer().map_err(|e| format!("{e:?}"))?)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+}
+
 /// Download a photo's proxy into the browser's HTTP cache without decoding it, so
 /// opening the photo later only revalidates it (and the server has built it by then).
 pub fn prefetch_proxy(id: PhotoId) {
@@ -157,7 +178,9 @@ pub async fn load_region_proxy(
     region: (f64, f64, f64, f64),
     lens: bool,
 ) -> Result<Decoded, String> {
-    load_url(id, safelight_protocol::region_proxy_url(id, region, lens)).await
+    let mut decoded = load_url(id, safelight_protocol::region_proxy_url(id, region, lens)).await?;
+    decoded.lens = lens;
+    Ok(decoded)
 }
 
 async fn load_url(id: PhotoId, url: String) -> Result<Decoded, String> {
@@ -521,9 +544,10 @@ impl CanvasRenderer {
 
     /// Render `settings` to the canvas.
     pub fn draw(&self, settings: &DevelopSettings) -> Result<(), String> {
-        let Some(Loaded { info, .. }) = &self.loaded else {
+        let Some(Loaded { info, id, lens, .. }) = &self.loaded else {
             return Err("nothing loaded".into());
         };
+        let settings = &crate::detect::attach(*id, *lens, settings);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,

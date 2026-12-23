@@ -6,7 +6,8 @@
 //! [`Framing`] the image uses, so it follows crops and straightening.
 
 use leptos::prelude::*;
-use safelight_pipeline::masks::{LocalAdjust, MAX_MASKS, Mask, MaskShape};
+use safelight_core::PhotoId;
+use safelight_pipeline::masks::{LocalAdjust, MAX_MASKS, Mask, MaskShape, Target};
 use safelight_pipeline::{Crop, DevelopSettings};
 
 use crate::crop_view::Framing;
@@ -31,6 +32,8 @@ pub struct MaskUi {
     pub brush_erase: RwSignal<bool>,
     /// Where the brush is (box pixels), for its outline.
     pub cursor: RwSignal<Option<(f64, f64)>>,
+    /// Tint what a selected detected mask found.
+    pub show_detection: RwSignal<bool>,
 }
 
 impl MaskUi {
@@ -42,6 +45,7 @@ impl MaskUi {
             brush_feather: RwSignal::new(0.5),
             brush_erase: RwSignal::new(false),
             cursor: RwSignal::new(None),
+            show_detection: RwSignal::new(true),
         }
     }
 
@@ -56,6 +60,14 @@ fn mask_name(m: &Mask, i: usize) -> String {
         MaskShape::Linear { .. } => "Linear",
         MaskShape::Radial { .. } => "Radial",
         MaskShape::Brush { .. } => "Brush",
+        MaskShape::Detected {
+            target: Target::Subject,
+            ..
+        } => "Subject",
+        MaskShape::Detected {
+            target: Target::Sky,
+            ..
+        } => "Sky",
     };
     format!("{} {}", kind, i + 1)
 }
@@ -132,11 +144,7 @@ pub fn MaskOverlay(
                 let mut index = 0;
                 last_label.set("Brush".into());
                 settings.update(|s| {
-                    if let Some(Mask {
-                        shape: MaskShape::Brush { strokes },
-                        ..
-                    }) = s.masks.get_mut(i)
-                    {
+                    if let Some(strokes) = s.masks.get_mut(i).and_then(|m| m.shape.strokes_mut()) {
                         strokes.push(stroke.clone());
                         index = strokes.len() - 1;
                     }
@@ -212,10 +220,7 @@ pub fn MaskOverlay(
             let (w, h) = photo.get_untracked();
             let long = w.max(h);
             settings.update(|s| {
-                if let Some(Mask {
-                    shape: MaskShape::Brush { strokes },
-                    ..
-                }) = s.masks.get_mut(i)
+                if let Some(strokes) = s.masks.get_mut(i).and_then(|m| m.shape.strokes_mut())
                     && let Some(stroke) = strokes.get_mut(k)
                 {
                     // Thin the points: a quarter radius apart is plenty.
@@ -261,8 +266,8 @@ pub fn MaskOverlay(
                     MaskShape::Radial { center, .. } => {
                         *center = [center[0] + du, center[1] + dv];
                     }
-                    // Brush masks move by painting.
-                    MaskShape::Brush { .. } => {}
+                    // Brush and detected masks change by painting.
+                    MaskShape::Brush { .. } | MaskShape::Detected { .. } => {}
                 }
             }
             (
@@ -309,7 +314,7 @@ pub fn MaskOverlay(
         let k = framing.get().k;
         let angle = crop.get().angle as f64;
         Some(match m.shape {
-            MaskShape::Brush { strokes } => {
+            MaskShape::Brush { strokes } | MaskShape::Detected { strokes, .. } => {
                 let long = w.max(h);
                 strokes
                     .into_iter()
@@ -419,15 +424,62 @@ pub fn MasksPanel(
     ui: MaskUi,
     settings: RwSignal<DevelopSettings>,
     last_label: RwSignal<String>,
+    photo: Signal<Option<PhotoId>>,
 ) -> impl IntoView {
     let count = move || settings.with(|s| s.masks.len());
-    let start = move |kind: Drawing| {
-        ui.drawing.set(Some(kind));
-        ui.selected.set(None);
-    };
     let selected_mask = move || {
         let i = ui.selected.get()?;
         settings.with(|s| s.masks.get(i).cloned()).map(|m| (i, m))
+    };
+    let add_detected = move |target: Target| {
+        last_label.set(match target {
+            Target::Subject => "Select subject".into(),
+            Target::Sky => "Select sky".into(),
+        });
+        let mut index = 0;
+        settings.update(|s| {
+            s.masks.push(Mask {
+                shape: MaskShape::detected(target),
+                invert: false,
+                adjust: LocalAdjust {
+                    exposure: if target == Target::Sky { -0.3 } else { 0.3 },
+                    ..Default::default()
+                },
+            });
+            index = s.masks.len() - 1;
+        });
+        ui.drawing.set(None);
+        ui.selected.set(Some(index));
+    };
+    // What the selected detected mask's detection is doing (it's fetched, and made on
+    // the server, on first use).
+    let detections = RwSignal::from(crate::detect::changed());
+    let detection_note = move || {
+        detections.track();
+        let (_, m) = selected_mask()?;
+        let MaskShape::Detected { target, .. } = m.shape else {
+            return None;
+        };
+        let lens = settings.with(|s| s.lens_correction);
+        Some(match crate::detect::status(photo.get()?, target, lens) {
+            crate::detect::Status::Loading => match target {
+                Target::Subject => "Finding the subject…".to_owned(),
+                Target::Sky => "Finding the sky…".to_owned(),
+            },
+            crate::detect::Status::Failed(e) => e,
+            crate::detect::Status::Ready(a) => {
+                let covered = a.data.iter().filter(|v| **v > 0.5).count();
+                if covered * 500 < a.data.len() {
+                    format!("No {} found. Paint to add to the mask.", target.name())
+                } else {
+                    "Paint to add to the mask; Alt (or Erase) to subtract.".to_owned()
+                }
+            }
+        })
+    };
+    let start = move |kind: Drawing| {
+        ui.drawing.set(Some(kind));
+        ui.selected.set(None);
     };
     let update = move |label: &str, f: &dyn Fn(&mut Mask)| {
         let Some(i) = ui.selected.get_untracked() else {
@@ -496,6 +548,12 @@ pub fn MasksPanel(
                         disabled=move || { count() >= MAX_MASKS }
                         class:on=move || ui.drawing.get() == Some(Drawing::Radial)
                         on:click=move |ev| { ev.prevent_default(); start(Drawing::Radial) }>"+ Radial"</button>
+                    <button class="mini" title="Select the photo's subject (people, animals, objects in focus)"
+                        disabled=move || { count() >= MAX_MASKS }
+                        on:click=move |ev| { ev.prevent_default(); add_detected(Target::Subject) }>"+ Subject"</button>
+                    <button class="mini" title="Select the sky"
+                        disabled=move || { count() >= MAX_MASKS }
+                        on:click=move |ev| { ev.prevent_default(); add_detected(Target::Sky) }>"+ Sky"</button>
                 </span>
             </summary>
             <Show when=move || ui.drawing.get().is_some()>
@@ -535,7 +593,15 @@ pub fn MasksPanel(
                         |m| match m.shape { MaskShape::Radial { angle, .. } => angle, _ => 0.0 },
                         |m, v| if let MaskShape::Radial { angle, .. } = &mut m.shape { *angle = v })}
                 </Show>
-                <Show when=move || matches!(selected_mask(), Some((_, Mask { shape: MaskShape::Brush { .. }, .. })))>
+                {move || detection_note().map(|t| view! { <p class="dev-hint">{t}</p> })}
+                <Show when=move || matches!(selected_mask(), Some((_, Mask { shape: MaskShape::Detected { .. }, .. })))>
+                    <label class="dev-check">
+                        <input type="checkbox" prop:checked=move || ui.show_detection.get()
+                            on:change=move |ev| ui.show_detection.set(event_target_checked(&ev)) />
+                        <span>"Show selection"</span>
+                    </label>
+                </Show>
+                <Show when=move || selected_mask().is_some_and(|(_, m)| m.shape.uses_alpha())>
                     <div class="brush-options">
                         <button class:on=move || ui.drawing.get() == Some(Drawing::Brush)
                             on:click=move |_| ui.drawing.update(|d| *d = if *d == Some(Drawing::Brush) { None } else { Some(Drawing::Brush) })>

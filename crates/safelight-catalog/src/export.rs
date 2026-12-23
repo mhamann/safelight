@@ -74,10 +74,18 @@ impl Catalog {
                 CatalogError::NotFound(format!("photo {id}: every copy is missing"))
             })?;
         let data = Arc::new(std::fs::read(&file.path)?);
-        let develop = match &opts.develop {
+        let mut develop = match &opts.develop {
             Some(d) => d.clone(),
             None => self.develop_settings(id)?,
         };
+        if !develop.detections_needed().is_empty() {
+            let source = self.detect_source(id)?;
+            let problems = crate::detect::attach(&source, &mut develop, Some(&data));
+            if !problems.is_empty() {
+                // An export must look like the edit: don't quietly drop a mask.
+                return Err(CatalogError::Invalid(problems.join("; ")));
+            }
+        }
         let kind = detail.summary.kind;
         let meta = &detail.metadata;
         let invalid = |e: String| CatalogError::Invalid(format!("{}: {e}", file.path));

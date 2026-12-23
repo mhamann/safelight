@@ -8,6 +8,7 @@ default-members = [
     "crates/safelight-decode",
     "crates/safelight-pipeline",
     "crates/safelight-gpu",
+    "crates/safelight-segment",
     "crates/safelight-catalog",
     "crates/safelight-server",
     "crates/safelight-cli",

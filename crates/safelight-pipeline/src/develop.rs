@@ -315,6 +315,35 @@ impl DevelopSettings {
     pub fn local_tone(&self) -> bool {
         self.process >= 2
     }
+
+    /// Which detections the masks use (each once), for [`Self::attach_detections`].
+    pub fn detections_needed(&self) -> Vec<crate::masks::Target> {
+        let mut out = Vec::new();
+        for m in &self.masks {
+            if let crate::masks::MaskShape::Detected { target, .. } = m.shape
+                && !out.contains(&target)
+            {
+                out.push(target);
+            }
+        }
+        out
+    }
+
+    /// Give detected masks their detections before rendering (`None`: nothing found,
+    /// or not available; the mask then covers only what's painted on it).
+    pub fn attach_detections(
+        &mut self,
+        mut find: impl FnMut(crate::masks::Target) -> Option<std::sync::Arc<crate::masks::Alpha>>,
+    ) {
+        for m in &mut self.masks {
+            if let crate::masks::MaskShape::Detected {
+                target, detection, ..
+            } = &mut m.shape
+            {
+                detection.0 = find(*target);
+            }
+        }
+    }
 }
 
 /// Groups of settings, for applying part of an edit (presets, sync): e.g. a look

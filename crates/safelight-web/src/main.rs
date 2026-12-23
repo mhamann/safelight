@@ -4,6 +4,7 @@ mod adjust_panels;
 mod api;
 mod auth;
 mod crop_view;
+mod detect;
 mod develop_panels;
 mod develop_view;
 mod filmstrip;

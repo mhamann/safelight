@@ -56,9 +56,14 @@ panel has a live histogram, presets, sync to the selection, snapshots and histor
 are cached next to the catalog (`catalog.proxies/`, 4 GB by default;
 `safelight serve --proxy-cache-mb N`).
 
-Lens corrections use Adobe's installed lens profiles. Pick Profile → Adobe Standard for Lightroom-like color (from the DNG or Adobe's installed profiles). Crop & straighten with `R`; Auto buttons set white balance and tone; Detail sharpens and reduces noise (judge it at 100%); Curve and Color mixer work like Lightroom's; Masks add linear and radial local adjustments. Highlights and Shadows act locally (process version 2): bright skies come down and
+Lens corrections use Adobe's installed lens profiles. Pick Profile → Adobe Standard for Lightroom-like color (from the DNG or Adobe's installed profiles). Crop & straighten with `R`; Auto buttons set white balance and tone; Detail sharpens and reduces noise (judge it at 100%); Curve and Color mixer work like Lightroom's; Masks add linear, radial, brush, subject and sky local adjustments. Highlights and Shadows act locally (process version 2): bright skies come down and
 shadows open up without flattening their detail. Edits made before this keep the
 older global curves until you click "Update to v2".
+
+Subject masks need a detection model, downloaded once with `safelight models fetch`
+(U²-Netp, 4.6 MB; `safelight models fetch isnet` gets ISNet, 179 MB, for cleaner edges).
+Models live in `models/` next to the default catalog, or in `SAFELIGHT_MODELS`. Sky masks
+need no model. Each photo's detection is made once (about 0.5 to 2 seconds) and cached.
 
 Loupe and Develop have a filmstrip of the current scope along the bottom: click to
 switch photos, ⌘-click to add photos to the selection (for Sync), wheel to scroll, `F6`
@@ -73,6 +78,7 @@ with ←/→ stays quick.
 | `safelight-decode` | Metadata + embedded previews from raw/DNG/JPEG/TIFF/PNG/WebP |
 | `safelight-pipeline` | Raw decode, color, the develop pipeline (CPU reference), local tone mapping, editing proxies |
 | `safelight-gpu` | The develop pipeline in WGSL (wgpu), golden-tested against the CPU |
+| `safelight-segment` | Subject detection (U²-Net family via pure-Rust tract) and sky detection |
 | `safelight-catalog` | SQLite catalog, scanner, search, keywords, collections, Lightroom import |
 | `safelight-protocol` | Wire types shared by server and browser (postcard over WebSocket) |
 | `safelight-server` | axum server: WebSocket API, preview HTTP, live sync, background scans |

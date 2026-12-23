@@ -139,8 +139,10 @@ pub fn ZoomView(
             let _ = w.request_animation_frame(cb.unchecked_ref());
         }
     };
+    let detections = crate::detect::changed();
     Effect::new(move |_| {
         render_settings.track();
+        detections.track();
         if tile.get().is_some() && use_gpu() {
             draw_tile();
         }

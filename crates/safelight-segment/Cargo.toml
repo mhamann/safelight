@@ -1,0 +1,19 @@
+[package]
+name = "safelight-segment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+directories = "6.0.0"
+safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline" }
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+tract-onnx = "0.23.12"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+
+[lints]
+workspace = true

@@ -348,6 +348,46 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                 ..d()
             },
         ),
+        ("detected mask + strokes", {
+            use safelight_pipeline::masks::{
+                Alpha, Attached, LocalAdjust, Mask, MaskShape, Stroke, Target,
+            };
+            // A soft blob standing in for a detected subject, 8-bit like the real
+            // ones, at a different size than the render's alpha maps.
+            let (w, h) = (300, 200);
+            let blob = Alpha {
+                width: w,
+                height: h,
+                data: (0..w * h)
+                    .map(|i| {
+                        let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                        let d = ((x - 0.4).powi(2) + (y - 0.5).powi(2)).sqrt();
+                        (((0.3 - d) * 8.0).clamp(0.0, 1.0) * 255.0).round() / 255.0
+                    })
+                    .collect(),
+            };
+            DevelopSettings {
+                masks: vec![Mask {
+                    shape: MaskShape::Detected {
+                        target: Target::Subject,
+                        strokes: vec![Stroke {
+                            points: vec![[0.7, 0.2], [0.9, 0.3]],
+                            radius: 0.05,
+                            feather: 0.5,
+                            erase: false,
+                        }],
+                        detection: Attached(Some(std::sync::Arc::new(blob))),
+                    },
+                    invert: true,
+                    adjust: LocalAdjust {
+                        exposure: -0.8,
+                        temperature: 25.0,
+                        ..Default::default()
+                    },
+                }],
+                ..d()
+            }
+        }),
         (
             "dehaze",
             DevelopSettings {

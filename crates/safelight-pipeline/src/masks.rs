@@ -1,4 +1,4 @@
-//! Local adjustments: linear-gradient and radial masks.
+//! Local adjustments: linear-gradient, radial, brush and detected (subject/sky) masks.
 //!
 //! A mask's geometry lives on the *displayed* photo (EXIF orientation applied,
 //! uncropped): points in fractions of its width/height, radii in fractions of its long
@@ -9,6 +9,8 @@
 //!
 //! Each mask carries its own adjustments, weighted by the mask (0–1) and summed over
 //! masks: exposure (EV), contrast, temperature, tint and saturation.
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,107 @@ pub enum MaskShape {
     },
     /// Painted: strokes rasterized into an alpha map (see [`Stroke`]).
     Brush { strokes: Vec<Stroke> },
+    /// What a detector found (the photo's subject, or its sky), refined by brush
+    /// strokes painted over it. The detection itself isn't stored: callers attach it
+    /// before rendering (see [`DevelopSettings::attach_detections`]); unattached it
+    /// counts as nothing detected.
+    ///
+    /// [`DevelopSettings::attach_detections`]: crate::DevelopSettings::attach_detections
+    Detected {
+        target: Target,
+        #[serde(default)]
+        strokes: Vec<Stroke>,
+        #[serde(skip)]
+        detection: Attached,
+    },
+}
+
+impl MaskShape {
+    /// A detected mask with nothing painted over it.
+    pub fn detected(target: Target) -> MaskShape {
+        MaskShape::Detected {
+            target,
+            strokes: Vec::new(),
+            detection: Attached::default(),
+        }
+    }
+
+    /// Brush strokes, for shapes that take them (brush and detected masks).
+    pub fn strokes(&self) -> Option<&Vec<Stroke>> {
+        match self {
+            MaskShape::Brush { strokes } | MaskShape::Detected { strokes, .. } => Some(strokes),
+            _ => None,
+        }
+    }
+
+    pub fn strokes_mut(&mut self) -> Option<&mut Vec<Stroke>> {
+        match self {
+            MaskShape::Brush { strokes } | MaskShape::Detected { strokes, .. } => Some(strokes),
+            _ => None,
+        }
+    }
+
+    /// Evaluated through an alpha map (rasterized per render) rather than a formula.
+    pub fn uses_alpha(&self) -> bool {
+        self.strokes().is_some()
+    }
+}
+
+impl MaskShape {
+    /// The alpha map this shape renders through, for a display of `size`.
+    pub fn alpha(&self, size: [f32; 2]) -> Option<Alpha> {
+        match self {
+            MaskShape::Brush { strokes } => Some(Alpha::paint(strokes, size)),
+            MaskShape::Detected {
+                strokes, detection, ..
+            } => Some(Alpha::paint_over(detection.0.as_deref(), strokes, size)),
+            _ => None,
+        }
+    }
+}
+
+/// What a detected mask selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Target {
+    Subject,
+    Sky,
+}
+
+impl Target {
+    pub const ALL: [Target; 2] = [Target::Subject, Target::Sky];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Subject => "subject",
+            Target::Sky => "sky",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Target> {
+        Target::ALL.into_iter().find(|t| t.name() == s)
+    }
+}
+
+/// A detection attached to a mask for rendering. Not part of the edit: it compares
+/// equal to any other, so attaching one never makes settings look changed.
+#[derive(Debug, Clone, Default)]
+pub struct Attached(pub Option<Arc<Alpha>>);
+
+impl PartialEq for Attached {
+    fn eq(&self, _: &Attached) -> bool {
+        true
+    }
+}
+
+impl Attached {
+    /// Whether both hold the same detection (by identity; `==` ignores it).
+    pub fn same(&self, other: &Attached) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 /// One brush stroke: a polyline on the displayed photo (fractions), its radius
@@ -58,13 +161,27 @@ pub struct Alpha {
 }
 
 impl Alpha {
+    /// The alpha map size for a display of `size` (long-edge units).
+    pub fn dims(size: [f32; 2]) -> (usize, usize) {
+        (
+            ((BRUSH_EDGE as f32 * size[0]).round() as usize).clamp(1, BRUSH_EDGE),
+            ((BRUSH_EDGE as f32 * size[1]).round() as usize).clamp(1, BRUSH_EDGE),
+        )
+    }
+
     /// Rasterize strokes for a display of `size` (long-edge units).
     pub fn paint(strokes: &[Stroke], size: [f32; 2]) -> Alpha {
-        let (w, h) = (
-            ((BRUSH_EDGE as f32 * size[0]).round() as usize).max(1),
-            ((BRUSH_EDGE as f32 * size[1]).round() as usize).max(1),
-        );
-        let mut data = vec![0.0f32; w * h];
+        Alpha::paint_over(None, strokes, size)
+    }
+
+    /// Rasterize strokes over `base` (a detection, resampled to this display's alpha
+    /// map size), or over nothing.
+    pub fn paint_over(base: Option<&Alpha>, strokes: &[Stroke], size: [f32; 2]) -> Alpha {
+        let (w, h) = Alpha::dims(size);
+        let mut data = match base {
+            Some(b) => b.resample(w, h).data,
+            None => vec![0.0f32; w * h],
+        };
         // Long-edge units → alpha pixels.
         let px = BRUSH_EDGE as f32;
         for s in strokes {
@@ -118,6 +235,62 @@ impl Alpha {
             height: h,
             data,
         }
+    }
+
+    /// Bilinear resample to `width × height` (pixel centers aligned).
+    pub fn resample(&self, width: usize, height: usize) -> Alpha {
+        if (width, height) == (self.width, self.height) {
+            return self.clone();
+        }
+        let (sx, sy) = (
+            self.width as f32 / width as f32,
+            self.height as f32 / height as f32,
+        );
+        let (w, h) = (self.width, self.height);
+        let mut data = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (h - 1) as f32);
+            let (y0, ty) = (fy as usize, fy.fract());
+            let y1 = (y0 + 1).min(h - 1);
+            for x in 0..width {
+                let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (w - 1) as f32);
+                let (x0, tx) = (fx as usize, fx.fract());
+                let x1 = (x0 + 1).min(w - 1);
+                let at = |x: usize, y: usize| self.data[y * w + x];
+                let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+                let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+                data.push(top + (bottom - top) * ty);
+            }
+        }
+        Alpha {
+            width,
+            height,
+            data,
+        }
+    }
+
+    /// 8-bit serialization: width and height (u32 LE), then one byte per pixel.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.data.len());
+        out.extend_from_slice(&(self.width as u32).to_le_bytes());
+        out.extend_from_slice(&(self.height as u32).to_le_bytes());
+        out.extend(
+            self.data
+                .iter()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+        );
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Alpha> {
+        let width = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+        let height = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        let px = bytes.get(8..)?;
+        (width > 0 && height > 0 && px.len() == width * height).then(|| Alpha {
+            width,
+            height,
+            data: px.iter().map(|v| *v as f32 / 255.0).collect(),
+        })
     }
 
     /// Bilinear lookup at display position `p` (long-edge units) on a display of
@@ -246,7 +419,9 @@ impl Mask {
     #[inline]
     pub fn weight_with(&self, p: [f32; 2], size: [f32; 2], alpha: Option<&Alpha>) -> f32 {
         let w = match &self.shape {
-            MaskShape::Brush { .. } => alpha.map_or(0.0, |a| a.sample(p, size)),
+            MaskShape::Brush { .. } | MaskShape::Detected { .. } => {
+                alpha.map_or(0.0, |a| a.sample(p, size))
+            }
             &MaskShape::Linear { start, end } => {
                 let (a, b) = (
                     [start[0] * size[0], start[1] * size[1]],
@@ -294,14 +469,12 @@ const WB_RANGE: f32 = 0.4;
 const CONTRAST_RANGE: f32 = 0.35;
 
 impl MaskPlan {
-    /// Brush masks rasterized for a display of `size` (`None` for other shapes).
+    /// Brush and detected masks rasterized for a display of `size` (`None` for
+    /// other shapes).
     pub fn paint(&self, size: [f32; 2]) -> Vec<Option<Alpha>> {
         self.masks
             .iter()
-            .map(|(m, _)| match &m.shape {
-                MaskShape::Brush { strokes } => Some(Alpha::paint(strokes, size)),
-                _ => None,
-            })
+            .map(|(m, _)| m.shape.alpha(size))
             .collect()
     }
 
@@ -502,5 +675,87 @@ mod tests {
         let b = Alpha::paint(&[paint, erase], size);
         assert!(b.sample([0.5, 0.25], size) < 0.01, "erased in the middle");
         assert!(b.sample([0.3, 0.25], size) > 0.99, "kept elsewhere");
+    }
+
+    #[test]
+    fn detected_masks_paint_strokes_over_their_detection() {
+        let size = [1.0, 0.5];
+        // Left half detected.
+        let det = Alpha {
+            width: 100,
+            height: 50,
+            data: (0..5000)
+                .map(|i| if i % 100 < 50 { 1.0 } else { 0.0 })
+                .collect(),
+        };
+        let mut shape = MaskShape::detected(Target::Sky);
+        assert_eq!(
+            shape.alpha(size).unwrap().data.iter().sum::<f32>(),
+            0.0,
+            "unattached"
+        );
+        if let MaskShape::Detected {
+            strokes, detection, ..
+        } = &mut shape
+        {
+            detection.0 = Some(Arc::new(det.clone()));
+            strokes.push(Stroke {
+                points: vec![[0.25, 0.5]],
+                radius: 0.05,
+                feather: 0.0,
+                erase: true,
+            });
+            strokes.push(Stroke {
+                points: vec![[0.75, 0.5]],
+                radius: 0.05,
+                feather: 0.0,
+                erase: false,
+            });
+        }
+        let a = shape.alpha(size).unwrap();
+        assert_eq!((a.width, a.height), (512, 256));
+        assert!(a.sample([0.1, 0.25], size) > 0.99, "detected");
+        assert!(a.sample([0.25, 0.25], size) < 0.01, "erased");
+        assert!(a.sample([0.75, 0.25], size) > 0.99, "painted");
+        assert!(a.sample([0.9, 0.25], size) < 0.01, "neither");
+        // Attaching never changes the edit; `same` tells detections apart.
+        let bare = MaskShape::detected(Target::Sky);
+        let mut with = bare.clone();
+        if let MaskShape::Detected { detection, .. } = &mut with {
+            detection.0 = Some(Arc::new(det));
+        }
+        assert_eq!(bare, with);
+        let (MaskShape::Detected { detection: a, .. }, MaskShape::Detected { detection: b, .. }) =
+            (&bare, &with)
+        else {
+            unreachable!()
+        };
+        assert!(!a.same(b));
+        // And it isn't saved.
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(!json.contains("detection"), "{json}");
+        assert_eq!(serde_json::from_str::<MaskShape>(&json).unwrap(), bare);
+    }
+
+    #[test]
+    fn alpha_bytes_round_trip() {
+        let a = Alpha {
+            width: 3,
+            height: 2,
+            data: vec![0.0, 0.5, 1.0, 0.25, 0.75, 1.0],
+        };
+        let b = Alpha::from_bytes(&a.to_bytes()).unwrap();
+        assert_eq!((b.width, b.height), (3, 2));
+        assert!(
+            a.data
+                .iter()
+                .zip(&b.data)
+                .all(|(x, y)| (x - y).abs() < 0.003)
+        );
+        assert!(Alpha::from_bytes(&a.to_bytes()[..9]).is_none());
+        let r = a.resample(6, 4);
+        assert_eq!(r.data.len(), 24);
+        assert_eq!(r.data[0], 0.0);
+        assert_eq!(r.data[5], 1.0);
     }
 }

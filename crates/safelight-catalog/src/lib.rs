@@ -15,6 +15,7 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub mod auth;
+pub mod detect;
 mod develop;
 mod edit;
 mod export;

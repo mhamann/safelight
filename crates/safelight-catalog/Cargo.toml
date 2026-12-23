@@ -16,6 +16,7 @@ rusqlite = { version = "0.44.0", features = ["bundled", "chrono", "fallible_uint
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
 safelight-decode = { version = "0.1.0", path = "../safelight-decode" }
 safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline" }
+safelight-segment = { version = "0.1.0", path = "../safelight-segment" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"

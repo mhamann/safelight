@@ -221,6 +221,7 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
     let set = |k: &str| num(k).is_some_and(|v| v.abs() > 1e-6);
     let mut s = DevelopSettings::default();
     let mut unsupported = Vec::new();
+    let masks = map_masks(lua);
 
     match string("WhiteBalance") {
         None | Some("As Shot") => {}
@@ -321,7 +322,7 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
     }
 
     // What Lightroom has that Safelight doesn't map yet.
-    let checks: [(&'static str, bool); 8] = [
+    let checks: [(&'static str, bool); 9] = [
         (
             "parametric curve",
             [
@@ -367,9 +368,10 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
             set("LensManualDistortionAmount") || set("VignetteAmount"),
         ),
         ("crop", matches!(lua.get("HasCrop"), Some(Lua::Bool(true)))),
+        ("masks", masks.skipped),
         (
-            "masks",
-            matches!(lua.get("MaskGroupBasedCorrections"), Some(Lua::Table(t)) if !t.is_empty()),
+            "mask adjustments other than exposure, contrast, white balance, saturation",
+            masks.partial,
         ),
         (
             "spot removal",
@@ -377,10 +379,103 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
         ),
     ];
     unsupported.extend(checks.iter().filter(|(_, on)| *on).map(|(name, _)| *name));
+    s.masks = masks.masks;
     MappedDevelop {
         settings: s,
         unsupported,
     }
+}
+
+/// Lightroom masks that map, and what didn't.
+struct MappedMasks {
+    masks: Vec<safelight_pipeline::masks::Mask>,
+    /// Masks left out (people parts, objects, gradients, radial, brush, combined).
+    skipped: bool,
+    /// A mapped mask also had adjustments Safelight's masks don't have.
+    partial: bool,
+}
+
+/// Lightroom's AI Select Subject / Select Sky corrections (one mask each) as detected
+/// masks, with exposure, contrast, temperature, tint and saturation. Local sliders are
+/// stored as −1…1 (exposure: ±4 EV), scaled by the correction's amount.
+fn map_masks(lua: &Lua) -> MappedMasks {
+    use safelight_pipeline::masks::{LocalAdjust, MAX_MASKS, Mask, MaskShape, Target};
+    let mut out = MappedMasks {
+        masks: Vec::new(),
+        skipped: false,
+        partial: false,
+    };
+    let Some(Lua::Table(corrections)) = lua.get("MaskGroupBasedCorrections") else {
+        return out;
+    };
+    let num = |t: &Lua, k: &str| match t.get(k) {
+        Some(Lua::Num(n)) => Some(*n as f32),
+        _ => None,
+    };
+    for (_, c) in corrections {
+        if matches!(c.get("CorrectionActive"), Some(Lua::Bool(false))) {
+            continue;
+        }
+        let parts: Vec<&Lua> = match c.get("CorrectionMasks") {
+            Some(Lua::Table(m)) => m.iter().map(|(_, v)| v).collect(),
+            _ => Vec::new(),
+        };
+        let target = match parts[..] {
+            [m] if matches!(m.get("What"), Some(Lua::Str(w)) if w == "Mask/Image")
+                && !matches!(m.get("MaskActive"), Some(Lua::Bool(false))) =>
+            {
+                match num(m, "MaskSubType") {
+                    Some(1.0) => Some((Target::Subject, m)),
+                    Some(2.0) => Some((Target::Sky, m)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((target, m)) = target else {
+            out.skipped = true;
+            continue;
+        };
+        if out.masks.len() >= MAX_MASKS {
+            out.skipped = true;
+            continue;
+        }
+        let amount = num(c, "CorrectionAmount").unwrap_or(1.0);
+        let local = |k: &str| num(c, k).unwrap_or(0.0) * amount;
+        let adjust = LocalAdjust {
+            exposure: local("LocalExposure2012") * 4.0,
+            contrast: local("LocalContrast2012") * 100.0,
+            temperature: local("LocalTemperature") * 100.0,
+            tint: local("LocalTint") * 100.0,
+            saturation: local("LocalSaturation") * 100.0,
+        };
+        let other = [
+            "LocalHighlights2012",
+            "LocalShadows2012",
+            "LocalWhites2012",
+            "LocalBlacks2012",
+            "LocalClarity2012",
+            "LocalTexture",
+            "LocalDehaze",
+            "LocalSharpness",
+            "LocalLuminanceNoise",
+            "LocalMoire",
+            "LocalDefringe",
+            "LocalHue",
+            "LocalToningSaturation",
+            "LocalExposure",
+            "LocalContrast",
+            "LocalClarity",
+            "LocalBrightness",
+        ];
+        out.partial |= other.iter().any(|k| local(k).abs() > 1e-6);
+        out.masks.push(Mask {
+            shape: MaskShape::detected(target),
+            invert: matches!(m.get("MaskInverted"), Some(Lua::Bool(true))),
+            adjust,
+        });
+    }
+    out
 }
 
 /// A Lightroom / Camera Raw preset (`.xmp`).
@@ -645,6 +740,58 @@ Whites2012 = 6 }
             map_develop(r#"s = { WhiteBalance = "Custom", Temperature = 12, Tint = 3 }"#).unwrap();
         assert_eq!(jpeg.settings.white_balance, WhiteBalance::AsShot);
         assert_eq!(jpeg.unsupported, vec!["white balance (rendered file)"]);
+    }
+
+    #[test]
+    fn maps_subject_and_sky_masks() {
+        use safelight_pipeline::masks::{MaskShape, Target};
+        let m = map_develop(
+            r#"s = { MaskGroupBasedCorrections = {
+                { CorrectionActive = true, CorrectionAmount = 1,
+                  CorrectionMasks = { { MaskActive = true, MaskInverted = false, MaskSubType = 1,
+                    What = "Mask/Image" } },
+                  LocalExposure2012 = 0.25, LocalSaturation = -0.2, What = "Correction" },
+                { CorrectionActive = true, CorrectionAmount = 0.5,
+                  CorrectionMasks = { { MaskInverted = true, MaskSubType = 2, What = "Mask/Image" } },
+                  LocalTemperature = -0.4, LocalHighlights2012 = 0.3, What = "Correction" },
+                { CorrectionActive = true, CorrectionAmount = 1,
+                  CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 12,
+                    What = "Mask/Image" } },
+                  LocalExposure2012 = 0.05, What = "Correction" },
+                { CorrectionActive = false, CorrectionMasks = { { MaskSubType = 1,
+                    What = "Mask/Image" } }, LocalExposure2012 = 1 } } }"#,
+        )
+        .unwrap();
+        let masks = &m.settings.masks;
+        assert_eq!(masks.len(), 2);
+        assert!(matches!(
+            masks[0].shape,
+            MaskShape::Detected {
+                target: Target::Subject,
+                ..
+            }
+        ));
+        assert_eq!(masks[0].adjust.exposure, 1.0);
+        assert!((masks[0].adjust.saturation + 20.0).abs() < 1e-4);
+        assert!(matches!(
+            masks[1].shape,
+            MaskShape::Detected {
+                target: Target::Sky,
+                ..
+            }
+        ));
+        assert!(masks[1].invert);
+        assert!(
+            (masks[1].adjust.temperature + 20.0).abs() < 1e-4,
+            "amount 0.5"
+        );
+        assert_eq!(
+            m.unsupported,
+            vec![
+                "masks",
+                "mask adjustments other than exposure, contrast, white balance, saturation"
+            ]
+        );
     }
 
     #[test]

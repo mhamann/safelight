@@ -33,6 +33,7 @@ use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
 use safelight_pipeline::Crop;
 use safelight_pipeline::histogram::Histogram;
+use safelight_pipeline::masks::MaskShape;
 use safelight_pipeline::{CURRENT_PROCESS, ProfileChoice};
 use safelight_protocol::{PresetInfo, SettingGroups};
 
@@ -433,8 +434,10 @@ pub fn DevelopView(app: App) -> impl IntoView {
 
     // Re-render on every change (GPU: next frame; server: small now, full size once
     // things settle).
+    let detections = crate::detect::changed();
     Effect::new(move |_| {
         render_settings.track();
+        detections.track();
         let Some(d) = info.get() else { return };
         if gpu_ready_for(d.id) {
             draw_gpu();
@@ -848,6 +851,20 @@ pub fn DevelopView(app: App) -> impl IntoView {
                             (!src.is_empty() && !on_gpu())
                                 .then(|| view! { <img src=src alt="" draggable="false" /> })
                         }}
+                        {move || {
+                            // What the selected detected mask found, tinted.
+                            let i = mask_ui.selected.get()?;
+                            let target = settings.with(|s| match s.masks.get(i).map(|m| &m.shape) {
+                                Some(MaskShape::Detected { target, .. }) => Some(*target),
+                                _ => None,
+                            })?;
+                            if !mask_ui.show_detection.get() || app.crop_mode.get() {
+                                return None;
+                            }
+                            let url = crate::detect::url(photo.get()?, target, lens_on.get(), true);
+                            let style = format!("mask-image:url({url});-webkit-mask-image:url({url})");
+                            Some(view! { <div class="mask-tint" style=style></div> })
+                        }}
                     </div>
                 </div>
                 <Show when=move || (mask_ui.selected.get().is_some() || mask_ui.drawing.get().is_some())
@@ -1008,7 +1025,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
 
-                <MasksPanel ui=mask_ui settings=settings last_label=last_label />
+                <MasksPanel ui=mask_ui settings=settings last_label=last_label
+                    photo=Signal::derive(move || photo.get()) />
                 <details class="dev-section">
                     <summary>"Curve"</summary>
                     <crate::adjust_panels::CurveEditor settings=settings last_label=last_label />

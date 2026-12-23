@@ -33,6 +33,18 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ModelsAction {
+    /// Show where models live and which are installed (the default).
+    List,
+    /// Download a model (checksum-verified): `u2netp` (4.6 MB, the default) or `isnet`
+    /// (179 MB, cleaner edges, slower).
+    Fetch {
+        #[arg(default_value = "u2netp")]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Add a folder (local or network share) to the library and scan it.
     Add {
@@ -160,6 +172,11 @@ enum Command {
         /// Replace edits already made in Safelight with Lightroom's.
         #[arg(long)]
         overwrite_develop: bool,
+    },
+    /// Subject-detection models for Subject masks (downloaded separately).
+    Models {
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
     },
     /// Import Lightroom / Camera Raw presets (`.xmp` files, or folders of them) as
     /// Safelight presets.
@@ -346,7 +363,60 @@ fn default_catalog() -> Result<PathBuf> {
     Ok(dirs.data_dir().join("catalog.sqlite"))
 }
 
+fn models(action: Option<ModelsAction>) -> Result<()> {
+    let dir = safelight_segment::models_dir();
+    match action.unwrap_or(ModelsAction::List) {
+        ModelsAction::List => {
+            println!(
+                "models folder: {} (set SAFELIGHT_MODELS to change)",
+                dir.display()
+            );
+            let used = safelight_segment::installed(&dir);
+            for m in safelight_segment::MODELS {
+                let here = dir.join(m.file).is_file();
+                let mark = if used == Some(&m) {
+                    "in use"
+                } else if here {
+                    "installed"
+                } else {
+                    "-"
+                };
+                println!(
+                    "  {:<8} {:>6.1} MB  {:<9}  {}",
+                    m.name,
+                    m.bytes as f64 / 1e6,
+                    mark,
+                    m.about
+                );
+            }
+            if used.is_none() {
+                println!("No subject model installed: run `safelight models fetch`.");
+            }
+        }
+        ModelsAction::Fetch { name } => {
+            let spec = safelight_segment::MODELS
+                .iter()
+                .find(|m| m.name == name)
+                .with_context(|| format!("unknown model {name} (u2netp or isnet)"))?;
+            if !dir.join(spec.file).is_file() {
+                println!(
+                    "Downloading {} ({:.1} MB) from {}",
+                    spec.name,
+                    spec.bytes as f64 / 1e6,
+                    spec.url
+                );
+            }
+            let path = safelight_segment::fetch(spec, &dir)?;
+            println!("Installed {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
+    if let Command::Models { action } = cli.command {
+        return models(action);
+    }
     let catalog_path = match cli.catalog {
         Some(p) => p,
         None => default_catalog()?,
@@ -846,7 +916,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),
-        Command::Serve { .. } => unreachable!("handled above"),
+        Command::Serve { .. } | Command::Models { .. } => unreachable!("handled above"),
         Command::User(cmd) => match cmd {
             UserCmd::Add {
                 username,

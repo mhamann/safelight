@@ -279,7 +279,14 @@ fn min_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 
 /// Guided filter of `p` by guide `i` (He et al. 2010): per-pixel `(a, b)` with
 /// `q = a · I + b`, box-averaged.
-fn guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<[f32; 2]> {
+pub fn guided_filter(
+    i: &[f32],
+    p: &[f32],
+    w: usize,
+    h: usize,
+    r: usize,
+    eps: f32,
+) -> Vec<[f32; 2]> {
     let ip: Vec<f32> = i.iter().zip(p).map(|(a, b)| a * b).collect();
     let ii: Vec<f32> = i.iter().map(|v| v * v).collect();
     let (mean_i, mean_p) = (box_filter(i, w, h, r), box_filter(p, w, h, r));
@@ -313,7 +320,7 @@ fn guided_coefficients(i: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec
 
 /// Mean over the `(2r+1)²` window around each pixel, shrunk at the borders (summed-area
 /// table in f64, so long sums don't lose precision).
-fn box_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+pub fn box_filter(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let stride = w + 1;
     let mut sat = vec![0.0f64; stride * (h + 1)];
     for y in 0..h {

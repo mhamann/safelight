@@ -137,7 +137,9 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
                         angle,
                         [center[0], center[1], radius[0], radius[1]],
                     ),
-                    MaskShape::Brush { .. } => (2.0, 0.0, 0.0, [0.0; 4]),
+                    MaskShape::Brush { .. } | MaskShape::Detected { .. } => {
+                        (2.0, 0.0, 0.0, [0.0; 4])
+                    }
                 };
                 v.extend_from_slice(&[kind, if mask.invert { 1.0 } else { 0.0 }, feather, angle]);
                 v.extend_from_slice(&geo);
@@ -152,11 +154,7 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
 
 /// Size of brush masks' alpha maps for a frame (as `masks::Alpha::paint` makes them).
 fn frame_alpha_size(frame: &MaskFrame) -> (usize, usize) {
-    use safelight_pipeline::masks::BRUSH_EDGE;
-    (
-        ((BRUSH_EDGE as f32 * frame.size[0]).round() as usize).clamp(1, BRUSH_EDGE),
-        ((BRUSH_EDGE as f32 * frame.size[1]).round() as usize).clamp(1, BRUSH_EDGE),
-    )
+    safelight_pipeline::masks::Alpha::dims(frame.size)
 }
 
 fn table_fits(t: &safelight_pipeline::dcp::HsvTable) -> bool {
@@ -235,7 +233,7 @@ pub struct Renderer {
     /// Brush masks' alpha maps (one layer per mask slot), and the strokes each layer
     /// was last painted from.
     alphas: wgpu::Texture,
-    painted: std::cell::RefCell<Vec<Option<Vec<safelight_pipeline::masks::Stroke>>>>,
+    painted: std::cell::RefCell<Vec<Option<safelight_pipeline::masks::MaskShape>>>,
 }
 
 /// The detail pass's uniform block (3 × vec4f), laid out as `struct Detail`.
@@ -718,17 +716,36 @@ impl Renderer {
 
     /// Rasterize brush masks whose strokes changed since last time into their layers.
     fn paint_brushes(&self, queue: &wgpu::Queue, plan: &RenderPlan) {
-        use safelight_pipeline::masks::{Alpha, MaskShape};
+        use safelight_pipeline::masks::MaskShape;
         let Some(masks) = &plan.masks else { return };
         let mut painted = self.painted.borrow_mut();
         for (i, (mask, _)) in masks.masks.iter().enumerate() {
-            let MaskShape::Brush { strokes } = &mask.shape else {
-                continue;
-            };
-            if painted[i].as_ref() == Some(strokes) {
+            if !mask.shape.uses_alpha() {
                 continue;
             }
-            let alpha = Alpha::paint(strokes, self.frame.size);
+            // Unchanged: same strokes, and for detected masks the same detection.
+            let same = |p: &MaskShape| match (p, &mask.shape) {
+                (MaskShape::Brush { strokes: a }, MaskShape::Brush { strokes: b }) => a == b,
+                (
+                    MaskShape::Detected {
+                        target: ta,
+                        strokes: sa,
+                        detection: da,
+                    },
+                    MaskShape::Detected {
+                        target: tb,
+                        strokes: sb,
+                        detection: db,
+                    },
+                ) => ta == tb && sa == sb && da.same(db),
+                _ => false,
+            };
+            if painted[i].as_ref().is_some_and(same) {
+                continue;
+            }
+            let Some(alpha) = mask.shape.alpha(self.frame.size) else {
+                continue;
+            };
             let bytes: Vec<u8> = alpha.data.iter().flat_map(|f| f.to_le_bytes()).collect();
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -753,7 +770,7 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
-            painted[i] = Some(strokes.clone());
+            painted[i] = Some(mask.shape.clone());
         }
     }
 

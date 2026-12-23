@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response as HttpResponse};
-use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageEncoder};
 use safelight_core::PhotoId;
 use safelight_pipeline::SettingGroups;
 use safelight_pipeline::lens::LensModel;
@@ -338,6 +338,29 @@ impl AppState {
         }))
     }
 
+    /// `settings` with its detected masks' detections attached (made now if needed).
+    /// A detection that can't be made leaves its mask covering only what's painted.
+    pub(crate) async fn with_detections(
+        self: &Arc<Self>,
+        id: PhotoId,
+        mut settings: DevelopSettings,
+    ) -> DevelopSettings {
+        if settings.detections_needed().is_empty() {
+            return settings;
+        }
+        let Ok(source) = self.read(move |c| c.detect_source(id)).await else {
+            return settings;
+        };
+        tokio::task::spawn_blocking(move || {
+            for problem in safelight_catalog::detect::attach(&source, &mut settings, None) {
+                tracing::warn!("photo {id}: {problem}");
+            }
+            settings
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     pub(crate) async fn set_develop(
         self: &Arc<Self>,
         ids: Vec<PhotoId>,
@@ -486,6 +509,7 @@ pub async fn render(
             Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
         },
     };
+    let settings = state.with_detections(id, settings).await;
     if let Some(region) = query.get("region") {
         return render_region(&state, id, region, settings).await;
     }
@@ -660,5 +684,64 @@ pub async fn get_profile(
         }
         Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// `GET /detect/{id}/{target}?lens=1`: what a detected mask selects (`subject`, `sky`),
+/// as an 8-bit alpha map on the displayed photo ([`Alpha::to_bytes`]), or with `png=1`
+/// as a PNG with it as alpha (for showing it, as a CSS mask). Made on first request (~0.5–2 s), then cached.
+/// 409 when there's no subject model installed.
+///
+/// [`Alpha::to_bytes`]: safelight_pipeline::masks::Alpha::to_bytes
+pub async fn get_detection(
+    _user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    UrlPath((id, target)): UrlPath<(PhotoId, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> HttpResponse {
+    let Some(target) = safelight_pipeline::masks::Target::from_name(&target) else {
+        return (StatusCode::NOT_FOUND, "unknown target").into_response();
+    };
+    let lens = query.get("lens").is_some_and(|v| v == "1");
+    let png = query.get("png").is_some_and(|v| v == "1");
+    let source = match state.read(move |c| c.detect_source(id)).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
+    };
+    let made = tokio::task::spawn_blocking(move || {
+        let alpha = safelight_catalog::detect::detection(&source, target, lens, None)?;
+        if !png {
+            return Ok((alpha.to_bytes(), "application/octet-stream"));
+        }
+        // White, with the detection as alpha: usable directly as a CSS mask.
+        let la: Vec<u8> = alpha
+            .data
+            .iter()
+            .flat_map(|v| [255, (v * 255.0).round() as u8])
+            .collect();
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(
+                &la,
+                alpha.width as u32,
+                alpha.height as u32,
+                image::ExtendedColorType::La8,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>((out, "image/png"))
+    })
+    .await;
+    match made {
+        Ok(Ok((bytes, mime))) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(e)) if e.contains("no subject model") => (StatusCode::CONFLICT, e).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
