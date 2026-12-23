@@ -300,6 +300,14 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             },
         ),
         (
+            "creative look at 140%",
+            DevelopSettings {
+                profile: safelight_pipeline::ProfileChoice::Camera,
+                look: Some(synthetic_creative_look(1.4)),
+                ..d()
+            },
+        ),
+        (
             "camera profile, tungsten, local",
             DevelopSettings {
                 profile: safelight_pipeline::ProfileChoice::Camera,
@@ -670,15 +678,79 @@ fn synthetic_look() -> safelight_pipeline::look::LookRef {
                     ]
                 })
                 .collect(),
+            srgb: false,
         }),
-        curves: safelight_pipeline::adjust::Curves {
-            master: vec![[0.0, 0.0], [0.15, 0.1], [0.5, 0.5], [0.9, 0.95], [1.0, 1.0]],
+        settings: Box::new(DevelopSettings {
+            curves: safelight_pipeline::adjust::Curves {
+                master: vec![[0.0, 0.0], [0.15, 0.1], [0.5, 0.5], [0.9, 0.95], [1.0, 1.0]],
+                ..Default::default()
+            },
+            clarity: 10.0,
             ..Default::default()
-        },
-        clarity: 10.0,
-        highlights: 0.0,
-        shadows: 0.0,
+        }),
         grayscale: false,
+        rgb_table: None,
+        rgb_amount: 0.0,
+    }));
+    r
+}
+
+/// A made-up creative look: an sRGB-encoded look table, per-channel curves, a few
+/// sliders and a 3D RGB table (Adobe RGB, gamma 2.2, like Adobe's) at `amount`.
+fn synthetic_creative_look(amount: f32) -> safelight_pipeline::look::LookRef {
+    use safelight_pipeline::look::{Look, LookRef, RgbTable};
+    let mut r = LookRef::named("Synthetic creative look");
+    r.amount = amount;
+    let n = 9usize;
+    let samples = (0..n * n * n)
+        .map(|i| {
+            let c = [i / (n * n), (i / n) % n, i % n].map(|v| v as f32 / (n - 1) as f32);
+            // A warm, crossed twist.
+            [
+                (c[0] * 0.9 + c[1] * 0.15).min(1.0),
+                c[1] * 0.95 + 0.03,
+                (c[2] * 0.8 + c[0] * 0.1).min(1.0),
+            ]
+        })
+        .collect();
+    r.data.0 = Some(std::sync::Arc::new(Look {
+        name: r.name.clone(),
+        table: Some(safelight_pipeline::dcp::HsvTable {
+            hue_divisions: 36,
+            sat_divisions: 8,
+            val_divisions: 16,
+            data: (0..36 * 8 * 16)
+                .map(|i| {
+                    let t = i as f32 * 0.21;
+                    [
+                        4.0 * t.sin(),
+                        1.0 + 0.1 * t.cos(),
+                        1.0 + 0.08 * (t * 0.3).sin(),
+                    ]
+                })
+                .collect(),
+            srgb: true,
+        }),
+        settings: Box::new(DevelopSettings {
+            curves: safelight_pipeline::adjust::Curves {
+                blue: vec![[0.0, 0.05], [0.5, 0.45], [1.0, 0.95]],
+                red: vec![[0.0, 0.0], [0.6, 0.65], [1.0, 1.0]],
+                ..Default::default()
+            },
+            contrast: 20.0,
+            blacks: -10.0,
+            ..Default::default()
+        }),
+        grayscale: false,
+        rgb_table: Some(std::sync::Arc::new(RgbTable {
+            divisions: n,
+            samples,
+            primaries: 1,
+            gamma: 3,
+            extend: false,
+            max_amount: 1.5,
+        })),
+        rgb_amount: 0.5,
     }));
     r
 }
@@ -701,6 +773,7 @@ fn synthetic_profile() -> safelight_pipeline::dcp::Profile {
                 ]
             })
             .collect(),
+        srgb: false,
     };
     Profile {
         name: "Synthetic".into(),

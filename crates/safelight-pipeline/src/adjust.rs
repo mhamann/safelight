@@ -119,6 +119,11 @@ impl Spline {
 
 /// Fold the curves into a tone LUT: per channel, `channel(master(tone(x)))`.
 pub fn apply_curves(tone: &[f32], curves: &Curves) -> Vec<[f32; 3]> {
+    apply_curves3(&tone.iter().map(|&t| [t; 3]).collect::<Vec<_>>(), curves)
+}
+
+/// [`apply_curves`] on a LUT that already differs per channel.
+pub fn apply_curves3(tone: &[[f32; 3]], curves: &Curves) -> Vec<[f32; 3]> {
     let spline = |c: &Curve| {
         if curve_is_identity(c) {
             None
@@ -136,18 +141,20 @@ pub fn apply_curves(tone: &[f32], curves: &Curves) -> Vec<[f32; 3]> {
     );
     let parametric = (!curves.parametric.is_identity()).then_some(&curves.parametric);
     // The tone LUT rises with its index; keep the parametric curve's output rising too.
-    let mut floor = f32::NEG_INFINITY;
+    let mut floor = [f32::NEG_INFINITY; 3];
     tone.iter()
-        .map(|&t| {
-            let t = match parametric {
-                Some(p) => {
-                    floor = floor.max(p.eval(t).clamp(0.0, 1.0));
-                    floor
-                }
-                None => t,
-            };
-            let m = master.as_ref().map_or(t, |s| s.eval(t));
-            [0, 1, 2].map(|c| channels[c].as_ref().map_or(m, |s| s.eval(m)))
+        .map(|t3| {
+            [0, 1, 2].map(|c| {
+                let t = match parametric {
+                    Some(p) => {
+                        floor[c] = floor[c].max(p.eval(t3[c]).clamp(0.0, 1.0));
+                        floor[c]
+                    }
+                    None => t3[c],
+                };
+                let m = master.as_ref().map_or(t, |s| s.eval(t));
+                channels[c].as_ref().map_or(m, |s| s.eval(m))
+            })
         })
         .collect()
 }

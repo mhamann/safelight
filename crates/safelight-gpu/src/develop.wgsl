@@ -32,7 +32,8 @@ struct Plan {
     pp_work0: vec4f,
     pp_work1: vec4f,
     pp_work2: vec4f,
-    // Hue/sat and look tables: hue, sat, val divisions; w: 1 = on.
+    // Hue/sat and look tables: hue, sat, val divisions; w: 1 = on, 2 = on with the
+    // value axis sRGB-encoded.
     hue_sat_dims: vec4f,
     look_dims: vec4f,
     // A profile look's table (Adobe Color...), after the profile's.
@@ -62,6 +63,16 @@ struct Plan {
     // Per mask, 4 vec4s: [kind (0 linear, 1 radial), invert, feather, angle°],
     // [geometry], [exposure, contrast, temperature, tint], [saturation, …].
     masks: array<vec4f, 40>,
+    // A creative look's RGB table (`RgbTablePlan`): linear sRGB → the table's
+    // primaries, rows, and back...
+    rgb_to0: vec4f,
+    rgb_to1: vec4f,
+    rgb_to2: vec4f,
+    rgb_from0: vec4f,
+    rgb_from1: vec4f,
+    rgb_from2: vec4f,
+    // ...x: divisions (0 = off); y: encoding; z: 1 = gamut extend; w: amount.
+    rgb_params: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
@@ -73,6 +84,8 @@ struct Plan {
 @group(0) @binding(5) var hue_sat_table: texture_2d<f32>;
 @group(0) @binding(6) var look_table: texture_2d<f32>;
 @group(0) @binding(8) var preset_look_table: texture_2d<f32>;
+// The RGB table: texel (b, r * divisions + g).
+@group(0) @binding(9) var rgb_table: texture_2d<f32>;
 // Brush masks' alpha maps, one layer per mask slot (`masks::Alpha`).
 @group(0) @binding(7) var alphas: texture_2d_array<f32>;
 
@@ -189,6 +202,84 @@ fn srgb_encode(x: f32) -> f32 {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
+fn srgb_decode(x: f32) -> f32 {
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+// `look::table_encode` / `table_decode`.
+fn table_encode(gamma: u32, x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    switch gamma {
+        case 1u: { return srgb_encode(x); }
+        case 2u: { return pow(x, 1.0 / 1.8); }
+        case 3u: { return pow(x, 1.0 / 2.2); }
+        case 4u: {
+            if (x < 0.01805397) {
+                return 4.5 * x;
+            }
+            return 1.0992968 * pow(x, 0.45) - 0.0992968;
+        }
+        default: { return x; }
+    }
+}
+
+fn table_decode(gamma: u32, x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    switch gamma {
+        case 1u: { return srgb_decode(x); }
+        case 2u: { return pow(x, 1.8); }
+        case 3u: { return pow(x, 2.2); }
+        case 4u: {
+            if (x < 0.08124287) {
+                return x / 4.5;
+            }
+            return pow((x + 0.0992968) / 1.0992968, 1.0 / 0.45);
+        }
+        default: { return x; }
+    }
+}
+
+fn rgb_entry(n: u32, r: u32, g: u32, b: u32) -> vec3f {
+    return textureLoad(rgb_table, vec2u(b, r * n + g), 0).rgb;
+}
+
+// `RgbTablePlan::apply` on display-encoded sRGB.
+fn apply_rgb_table(encoded: vec3f) -> vec3f {
+    let n = u32(plan.rgb_params.x);
+    let gamma = u32(plan.rgb_params.y);
+    let linear = vec3f(srgb_decode(encoded.r), srgb_decode(encoded.g), srgb_decode(encoded.b));
+    let ours = rows(plan.rgb_to0, plan.rgb_to1, plan.rgb_to2, linear);
+    let clipped = clamp(ours, vec3f(0.0), vec3f(1.0));
+    let enc = vec3f(
+        table_encode(gamma, clipped.r),
+        table_encode(gamma, clipped.g),
+        table_encode(gamma, clipped.b),
+    );
+    let last = f32(n - 1u);
+    let pos = enc * last;
+    let i = min(vec3u(pos), vec3u(n - 2u));
+    let t = pos - vec3f(i);
+    let c00 = mix(rgb_entry(n, i.x, i.y, i.z), rgb_entry(n, i.x, i.y, i.z + 1u), t.z);
+    let c01 = mix(rgb_entry(n, i.x, i.y + 1u, i.z), rgb_entry(n, i.x, i.y + 1u, i.z + 1u), t.z);
+    let c10 = mix(rgb_entry(n, i.x + 1u, i.y, i.z), rgb_entry(n, i.x + 1u, i.y, i.z + 1u), t.z);
+    let c11 = mix(rgb_entry(n, i.x + 1u, i.y + 1u, i.z), rgb_entry(n, i.x + 1u, i.y + 1u, i.z + 1u), t.z);
+    let looked = mix(mix(c00, c01, t.y), mix(c10, c11, t.y), t.x);
+    var out = vec3f(
+        table_decode(gamma, looked.r),
+        table_decode(gamma, looked.g),
+        table_decode(gamma, looked.b),
+    );
+    if (plan.rgb_params.z > 0.5) {
+        out += ours - clipped;
+    }
+    let back = clamp(rows(plan.rgb_from0, plan.rgb_from1, plan.rgb_from2, out), vec3f(0.0), vec3f(1.0));
+    let shown = vec3f(srgb_encode(back.r), srgb_encode(back.g), srgb_encode(back.b));
+    return clamp(encoded + (shown - encoded) * plan.rgb_params.w, vec3f(0.0), vec3f(1.0));
+}
+
 // Bilinear lookup of the guide, clamped at the borders (`ToneGuide::sample`).
 fn guide_sample(pixel: vec2u) -> vec4f {
     let size = textureDimensions(guide);
@@ -303,8 +394,14 @@ fn apply_table(table: texture_2d<f32>, dims: vec4f, rgb: vec3f) -> vec3f {
     var v0 = 0u;
     var v1 = 0u;
     var vf = 0.0;
+    // sRGB-encoded tables index (and scale) value encoded.
+    let encoded = dims.w > 1.5;
+    var v_index = min(hsv.z, 1.0);
+    if (encoded) {
+        v_index = srgb_encode(v_index);
+    }
     if (val_div >= 2u) {
-        let v_scaled = min(hsv.z, 1.0) * f32(val_div - 1u);
+        let v_scaled = v_index * f32(val_div - 1u);
         v0 = min(u32(v_scaled), val_div - 2u);
         v1 = v0 + 1u;
         vf = v_scaled - f32(v0);
@@ -319,7 +416,14 @@ fn apply_table(table: texture_2d<f32>, dims: vec4f, rgb: vec3f) -> vec3f {
     }
     let h = hsv.x + e.x * (6.0 / 360.0);
     let s = min(hsv.y * e.y, 1.0);
-    let v = hsv.z * e.z;
+    var v = hsv.z * e.z;
+    if (encoded) {
+        if (hsv.z <= 1.0) {
+            v = srgb_decode(clamp(v_index * e.z, 0.0, 1.0));
+        } else {
+            v = hsv.z * srgb_decode(min(e.z, 1.0));
+        }
+    }
     return hsv_to_rgb(vec3f(h, s, v));
 }
 
@@ -559,11 +663,15 @@ fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
     }
     let out = rows(plan.out0, plan.out1, plan.out2, working);
     let white = plan.wb_white.w;
-    return vec3f(
+    let shown = vec3f(
         lut_lookup(shoulder(out.r, white), 0u),
         lut_lookup(shoulder(out.g, white), 1u),
         lut_lookup(shoulder(out.b, white), 2u),
     );
+    if (plan.rgb_params.x > 0.5) {
+        return apply_rgb_table(shown);
+    }
+    return shown;
 }
 
 @fragment

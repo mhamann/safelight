@@ -700,6 +700,8 @@ pub struct RenderPlan {
     pub prophoto_to_working: Mat3,
     /// The crop, applied after rendering; the histogram counts only what it keeps.
     pub crop: Crop,
+    /// A creative profile's 3D table, on the display-encoded output.
+    pub rgb_table: Option<crate::look::RgbTablePlan>,
 }
 
 /// Shadows at +100 brighten the darkest neighborhoods by this many EV.
@@ -751,10 +753,11 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
     // A look renders as its offsets and curve on the edit, and its table after the
     // camera profile's.
     let look = s.active_look().filter(|_| !color.display_referred);
+    let look_amount = s.look.as_ref().map_or(1.0, |l| l.amount.clamp(0.0, 2.0));
     let adjusted;
     let s = match &look {
         Some(l) => {
-            adjusted = l.adjust(s);
+            adjusted = l.adjust(s, look_amount);
             &adjusted
         }
         None => s,
@@ -782,7 +785,7 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
             let mut plan = p.at(kelvin);
             plan.preset_look = look
                 .as_ref()
-                .and_then(|l| l.table.clone())
+                .and_then(|l| l.table_at(look_amount))
                 .map(std::sync::Arc::new);
             Some(plan)
         }
@@ -825,11 +828,12 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
                 .as_deref()
                 .filter(|_| s.profile == ProfileChoice::Camera);
             let tone = tone_lut_on(s, color.display_referred, base);
-            let tone = match &look {
-                Some(l) => l.curve_tone(&tone),
-                None => tone,
-            };
-            crate::adjust::apply_curves(&tone, &s.curves)
+            match &look {
+                Some(l) => {
+                    crate::adjust::apply_curves3(&l.curve_tone(&tone, look_amount), &s.curves)
+                }
+                None => crate::adjust::apply_curves(&tone, &s.curves),
+            }
         },
         hsl: s.hsl.plan(),
         grading: s.color_grading.plan(),
@@ -840,6 +844,10 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         profile,
         prophoto_to_working,
         crop: s.crop,
+        rgb_table: look
+            .as_ref()
+            .filter(|_| s.profile == ProfileChoice::Camera && color.profile.is_some())
+            .and_then(|l| l.rgb_plan(look_amount)),
         // Masks can dehaze where the photo as a whole isn't.
         dehaze: (s.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)).then(|| {
             (
@@ -1072,7 +1080,11 @@ impl RenderPlan {
             working = masks.apply(working, acc, self.luma, hood);
         }
         let out = color::apply(&self.working_to_out, working);
-        [0, 1, 2].map(|c| lut_lookup3(&self.lut, c, shoulder(out[c], self.white)))
+        let shown = [0, 1, 2].map(|c| lut_lookup3(&self.lut, c, shoulder(out[c], self.white)));
+        match &self.rgb_table {
+            Some(t) => t.apply(shown),
+            None => shown,
+        }
     }
 }
 

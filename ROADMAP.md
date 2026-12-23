@@ -1066,8 +1066,7 @@ and Safelight dropped it.
       within 1 level for every camera-profile case. Headless Chrome: each look
       renders distinctly on the GPU (Monochrome exactly neutral).
 - Protocol v29.
-- Not yet: the Amount slider of creative looks, 3D RGB tables (Artistic, Vintage),
-  Adaptive profiles.
+- Not yet: Adaptive profiles. *(Creative profiles and the Amount slider: Slice Y.)*
 
 ### Slice V: crop-aware zoom, histogram and a straighten ruler ✅
 
@@ -1152,6 +1151,35 @@ The Stage 5 crop leftovers.
       about 2% barrel, and at f/2.8 a full-frame corner 2¼ stops dark (on the T5i
       the corner is nearer the middle and lifted much less).
 - `lens::VERSION` is 3.
+
+### Slice Y: creative profiles and the profile Amount ✅
+
+- [x] **3D RGB tables** (`crs:RGBTable`: the DNG SDK's `dng_rgb_table` stream in the
+      big-table text encoding: per entry three u16 offsets from the identity, then
+      primaries, encoding, gamut handling and min/max amount). 1D tables become 3D.
+      - Applied after the tone curve (as the DNG 1.7.1 spec places `RGBTables`), on
+        the display-encoded output: to the table's primaries (sRGB, Adobe RGB,
+        ProPhoto, P3, Rec. 2020) and encoding (linear, sRGB, 1.8, 2.2, Rec. 2020),
+        clipped (keeping the excess with gamut extension), trilinear lookup, back.
+      - Blended by `RGBTableAmount` × the look's Amount, up to the table's maximum.
+- [x] **sRGB-encoded look tables** (version 2 look tables; `ProfileLookTableEncoding`
+      in DCPs): the value axis and scale are sRGB-encoded. Every B&W look uses them,
+      so none of the B&W looks had been rendering (they failed to read).
+- [x] **A look's own settings** are read like a preset (contrast, blacks, the
+      color mixer, color grading, parametric and per-channel curves...), not just
+      clarity/highlights/shadows. Its sliders add to the edit's; its curves go
+      before the edit's (`apply_curves3`), its grading applies unless the edit has
+      its own.
+- [x] **Amount** (`LookRef::amount`, 0–200%): scales the look table's shifts, the
+      curves' bend, the slider offsets and the RGB table's blend. A slider under the
+      profile menu; Lightroom's `Look.Amount` is imported.
+- [x] Offered: Adobe Raw, Artistic, B&W, Modern, Vintage (56 looks). Camera-matching
+      looks restricted to other cameras aren't. Adaptive profiles still aren't.
+- [x] Tests: identity tables in every primaries/encoding change nothing; an inverting
+      table inverts by its amount; every installed creative profile reads; GPU golden
+      case "creative look at 140%" (sRGB look table, per-channel curves, Adobe RGB
+      gamma 2.2 table) matches the CPU.
+- Protocol 30 (`LookRef.amount`, `HsvTable.srgb`, `Look.settings`).
 
 ## Later
 

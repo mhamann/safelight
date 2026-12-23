@@ -1076,6 +1076,28 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         }}
                     </select>
                 </div>
+                // A look's strength (Lightroom's profile Amount, 0–200%).
+                <Show when=move || settings.with(|s| s.look.is_some() && s.profile == ProfileChoice::Camera)>
+                    <div class="dev-slider">
+                        <label title="Double-click to reset"
+                            on:dblclick=move |_| {
+                                last_label.set("Reset profile amount".into());
+                                settings.update(|s| if let Some(l) = &mut s.look { l.amount = 1.0 });
+                            }>
+                            <span>"Amount"</span>
+                            <span class="value">{move || format!("{:.0}%",
+                                settings.with(|s| s.look.as_ref().map_or(100.0, |l| l.amount * 100.0)))}</span>
+                        </label>
+                        <input type="range" min="0" max="200" step="1"
+                            prop:value=move || settings.with(|s| s.look.as_ref().map_or(100.0, |l| l.amount * 100.0)).to_string()
+                            on:input=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                    last_label.set("Profile amount".into());
+                                    settings.update(|s| if let Some(l) = &mut s.look { l.amount = v / 100.0 });
+                                }
+                            } />
+                    </div>
+                </Show>
                 <h3>"White balance"
                     <span class="mini-group">
                     <button class="mini" title="Estimate the light from the photo"

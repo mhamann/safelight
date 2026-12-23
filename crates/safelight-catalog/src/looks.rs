@@ -1,23 +1,25 @@
 //! Profile looks installed with Adobe Camera Raw / Lightroom: the "Adobe Raw" profiles
 //! (Adobe Color, Portrait, Landscape, Neutral, Vivid, Monochrome), read from their XMP
 //! files. Each is Adobe Standard plus a look table, a tone curve and a few slider
-//! offsets (see [`safelight_pipeline::look`]). Creative profiles built on a 3D RGB
-//! table aren't supported.
+//! offsets (see [`safelight_pipeline::look`]). Creative profiles (Artistic, Vintage,
+//! Modern, B&W...) add a 3D RGB table.
 //!
 //! The look table is stored as `crs:Table_<hash>`: the DNG SDK's "big table" text
 //! encoding (base 85, least significant digit first, in an XML-safe alphabet) of a
 //! little-endian length and a zlib stream. Inside: a little-endian header (type,
 //! version, hue/sat/value divisions), the entries (hue shift °, saturation scale,
 //! value scale as f32, ordered value → hue → saturation, like a DCP look table), and
-//! the value encoding (0 = linear).
+//! the value encoding (0 = linear). An RGB table (`crs:RGBTable`) is the same text
+//! encoding of a `dng_rgb_table` stream: type 1, version 1, dimensions, divisions,
+//! then per entry three u16 offsets from the identity, then primaries, encoding,
+//! gamut handling (u32) and the min/max amount (f64).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use safelight_pipeline::adjust::{Curve, Curves};
 use safelight_pipeline::dcp::HsvTable;
-use safelight_pipeline::look::Look;
+use safelight_pipeline::look::{Look, RgbTable};
 
 use crate::lightroom_develop::{alt_text, unescape};
 
@@ -68,16 +70,17 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// Settings a look can carry that Safelight can't render: 3D RGB tables (creative
-/// profiles) and the gain maps of Adaptive profiles.
-pub const UNSUPPORTED: [&str; 3] = ["RGBTable", "RGBTables", "ProfileGainTableMap"];
+/// Settings a look can carry that Safelight can't render: the AI-made tables and
+/// gain maps of Adaptive profiles.
+pub const UNSUPPORTED: [&str; 2] = ["RGBTables", "ProfileGainTableMap"];
 
-/// A look's name, if it's one Safelight can render: a look on Adobe Standard with a
-/// look table and nothing in [`UNSUPPORTED`].
+/// A look's name, if it's one Safelight can render: a look on Adobe Standard (for any
+/// camera) with a look table or an RGB table, and nothing in [`UNSUPPORTED`].
 fn usable(xml: &str) -> Option<String> {
     (attr(xml, "PresetType")? == "Look"
         && attr(xml, "CameraProfile").is_none_or(|p| p == "Adobe Standard")
-        && attr(xml, "LookTable").is_some()
+        && attr(xml, "CameraModelRestriction").is_none_or(|c| c.is_empty())
+        && (attr(xml, "LookTable").is_some() || attr(xml, "RGBTable").is_some())
         && UNSUPPORTED.iter().all(|k| attr(xml, k).is_none()))
     .then(|| alt_text(xml, "Name"))
     .flatten()
@@ -139,54 +142,38 @@ fn attr(xml: &str, key: &str) -> Option<String> {
 /// A look from its XMP.
 pub fn parse(xml: &str) -> Option<Look> {
     let name = usable(xml)?;
-    let hash = attr(xml, "LookTable")?;
-    let table = decode_table(&attr(xml, &format!("Table_{hash}"))?)?;
-    let num = |k: &str| {
-        attr(xml, k)
-            .and_then(|v| v.trim_start_matches('+').parse::<f32>().ok())
-            .unwrap_or(0.0)
+    let table = match attr(xml, "LookTable") {
+        Some(hash) => Some(decode_table(&attr(xml, &format!("Table_{hash}"))?)?),
+        None => None,
     };
+    let rgb_table = match attr(xml, "RGBTable") {
+        Some(hash) => Some(Arc::new(decode_rgb_table(&attr(
+            xml,
+            &format!("Table_{hash}"),
+        )?)?)),
+        None => None,
+    };
+    // The look's own settings, read like a preset.
+    let mut settings = crate::lightroom_develop::parse_xmp_preset(xml)
+        .map(|p| p.mapped.settings)
+        .unwrap_or_default();
+    settings.look = None;
+    let grayscale = attr(xml, "ConvertToGrayscale").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if grayscale {
+        // `adjust` desaturates; the look's own saturation offset doesn't add to it.
+        settings.saturation = 0.0;
+        settings.vibrance = 0.0;
+    }
     Some(Look {
         name,
-        table: Some(table),
-        curves: Curves {
-            master: curve(xml, "ToneCurvePV2012"),
-            red: curve(xml, "ToneCurvePV2012Red"),
-            green: curve(xml, "ToneCurvePV2012Green"),
-            blue: curve(xml, "ToneCurvePV2012Blue"),
-            ..Default::default()
-        },
-        clarity: num("Clarity2012"),
-        highlights: num("Highlights2012"),
-        shadows: num("Shadows2012"),
-        grayscale: attr(xml, "ConvertToGrayscale").is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        table,
+        rgb_amount: attr(xml, "RGBTableAmount")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0),
+        rgb_table,
+        settings: Box::new(settings),
+        grayscale,
     })
-}
-
-/// `<crs:{tag}><rdf:Seq><rdf:li>x, y</rdf:li>…` (0–255) as a 0–1 curve; none if it's
-/// the straight line.
-fn curve(xml: &str, tag: &str) -> Curve {
-    let Some(start) = xml.find(&format!("<crs:{tag}>")) else {
-        return Vec::new();
-    };
-    let body = &xml[start..];
-    let end = body.find(&format!("</crs:{tag}>")).unwrap_or(body.len());
-    let points: Curve = body[..end]
-        .split("<rdf:li>")
-        .skip(1)
-        .filter_map(|li| {
-            let (x, y) = li.split("</rdf:li>").next()?.split_once(',')?;
-            Some([
-                x.trim().parse::<f32>().ok()? / 255.0,
-                y.trim().parse::<f32>().ok()? / 255.0,
-            ])
-        })
-        .collect();
-    if safelight_pipeline::adjust::curve_is_identity(&points) {
-        Vec::new()
-    } else {
-        points
-    }
 }
 
 const BASE85: &[u8; 85] =
@@ -217,26 +204,109 @@ fn base85(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A look table from its `crs:Table_…` text.
-pub fn decode_table(text: &str) -> Option<HsvTable> {
+/// A big table's text → its (inflated) stream.
+fn big_table(text: &str) -> Option<Vec<u8>> {
     let raw = base85(text)?;
     let size = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
-    let data = miniz_oxide::inflate::decompress_to_vec_zlib(raw.get(4..)?).ok()?;
-    if data.len() != size {
+    if size > 128 << 20 {
         return None;
     }
+    let data = miniz_oxide::inflate::decompress_to_vec_zlib(raw.get(4..)?).ok()?;
+    (data.len() == size).then_some(data)
+}
+
+/// A 3D RGB table from its `crs:Table_…` text. 1D tables (per-channel curves) become
+/// 3D ones.
+pub fn decode_rgb_table(text: &str) -> Option<RgbTable> {
+    let data = big_table(text)?;
+    let mut at = 0usize;
+    let mut u32_ = || -> Option<u32> {
+        let v = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+        at += 4;
+        Some(v)
+    };
+    if u32_()? != 1 || u32_()? != 1 {
+        return None;
+    }
+    let (dimensions, n) = (u32_()?, u32_()? as usize);
+    let entries = match (dimensions, n) {
+        (1, 2..=4096) => n,
+        (3, 2..=32) => n * n * n,
+        _ => return None,
+    };
+    let nop = |i: usize| ((i * 0xFFFF + (n >> 1)) / (n - 1)) as u16;
+    let mut raw = Vec::with_capacity(entries);
+    let mut pos = at;
+    for e in 0..entries {
+        let (ri, gi, bi) = if dimensions == 1 {
+            (e, e, e)
+        } else {
+            (e / (n * n), (e / n) % n, e % n)
+        };
+        let mut v = [0f32; 3];
+        for (k, idx) in [ri, gi, bi].into_iter().enumerate() {
+            let d = u16::from_le_bytes(data.get(pos..pos + 2)?.try_into().ok()?);
+            pos += 2;
+            v[k] = d.wrapping_add(nop(idx)) as f32 / 65535.0;
+        }
+        raw.push(v);
+    }
+    let word = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?))
+    };
+    let (primaries, gamma, gamut) = (word(pos)?, word(pos + 4)?, word(pos + 8)?);
+    let max = f64::from_le_bytes(data.get(pos + 20..pos + 28)?.try_into().ok()?);
+    if primaries > 4 || gamma > 4 || gamut > 1 {
+        return None;
+    }
+    // A 1D table: each channel through its own curve, as a 3D grid.
+    let (divisions, samples) = if dimensions == 1 {
+        let m = 33usize;
+        let curve = |k: usize, x: f32| {
+            let p = x * (n - 1) as f32;
+            let i = (p as usize).min(n - 2);
+            raw[i][k] + (raw[i + 1][k] - raw[i][k]) * (p - i as f32)
+        };
+        let samples = (0..m * m * m)
+            .map(|e| {
+                let idx = [e / (m * m), (e / m) % m, e % m];
+                [0, 1, 2].map(|k| curve(k, idx[k] as f32 / (m - 1) as f32))
+            })
+            .collect();
+        (m, samples)
+    } else {
+        (n, raw)
+    };
+    Some(RgbTable {
+        divisions,
+        samples,
+        primaries: primaries as u8,
+        gamma: gamma as u8,
+        extend: gamut == 1,
+        max_amount: (max as f32).max(1.0),
+    })
+}
+
+/// A look table from its `crs:Table_…` text.
+pub fn decode_table(text: &str) -> Option<HsvTable> {
+    let data = big_table(text)?;
     let word = |i: usize| -> Option<u32> {
         Some(u32::from_le_bytes(
             data.get(i * 4..i * 4 + 4)?.try_into().ok()?,
         ))
     };
+    // Version 1, or 2 (which adds the min/max amount after the encoding).
+    if word(0)? != 0 || !(1..=2).contains(&word(1)?) {
+        return None;
+    }
     let (hue, sat, val) = (word(2)? as usize, word(3)? as usize, word(4)? as usize);
     let entries = hue.checked_mul(sat)?.checked_mul(val)?;
     if hue == 0 || sat < 2 || val == 0 || entries > 1 << 20 {
         return None;
     }
-    // Then the value encoding; only linear (0) is supported.
-    if word(5 + entries * 3)? != 0 {
+    // Then the value encoding: 0 linear, 1 sRGB.
+    let encoding = word(5 + entries * 3)?;
+    if encoding > 1 {
         return None;
     }
     let f = |i: usize| f32::from_bits(word(5 + i).unwrap_or(0));
@@ -247,6 +317,7 @@ pub fn decode_table(text: &str) -> Option<HsvTable> {
         data: (0..entries)
             .map(|e| [f(e * 3), f(e * 3 + 1), f(e * 3 + 2)])
             .collect(),
+        srgb: encoding == 1,
     })
 }
 
@@ -301,6 +372,7 @@ mod tests {
                     ]
                 })
                 .collect(),
+            srgb: false,
         }
     }
 
@@ -326,15 +398,24 @@ mod tests {
         let look = parse(&xmp(&encode(&t), "")).expect("parses");
         assert_eq!(look.name, "Test Look");
         assert_eq!(look.table, Some(t));
-        assert_eq!(look.curves.master.len(), 3);
-        assert!((look.curves.master[1][0] - 22.0 / 255.0).abs() < 1e-6);
-        assert!(look.curves.red.is_empty(), "the straight line is no curve");
+        let curves = &look.settings.curves;
+        assert_eq!(curves.master.len(), 3);
+        assert!((curves.master[1][0] - 22.0 / 255.0).abs() < 1e-6);
+        assert!(
+            safelight_pipeline::adjust::curve_is_identity(&curves.red),
+            "the straight line is no curve"
+        );
         assert_eq!(
-            (look.clarity, look.highlights, look.shadows),
+            (
+                look.settings.clarity,
+                look.settings.highlights,
+                look.settings.shadows
+            ),
             (10.0, -12.0, 0.0)
         );
         assert!(!look.grayscale);
-        // Creative profiles on a 3D table aren't usable; corrupt tables aren't read.
+        // A creative profile whose RGB table is missing isn't read; corrupt tables
+        // aren't either.
         assert!(parse(&xmp(&encode(&sample_table()), r#"crs:RGBTable="DEF""#)).is_none());
         // Adaptive profiles neither.
         assert!(
@@ -386,11 +467,43 @@ mod tests {
                     (t.hue_divisions, t.sat_divisions, t.val_divisions),
                     (36, 16, 16)
                 );
-                assert_eq!(look.curves.master.len(), 7);
+                assert_eq!(look.settings.curves.master.len(), 7);
             }
             if name == "Adobe Monochrome" {
                 assert!(look.grayscale);
             }
         }
+    }
+
+    /// Adobe's creative profiles, where installed: every one Safelight offers reads,
+    /// with a 3D table.
+    #[test]
+    fn reads_installed_creative_profiles() {
+        let dir = Path::new("/Library/Application Support/Adobe/CameraRaw/Settings/Adobe/Profiles");
+        if !dir.join("Artistic").is_dir() {
+            eprintln!("creative profiles not installed: skipping");
+            return;
+        }
+        let found = scan(&[dir.to_path_buf()]);
+        let mut creative = 0;
+        for (name, path) in &found {
+            let look = parse(&std::fs::read_to_string(path).unwrap()).expect(name);
+            if let Some(t) = &look.rgb_table {
+                creative += 1;
+                assert_eq!(t.samples.len(), t.divisions.pow(3), "{name}");
+                eprintln!(
+                    "{name}: {}³ primaries {} gamma {} extend {} amount {} max {}",
+                    t.divisions, t.primaries, t.gamma, t.extend, look.rgb_amount, t.max_amount
+                );
+            }
+        }
+        assert!(found.iter().any(|(n, _)| n == "Artistic 01"), "{found:?}");
+        assert!(creative >= 20, "{creative}");
+        // Camera-matching looks for other cameras aren't offered.
+        assert!(
+            !found
+                .iter()
+                .any(|(_, p)| p.to_string_lossy().contains("/Camera/"))
+        );
     }
 }

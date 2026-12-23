@@ -14,7 +14,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 zstd = { version = "0.14.5", optional = true }
 zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 zune-core = { version = "0.5.5", default-features = false, features = ["std"] }
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 thiserror = "2.0.21"
 
 [features]

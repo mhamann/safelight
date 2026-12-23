@@ -28,17 +28,19 @@ use safelight_pipeline::masks::MaskFrame;
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 82 * 16;
+const UNIFORM_LEN: usize = 89 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
+/// Largest RGB table (the DNG SDK's limit): stored as `n × n²` texels.
+const RGB_TABLE_MAX: usize = 32;
 /// The histogram samples every `HISTOGRAM_STRIDE`-th pixel in both directions (keep in
 /// sync with the shader).
 pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (82 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (89 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -84,7 +86,7 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
             t.hue_divisions as f32,
             t.sat_divisions as f32,
             t.val_divisions as f32,
-            1.0,
+            if t.srgb { 2.0 } else { 1.0 },
         ],
         None => [0.0; 4],
     };
@@ -166,6 +168,23 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
             }
             None => v.extend_from_slice(&[0.0; 20]),
         }
+    }
+    match plan
+        .rgb_table
+        .as_ref()
+        .filter(|t| t.table.divisions <= RGB_TABLE_MAX)
+    {
+        Some(t) => {
+            rows(&mut v, &t.to_table);
+            rows(&mut v, &t.from_table);
+            v.extend_from_slice(&[
+                t.table.divisions as f32,
+                t.table.gamma as f32,
+                if t.table.extend { 1.0 } else { 0.0 },
+                t.amount,
+            ]);
+        }
+        None => v.extend_from_slice(&[0.0; 28]),
     }
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
@@ -252,6 +271,9 @@ pub struct Renderer {
     look_table: wgpu::Texture,
     /// A profile look's table (Adobe Color...), after the profile's.
     preset_look_table: wgpu::Texture,
+    /// A creative look's 3D RGB table, and the one last uploaded.
+    rgb_table: wgpu::Texture,
+    rgb_uploaded: std::cell::RefCell<Option<Arc<safelight_pipeline::look::RgbTable>>>,
     /// Brush masks' alpha maps (one layer per mask slot), and the strokes each layer
     /// was last painted from.
     alphas: wgpu::Texture,
@@ -316,6 +338,7 @@ impl Renderer {
                 texture_entry(5),
                 texture_entry(6),
                 texture_entry(8),
+                texture_entry(9),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
                     visibility: stages,
@@ -515,6 +538,22 @@ impl Renderer {
             hue_sat_table: table("hue/sat table"),
             look_table: table("look table"),
             preset_look_table: table("profile look table"),
+            rgb_table: device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rgb table"),
+                size: wgpu::Extent3d {
+                    width: RGB_TABLE_MAX as u32,
+                    height: (RGB_TABLE_MAX * RGB_TABLE_MAX) as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            }),
+            rgb_uploaded: std::cell::RefCell::new(None),
             format: target_format,
             detail_pipeline,
             detail_layout,
@@ -648,6 +687,10 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(&view(&self.preset_look_table)),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&view(&self.rgb_table)),
+                },
+                wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.alphas.create_view(
                         &wgpu::TextureViewDescriptor {
@@ -768,6 +811,35 @@ impl Renderer {
                         },
                     );
                 }
+            }
+        }
+        if let Some(t) = plan
+            .rgb_table
+            .as_ref()
+            .filter(|t| t.table.divisions <= RGB_TABLE_MAX)
+        {
+            let mut last = self.rgb_uploaded.borrow_mut();
+            if last.as_ref().is_none_or(|l| !Arc::ptr_eq(l, &t.table)) {
+                let n = t.table.divisions;
+                let bytes: Vec<u8> = t
+                    .table
+                    .samples
+                    .iter()
+                    .flat_map(|e| [e[0], e[1], e[2], 0.0])
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                write_2d(
+                    queue,
+                    &self.rgb_table,
+                    &bytes,
+                    n as u32 * 16,
+                    wgpu::Extent3d {
+                        width: n as u32,
+                        height: (n * n) as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                *last = Some(t.table.clone());
             }
         }
         write_2d(

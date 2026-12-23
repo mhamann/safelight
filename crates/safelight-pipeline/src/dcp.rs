@@ -27,6 +27,10 @@ pub struct HsvTable {
     pub val_divisions: usize,
     /// `[val][hue][sat]`, as stored.
     pub data: Vec<HsvEntry>,
+    /// The value axis (and value scale) is sRGB-encoded (`ProfileLookTableEncoding`
+    /// 1), not linear.
+    #[serde(default)]
+    pub srgb: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -228,7 +232,9 @@ impl Profile {
                 ]
             })
         };
-        let table = |dims: u16, data: u16| {
+        // ProfileHueSatMapEncoding / ProfileLookTableEncoding: 1 = sRGB.
+        let srgb = |id: u16| nums(id).and_then(|n| n.first().copied()) == Some(1.0);
+        let table = |dims: u16, data: u16, encoding: u16| {
             let d = nums(dims)?;
             let v = nums(data)?;
             let (h, s, l) = (
@@ -244,6 +250,7 @@ impl Profile {
                     .chunks_exact(3)
                     .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
                     .collect(),
+                srgb: srgb(encoding),
             })
         };
         let illum = |id: u16| nums(id).and_then(|n| n.first().copied()).map(|c| c as u32);
@@ -253,9 +260,9 @@ impl Profile {
             temperature2: illuminant_kelvin(illum(50779).unwrap_or(21)),
             forward1: mat(50964),
             forward2: mat(50965),
-            hue_sat1: table(50937, 50938),
-            hue_sat2: table(50937, 50939),
-            look: table(50981, 50982),
+            hue_sat1: table(50937, 50938, 51107),
+            hue_sat2: table(50937, 50939, 51107),
+            look: table(50981, 50982, 51108),
             tone_curve: nums(50940)
                 .map(|n| {
                     n.chunks_exact(2)
@@ -443,10 +450,17 @@ impl HsvTable {
         }
         let hf = h_scaled - h0 as f32;
         let sf = s_scaled - s0 as f32;
+        // sRGB-encoded tables index and scale value encoded (as the DNG SDK does,
+        // within 0–1; above, the scale at 1 carries on).
+        let v_index = if self.srgb {
+            color::srgb_encode(v.min(1.0))
+        } else {
+            v.min(1.0)
+        };
         let (v0, v1, vf) = if self.val_divisions < 2 {
             (0, 0, 0.0)
         } else {
-            let v_scaled = v.min(1.0) * (self.val_divisions - 1) as f32;
+            let v_scaled = v_index * (self.val_divisions - 1) as f32;
             let v0 = (v_scaled as usize).min(self.val_divisions - 2);
             (v0, v0 + 1, v_scaled - v0 as f32)
         };
@@ -469,7 +483,13 @@ impl HsvTable {
         };
         let h = h + e[0] * (6.0 / 360.0);
         let s = (s * e[1]).min(1.0);
-        let v = v * e[2];
+        let v = if !self.srgb {
+            v * e[2]
+        } else if v <= 1.0 {
+            color::srgb_decode((v_index * e[2]).clamp(0.0, 1.0))
+        } else {
+            v * color::srgb_decode(e[2].min(1.0))
+        };
         hsv_to_rgb([h, s, v])
     }
 }
@@ -571,6 +591,7 @@ mod tests {
             sat_divisions: s,
             val_divisions: v,
             data: vec![[0.0, 1.0, 1.0]; h * s * v],
+            srgb: false,
         }
     }
 
