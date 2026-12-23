@@ -185,6 +185,15 @@ enum Command {
         #[arg(required = true, num_args = 2..=30)]
         targets: Vec<String>,
     },
+    /// AI denoise raws (SCUNet; `safelight models fetch scunet` first): each becomes a
+    /// new `-Denoised.dng` photo beside it.
+    Denoise {
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// 0–100: how much of the denoised result to use.
+        #[arg(long, default_value_t = 50.0)]
+        amount: f32,
+    },
     /// Subject-detection models for Subject masks (downloaded separately).
     Models {
         #[command(subcommand)]
@@ -401,15 +410,42 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
                     m.about
                 );
             }
+            let mb: u64 = safelight_segment::denoise::SCUNET
+                .iter()
+                .map(|f| f.bytes)
+                .sum();
+            println!(
+                "  scunet   {:>6.1} MB  {:<9}  SCUNet: AI denoise (`safelight denoise`)",
+                mb as f64 / 1e6,
+                if safelight_segment::denoise::installed(&dir) {
+                    "installed"
+                } else {
+                    "-"
+                },
+            );
             if used.is_none() {
                 println!("No subject model installed: run `safelight models fetch`.");
+            }
+        }
+        ModelsAction::Fetch { name } if name == "scunet" => {
+            for f in safelight_segment::denoise::SCUNET {
+                if !dir.join(f.file).is_file() {
+                    println!(
+                        "Downloading {} ({:.1} MB) from {}",
+                        f.file,
+                        f.bytes as f64 / 1e6,
+                        f.url
+                    );
+                }
+                let path = safelight_segment::fetch_file(&f, &dir)?;
+                println!("Installed {}", path.display());
             }
         }
         ModelsAction::Fetch { name } => {
             let spec = safelight_segment::MODELS
                 .iter()
                 .find(|m| m.name == name)
-                .with_context(|| format!("unknown model {name} (u2netp or isnet)"))?;
+                .with_context(|| format!("unknown model {name} (u2netp, isnet or scunet)"))?;
             if !dir.join(spec.file).is_file() {
                 println!(
                     "Downloading {} ({:.1} MB) from {}",
@@ -544,6 +580,16 @@ fn run(cli: Cli) -> Result<()> {
             );
             for (p, e) in &report.failed {
                 println!("  FAILED {}: {e}", p.display());
+            }
+        }
+        Command::Denoise { targets, amount } => {
+            for id in resolve_all(&cat, &targets)? {
+                let (new, r) = cat.denoise(id, amount)?;
+                println!(
+                    "Denoised photo {id} in {:.1} s: photo {new}, {}",
+                    r.elapsed_ms as f64 / 1000.0,
+                    r.path.display()
+                );
             }
         }
         Command::Pano { targets } => {

@@ -249,6 +249,38 @@ pub fn Inspector(app: App) -> impl IntoView {
         });
     };
     let hdr_count = move || app.selection.with(|s| s.len());
+    // AI denoise: the selection (or the focused photo).
+    let denoise_amount = RwSignal::new(50.0f32);
+    let denoise = move |_| {
+        let mut ids: Vec<safelight_core::PhotoId> = app
+            .selection
+            .with_untracked(|s| s.iter().copied().collect());
+        if ids.is_empty()
+            && let Some(item) = app.focused_item()
+        {
+            ids.push(item.id);
+        }
+        ids.sort_unstable();
+        let amount = denoise_amount.get_untracked();
+        hdr_busy.set(true);
+        hdr_status.set(Some(format!(
+            "Denoising {} photo{}… (about a minute each)",
+            ids.len(),
+            if ids.len() == 1 { "" } else { "s" }
+        )));
+        leptos::task::spawn_local(async move {
+            let result =
+                crate::api::request(safelight_protocol::Request::Denoise { ids, amount }).await;
+            let _ = hdr_busy.try_set(false);
+            let _ = hdr_status.try_set(Some(match result {
+                Ok(safelight_protocol::Response::Denoised { names, .. }) => {
+                    format!("Made {}.", names.join(", "))
+                }
+                Ok(_) => "Unexpected answer from the server.".into(),
+                Err(e) => e,
+            }));
+        });
+    };
     let stitch_pano = move |_| {
         let ids: Vec<safelight_core::PhotoId> = app.selection.with_untracked(|s| {
             let mut v: Vec<_> = s.iter().copied().collect();
@@ -367,6 +399,22 @@ pub fn Inspector(app: App) -> impl IntoView {
                         <a class="export-btn" href=format!("/export/{}?format=tiff", s.id) download title="16-bit TIFF">"TIFF"</a>
                     </div>
 
+                    <Show when=move || s.kind.is_raw()>
+                        <h3>"Enhance"</h3>
+                        <div class="export-row">
+                            <button class="export-btn" disabled=move || hdr_busy.get()
+                                title="AI denoise into a new raw (DNG) beside this one"
+                                on:click=denoise>"Denoise"</button>
+                            <label class="denoise-amount" title="How much of the denoised result to use">
+                                <input type="range" min="0" max="100" step="5"
+                                    prop:value=move || denoise_amount.get().to_string()
+                                    on:input=move |ev| {
+                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() { denoise_amount.set(v) }
+                                    } />
+                                <span>{move || format!("{:.0}", denoise_amount.get())}</span>
+                            </label>
+                        </div>
+                    </Show>
                     <Show when=move || (2..=30).contains(&hdr_count())>
                         <h3>"Merge"</h3>
                         <div class="export-row">

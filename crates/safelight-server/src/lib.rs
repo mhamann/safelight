@@ -462,6 +462,32 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 },
             })
         }
+        Request::Denoise { ids, amount } => {
+            let files = state.read(move |c| c.hdr_sources(&ids)).await?;
+            let (mut new_ids, mut names) = (Vec::new(), Vec::new());
+            for file in files {
+                let result = tokio::task::spawn_blocking(move || {
+                    safelight_catalog::enhance::denoise_file(&file, amount, &|_, _| {})
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                let path = result.path.clone();
+                new_ids.push(state.write(move |c| c.add_file(&path)).await?);
+                names.push(
+                    result
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                );
+                state.emit(Event::LibraryChanged);
+            }
+            Ok(Response::Denoised {
+                ids: new_ids,
+                names,
+            })
+        }
         Request::MergePano { ids } => {
             let files = state.read(move |c| c.hdr_sources(&ids)).await?;
             let result =

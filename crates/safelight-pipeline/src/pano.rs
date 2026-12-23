@@ -202,6 +202,7 @@ fn small_luma(frame: &SceneImage, edge: usize) -> (Vec<f32>, usize, usize, f64) 
 /// The homography taking `frame`'s pixels onto `reference`'s (both full resolution,
 /// any exposures), from matched features, with its inlier count.
 /// `edge`: working size (long edge, pixels); larger is more precise and slower.
+#[cfg(feature = "raw")] // used by HDR merge
 pub(crate) fn register(
     reference: &SceneImage,
     frame: &SceneImage,

@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -166,6 +166,13 @@ pub enum Request {
     MergePano {
         ids: Vec<PhotoId>,
     },
+    /// AI denoise raws (`amount` 0–100), each into a new photo beside it. Answered
+    /// with `Denoised` (takes a while: about a minute per 20 MP); everyone gets
+    /// `LibraryChanged`.
+    Denoise {
+        ids: Vec<PhotoId>,
+        amount: f32,
+    },
 }
 
 // Messages are decoded, handled and dropped one at a time; boxing the big variant
@@ -220,6 +227,11 @@ pub enum Response {
         name: String,
         width: u32,
         height: u32,
+    },
+    /// Answer to `Denoise`: the new photos.
+    Denoised {
+        ids: Vec<PhotoId>,
+        names: Vec<String>,
     },
     /// Answer to `Auto`.
     AutoSettings {

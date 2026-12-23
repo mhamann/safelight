@@ -20,6 +20,7 @@ use safelight_pipeline::local::{box_filter, guided_filter};
 use safelight_pipeline::masks::Alpha;
 use tract_onnx::prelude::*;
 
+pub mod denoise;
 pub mod sky;
 
 #[derive(Debug, thiserror::Error)]
@@ -243,9 +244,35 @@ pub(crate) fn local_std(v: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         .collect()
 }
 
+/// One downloadable file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelFile {
+    pub file: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
+}
+
+impl ModelSpec {
+    pub fn files(&self) -> [ModelFile; 1] {
+        [ModelFile {
+            file: self.file,
+            url: self.url,
+            sha256: self.sha256,
+            bytes: self.bytes,
+        }]
+    }
+}
+
 /// Download a model into `dir` with `curl`, checking its SHA-256. Skips it if it's
 /// already there and intact.
 pub fn fetch(spec: &ModelSpec, dir: &Path) -> Result<PathBuf, SegmentError> {
+    fetch_file(&spec.files()[0], dir)
+}
+
+/// Download one file into `dir` with `curl`, checking its SHA-256 (skipped if it's
+/// already there and intact).
+pub fn fetch_file(spec: &ModelFile, dir: &Path) -> Result<PathBuf, SegmentError> {
     use sha2::Digest;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(spec.file);

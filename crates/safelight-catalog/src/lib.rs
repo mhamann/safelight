@@ -18,6 +18,7 @@ pub mod auth;
 pub mod detect;
 mod develop;
 mod edit;
+pub mod enhance;
 mod export;
 mod fts;
 pub mod hdr;

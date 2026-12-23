@@ -808,7 +808,7 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - Spherical projection for tall or 360° panoramas.
       - Boundary warp.
       - Real panorama sets to test against (the library has none).
-- Next: harden HDR and panorama (Slices O, P); then AI denoise and People masks.
+- Next: harden HDR and panorama (Slices O, P); then AI denoise (Q) and People masks.
 
 ### Slice O: HDR hardening ✅
 
@@ -868,6 +868,42 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
         seamless and correctly framed, 0.2–0.35 s each at half size.
 - Not yet: full bundle adjustment (rotations + focal by LM), spherical / 360°
   projection, boundary warp.
+
+### Slice Q: AI denoise ✅
+
+- [x] **Model:** SCUNet (Zhang et al. 2023, Apache-2.0 code and weights), the blind
+      "real, PSNR" variant, which stays faithful (the GAN variant invents texture).
+      ONNX export by Heliosoph: a 3.8 MB graph plus 73 MB of weights.
+      `safelight models fetch scunet` downloads it, SHA-256-checked. A permissive
+      license and one of the strongest blind real-photo denoisers, so no non-commercial
+      alternative was needed.
+- [x] **tract:** the export records symbolic shapes inside the graph; loading with
+      `with_ignore_value_info` / `with_ignore_output_shapes` and a fixed 256 px input
+      works. One tile takes ~1.0 s on one core.
+- [x] **`segment::denoise`:**
+      - **Encoding:** the model was trained on sRGB, so camera RGB is white-balanced,
+        scaled so nothing exceeds 1, and gamma-encoded for it, then decoded back.
+      - **Tiles:** 256 px tiles overlap by 32 px with feathered weights, run in
+        parallel.
+      - **Mean matching:** gamma-domain denoising shifts local means by a few % in
+        deep shadows. Each channel is scaled back to the original's local mean
+        (radius 24 px, ratio clamped to ±25%); measured bias goes from −1.6…−3.4% to
+        ~0.1%.
+      - Sensor-clipped pixels stay as they were, and Amount (0–100) blends with the
+        original.
+      - Tests run with stand-in models: the identity reassembles 3 × 2 tiles exactly;
+        a smoothing, darkening model gets its darkening taken back out; amount 0 is
+        the original; clipped pixels stay.
+- [x] **Output:** `<stem>-Denoised.dng` beside the raw (16-bit linear DNG, the raw's
+      camera, color, EXIF and orientation), added to the library.
+      - `safelight denoise <photos> --amount N` (default 50).
+      - Server `Denoise { ids, amount }`.
+      - An Inspector "Enhance → Denoise" button with an Amount slider (raws only).
+      - Real photo (your ISO 3200 `IMG_7291`, 18 MP): 75 s on 10 cores. The heavy
+        luminance and color noise is gone and fabric weave and edges are kept; the
+        output is 70 MB.
+- Not yet: progress in the UI (the request just waits), a GPU path, denoising on the
+  raw mosaic before demosaic (as Lightroom does).
 
 ## Later
 
