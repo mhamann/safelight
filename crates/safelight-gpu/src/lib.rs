@@ -28,7 +28,7 @@ use safelight_pipeline::masks::MaskFrame;
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 74 * 16;
+const UNIFORM_LEN: usize = 79 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
@@ -38,7 +38,7 @@ pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (74 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (79 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -99,6 +99,18 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
     for band in plan.hsl.unwrap_or_default() {
         v.extend_from_slice(&band);
         v.push(0.0);
+    }
+    // Color grading: four wheels (tint a, b, EV) and the tonal ranges.
+    match &plan.grading {
+        Some(g) => {
+            for w in g.wheels {
+                v.extend_from_slice(&w);
+                v.push(0.0);
+            }
+            v.extend_from_slice(&g.ranges);
+            v.push(1.0);
+        }
+        None => v.extend_from_slice(&[0.0; 20]),
     }
     let (luma, amount) = plan.dehaze.unwrap_or(([0.0; 3], 0.0));
     v.extend_from_slice(&map.atmosphere);

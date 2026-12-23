@@ -41,6 +41,9 @@ struct Plan {
     // hue shift (degrees), saturation − 1, luminance EV.
     hsl: array<vec4f, 8>,
     // Dehaze: xyz the haze color (camera RGB), w the amount (−1…1)...
+    // Color grading: shadows, midtones, highlights, global (tint a, b, EV), then
+    // the ranges (shadows end, highlights start, half-width, on).
+    grade: array<vec4f, 5>,
     dehaze: vec4f,
     // ...xyz camera → guide luminance, w: 1 = on.
     dehaze_luma: vec4f,
@@ -373,6 +376,39 @@ fn mask_weight(i: u32, p: vec2f, size: vec2f) -> f32 {
     return w;
 }
 
+// Luminance-keeping tint toward a hue (`masks::cast_color`), by a chroma vector.
+fn apply_cast(c: vec3f, ab: vec2f) -> vec3f {
+    let strength = min(length(ab), 1.0);
+    if (strength <= 0.0) {
+        return c;
+    }
+    var hue = degrees(atan2(ab.y, ab.x));
+    hue = hue - floor(hue / 360.0) * 360.0;
+    let pastel = 0.5 + 0.5 * hsv_to_rgb(vec3f(hue / 60.0, 1.0, 1.0));
+    // `masks::SRGB_TO_WORKING`.
+    let rgb = vec3f(
+        dot(vec3f(0.627504, 0.329275, 0.043303), pastel),
+        dot(vec3f(0.069108, 0.919519, 0.01136), pastel),
+        dot(vec3f(0.016394, 0.088011, 0.89538), pastel),
+    );
+    let luma = plan.luma_vibrance.xyz;
+    let tone = rgb / max(dot(luma, rgb), 1e-6);
+    return c * (vec3f(1.0) + strength * (tone - vec3f(1.0)));
+}
+
+// `adjust::apply_grading`.
+fn apply_grading(c: vec3f) -> vec3f {
+    let y = max(dot(plan.luma_vibrance.xyz, c), 0.0);
+    let t = srgb_encode(min(y, 1.0));
+    let r = plan.grade[4];
+    let shadows = 1.0 - smoothstep_(r.x - r.z, r.x + r.z, t);
+    let highlights = smoothstep_(r.y - r.z, r.y + r.z, t);
+    let mids = max(1.0 - shadows - highlights, 0.0);
+    let acc = shadows * plan.grade[0].xyz + mids * plan.grade[1].xyz
+        + highlights * plan.grade[2].xyz + plan.grade[3].xyz;
+    return apply_cast(c * exp2(acc.z), acc.xy);
+}
+
 // `masks::MaskPlan::sum`: the masks' adjustments here, weighted and summed
 // (`masks::Adjust` as three vec4s).
 struct MaskSum {
@@ -437,20 +473,7 @@ fn apply_masks(working: vec3f, m: MaskSum, hood: vec2f) -> vec3f {
         c = vec3f(y2) + k * (c - vec3f(y2));
     }
     // Color cast (`masks::cast_color`).
-    let strength = min(length(m.c.yz), 1.0);
-    if (strength > 0.0) {
-        var hue = degrees(atan2(m.c.z, m.c.y));
-        hue = hue - floor(hue / 360.0) * 360.0;
-        let pastel = 0.5 + 0.5 * hsv_to_rgb(vec3f(hue / 60.0, 1.0, 1.0));
-        // `masks::SRGB_TO_WORKING`.
-        let rgb = vec3f(
-            dot(vec3f(0.627504, 0.329275, 0.043303), pastel),
-            dot(vec3f(0.069108, 0.919519, 0.01136), pastel),
-            dot(vec3f(0.016394, 0.088011, 0.89538), pastel),
-        );
-        let tone = rgb / max(dot(luma, rgb), 1e-6);
-        c *= vec3f(1.0) + strength * (tone - vec3f(1.0));
-    }
+    c = apply_cast(c, m.c.yz);
     return c;
 }
 
@@ -496,6 +519,9 @@ fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
     );
     if (plan.profile_on.y > 0.5) {
         working = apply_hsl(working);
+    }
+    if (plan.grade[4].w > 0.5) {
+        working = apply_grading(working);
     }
     if (plan.mask_count.x > 0.5) {
         var hood = vec2f(0.0);

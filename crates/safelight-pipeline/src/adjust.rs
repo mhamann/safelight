@@ -268,3 +268,160 @@ mod tests {
         assert_eq!(band_weights(330.0).0, 7);
     }
 }
+
+/// One color grading wheel: a tint (hue in degrees, saturation 0–100) and a
+/// luminance shift (−100…100).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wheel {
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+/// Color grading (Lightroom's three-way wheels plus global): shadows, midtones and
+/// highlights each tinted and brightened in their tonal range; `blending` (0–100)
+/// widens the ranges' overlap, `balance` (−100…100) moves them toward the shadows
+/// (negative) or the highlights (positive).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGrading {
+    pub shadows: Wheel,
+    pub midtones: Wheel,
+    pub highlights: Wheel,
+    pub global: Wheel,
+    pub blending: f32,
+    pub balance: f32,
+}
+
+impl Default for ColorGrading {
+    fn default() -> Self {
+        Self {
+            shadows: Wheel::default(),
+            midtones: Wheel::default(),
+            highlights: Wheel::default(),
+            global: Wheel::default(),
+            blending: 50.0,
+            balance: 0.0,
+        }
+    }
+}
+
+/// Wheel luminance ±100 moves its range by this many EV.
+const GRADE_LUM_EV: f32 = 1.0;
+
+/// Color grading resolved for rendering: per wheel (shadows, midtones, highlights,
+/// global) the tint as a chroma vector (strength · cos/sin hue) and the luminance
+/// (EV), and the tonal ranges: where shadows end and highlights begin (encoded
+/// luminance) and the transitions' half-width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradePlan {
+    pub wheels: [[f32; 3]; 4],
+    pub ranges: [f32; 3],
+}
+
+impl ColorGrading {
+    pub fn is_identity(&self) -> bool {
+        [self.shadows, self.midtones, self.highlights, self.global]
+            .iter()
+            .all(|w| w.saturation == 0.0 && w.luminance == 0.0)
+    }
+
+    pub fn plan(&self) -> Option<GradePlan> {
+        if self.is_identity() {
+            return None;
+        }
+        let wheel = |w: Wheel| {
+            let strength = (w.saturation / 100.0).clamp(0.0, 1.0);
+            let (sin, cos) = w.hue.to_radians().sin_cos();
+            [
+                strength * cos,
+                strength * sin,
+                w.luminance.clamp(-100.0, 100.0) / 100.0 * GRADE_LUM_EV,
+            ]
+        };
+        let shift = -0.2 * (self.balance / 100.0).clamp(-1.0, 1.0);
+        let width = 0.05 + 0.3 * (self.blending / 100.0).clamp(0.0, 1.0);
+        Some(GradePlan {
+            wheels: [
+                wheel(self.shadows),
+                wheel(self.midtones),
+                wheel(self.highlights),
+                wheel(self.global),
+            ],
+            ranges: [0.33 + shift, 0.67 + shift, width],
+        })
+    }
+}
+
+/// Shadows, midtones and highlights weights (summing to 1) for a pixel whose
+/// display-encoded luminance is `t`.
+#[inline]
+pub fn grade_weights(t: f32, ranges: [f32; 3]) -> [f32; 3] {
+    let [c1, c2, w] = ranges;
+    let smooth = |e0: f32, e1: f32, x: f32| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let shadows = 1.0 - smooth(c1 - w, c1 + w, t);
+    let highlights = smooth(c2 - w, c2 + w, t);
+    [shadows, (1.0 - shadows - highlights).max(0.0), highlights]
+}
+
+/// Apply color grading to a linear working color (Rec.2020).
+#[inline]
+pub fn apply_grading(g: &GradePlan, c: [f32; 3], luma: [f32; 3]) -> [f32; 3] {
+    let y = (luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2]).max(0.0);
+    let t = crate::color::srgb_encode(y.min(1.0));
+    let [ws, wm, wh] = grade_weights(t, g.ranges);
+    let mut acc = [0.0f32; 3];
+    for (k, wt) in [ws, wm, wh, 1.0].into_iter().enumerate() {
+        (0..3).for_each(|i| acc[i] += wt * g.wheels[k][i]);
+    }
+    let [a, b, ev] = acc;
+    let gain = ev.exp2();
+    let mut out = c.map(|v| v * gain);
+    let strength = (a * a + b * b).sqrt().min(1.0);
+    if strength > 0.0 {
+        let tint = crate::masks::cast_color(b.atan2(a).to_degrees(), luma);
+        out = [0, 1, 2].map(|k| out[k] * (1.0 + strength * (tint[k] - 1.0)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod grading_tests {
+    use super::*;
+
+    #[test]
+    fn grading_tints_its_range_and_keeps_luminance() {
+        let luma = crate::color::REC2020_TO_XYZ[1];
+        let g = ColorGrading {
+            shadows: Wheel {
+                hue: 220.0,
+                saturation: 60.0,
+                luminance: 0.0,
+            },
+            highlights: Wheel {
+                hue: 40.0,
+                saturation: 60.0,
+                luminance: 0.0,
+            },
+            ..Default::default()
+        }
+        .plan()
+        .unwrap();
+        let y = |c: [f32; 3]| luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2];
+        let dark = apply_grading(&g, [0.01; 3], luma);
+        assert!(dark[2] > dark[0], "shadows blue: {dark:?}");
+        assert!((y(dark) - 0.01).abs() < 1e-5);
+        let bright = apply_grading(&g, [0.8; 3], luma);
+        assert!(bright[0] > bright[2], "highlights warm: {bright:?}");
+        // Weights cover everything.
+        for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            let w = grade_weights(t, g.ranges);
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        }
+        assert!(ColorGrading::default().plan().is_none());
+    }
+}

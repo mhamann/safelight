@@ -251,6 +251,8 @@ pub struct DevelopSettings {
     pub curves: Curves,
     /// Color mixer: hue, saturation and luminance per color band.
     pub hsl: Hsl,
+    /// Color grading: shadows / midtones / highlights / global tints.
+    pub color_grading: crate::adjust::ColorGrading,
     /// Local adjustments (linear and radial masks).
     pub masks: Vec<crate::masks::Mask>,
     /// Spot removal (healed or cloned circles), applied to the scene before develop.
@@ -297,6 +299,7 @@ impl Default for DevelopSettings {
             dehaze: 0.0,
             curves: Curves::default(),
             hsl: Hsl::default(),
+            color_grading: Default::default(),
             masks: Vec::new(),
             spots: Vec::new(),
         }
@@ -372,6 +375,8 @@ pub struct SettingGroups {
     pub curve: bool,
     /// Color mixer.
     pub color_mixer: bool,
+    /// Color grading.
+    pub color_grading: bool,
     /// Masks (local adjustments).
     pub masks: bool,
     /// Spot removal.
@@ -392,6 +397,7 @@ impl Default for SettingGroups {
             lens: true,
             curve: true,
             color_mixer: true,
+            color_grading: true,
             // Masks and spots are drawn for one photo's composition.
             masks: false,
             spots: false,
@@ -411,6 +417,7 @@ impl SettingGroups {
         lens: true,
         curve: true,
         color_mixer: true,
+        color_grading: true,
         masks: true,
         spots: true,
     };
@@ -426,6 +433,7 @@ impl SettingGroups {
             || self.lens
             || self.curve
             || self.color_mixer
+            || self.color_grading
             || self.masks
             || self.spots)
     }
@@ -471,6 +479,9 @@ impl SettingGroups {
         }
         if self.color_mixer {
             out.hsl = from.hsl;
+        }
+        if self.color_grading {
+            out.color_grading = from.color_grading;
         }
         if self.masks {
             out.masks = from.masks.clone();
@@ -632,6 +643,7 @@ pub struct RenderPlan {
     pub lut: Vec<[f32; 3]>,
     /// Color mixer per band: (hue shift °, saturation − 1, luminance EV).
     pub hsl: Option<[[f32; 3]; 8]>,
+    pub grading: Option<crate::adjust::GradePlan>,
     /// Local adjustments (evaluated per pixel through a [`crate::masks::MaskFrame`]).
     pub masks: Option<crate::masks::MaskPlan>,
     /// Working (Rec.2020) luminance weights.
@@ -756,6 +768,7 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         white,
         lut: crate::adjust::apply_curves(&tone_lut(s, color.display_referred), &s.curves),
         hsl: s.hsl.plan(),
+        grading: s.color_grading.plan(),
         masks: crate::masks::MaskPlan::new(&s.masks),
         guide_luma: local::guide_luma(color),
         log_gain: s.exposure + color.baseline_exposure,
@@ -986,6 +999,9 @@ impl RenderPlan {
         let mut working = apply_vibrance(working.map(|c| c * gain), self.vibrance);
         if let Some(hsl) = &self.hsl {
             working = crate::adjust::apply_hsl(hsl, working);
+        }
+        if let Some(g) = &self.grading {
+            working = crate::adjust::apply_grading(g, working, self.luma);
         }
         if let (Some(masks), Some(acc)) = (&self.masks, masked) {
             working = masks.apply(working, acc, self.luma, hood);
@@ -1588,6 +1604,7 @@ mod tests {
             lens: false,
             curve: false,
             color_mixer: false,
+            color_grading: false,
             masks: false,
             ..Default::default()
         };

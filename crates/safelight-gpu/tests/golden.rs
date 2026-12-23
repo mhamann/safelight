@@ -420,6 +420,36 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                 ..d()
             },
         ),
+        (
+            "color grading",
+            DevelopSettings {
+                color_grading: safelight_pipeline::adjust::ColorGrading {
+                    shadows: safelight_pipeline::adjust::Wheel {
+                        hue: 210.0,
+                        saturation: 45.0,
+                        luminance: -20.0,
+                    },
+                    midtones: safelight_pipeline::adjust::Wheel {
+                        hue: 100.0,
+                        saturation: 15.0,
+                        luminance: 10.0,
+                    },
+                    highlights: safelight_pipeline::adjust::Wheel {
+                        hue: 40.0,
+                        saturation: 50.0,
+                        luminance: 15.0,
+                    },
+                    global: safelight_pipeline::adjust::Wheel {
+                        hue: 300.0,
+                        saturation: 10.0,
+                        luminance: 0.0,
+                    },
+                    blending: 70.0,
+                    balance: 25.0,
+                },
+                ..d()
+            },
+        ),
         ("detected mask + strokes", {
             use safelight_pipeline::masks::{
                 Alpha, Attached, LocalAdjust, Mask, MaskShape, Stroke, Target,

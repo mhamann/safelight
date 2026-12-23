@@ -1093,6 +1093,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     <summary>"Color mixer"</summary>
                     <crate::adjust_panels::ColorMixer settings=settings last_label=last_label />
                 </details>
+                <details class="dev-section"
+                    open=move || settings.with(|s| !s.color_grading.is_identity())>
+                    <summary>"Color grading"</summary>
+                    <crate::adjust_panels::ColorGradingPanel settings=settings last_label=last_label />
+                </details>
                 <h3>"Lens"</h3>
                 <label class="dev-check"
                     title=move || info.with(|i| i.as_ref().and_then(|d| d.lens_profile.clone()))

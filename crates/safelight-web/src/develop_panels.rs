@@ -234,6 +234,7 @@ pub fn GroupForm(
             {check("Sharpening & noise reduction", |g| g.detail, |g, v| g.detail = v)}
             {check("Point curves", |g| g.curve, |g, v| g.curve = v)}
             {check("Color mixer", |g| g.color_mixer, |g, v| g.color_mixer = v)}
+            {check("Color grading", |g| g.color_grading, |g, v| g.color_grading = v)}
             {check("Lens corrections", |g| g.lens, |g, v| g.lens = v)}
             {check("Crop & straighten", |g| g.crop, |g, v| g.crop = v)}
             {check("Masks", |g| g.masks, |g, v| g.masks = v)}

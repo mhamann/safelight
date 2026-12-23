@@ -365,9 +365,44 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
         s.hsl.saturation[i] = num(&format!("SaturationAdjustment{c}")).unwrap_or(0.0);
         s.hsl.luminance[i] = num(&format!("LuminanceAdjustment{c}")).unwrap_or(0.0);
     }
+    // Color grading. Shadows and highlights keep split toning's names for hue and
+    // saturation (and its balance); the rest is ColorGrade*.
+    let wheel = |hue: &str, sat: &str, lum: &str| safelight_pipeline::adjust::Wheel {
+        hue: num(hue).unwrap_or(0.0),
+        saturation: num(sat).unwrap_or(0.0),
+        luminance: num(lum).unwrap_or(0.0),
+    };
+    s.color_grading = safelight_pipeline::adjust::ColorGrading {
+        shadows: wheel(
+            "SplitToningShadowHue",
+            "SplitToningShadowSaturation",
+            "ColorGradeShadowLum",
+        ),
+        midtones: wheel(
+            "ColorGradeMidtoneHue",
+            "ColorGradeMidtoneSat",
+            "ColorGradeMidtoneLum",
+        ),
+        highlights: wheel(
+            "SplitToningHighlightHue",
+            "SplitToningHighlightSaturation",
+            "ColorGradeHighlightLum",
+        ),
+        global: wheel(
+            "ColorGradeGlobalHue",
+            "ColorGradeGlobalSat",
+            "ColorGradeGlobalLum",
+        ),
+        blending: num("ColorGradeBlending").unwrap_or(50.0),
+        balance: num("SplitToningBalance").unwrap_or(0.0),
+    };
+    if s.color_grading.is_identity() {
+        // Hues without saturation are no edit.
+        s.color_grading = Default::default();
+    }
 
     // What Lightroom has that Safelight doesn't map yet.
-    let checks: [(&'static str, bool); 9] = [
+    let checks: [(&'static str, bool); 8] = [
         (
             "parametric curve",
             [
@@ -375,21 +410,6 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
                 "ParametricDarks",
                 "ParametricLights",
                 "ParametricHighlights",
-            ]
-            .iter()
-            .any(|k| set(k)),
-        ),
-        (
-            "color grading",
-            [
-                "ColorGradeGlobalSat",
-                "ColorGradeGlobalLum",
-                "ColorGradeMidtoneSat",
-                "ColorGradeMidtoneLum",
-                "ColorGradeShadowLum",
-                "ColorGradeHighlightLum",
-                "SplitToningShadowSaturation",
-                "SplitToningHighlightSaturation",
             ]
             .iter()
             .any(|k| set(k)),
@@ -852,6 +872,18 @@ pub fn parse_xmp_preset(xml: &str) -> Option<XmpPreset> {
                 || has(&format!("SaturationAdjustment{c}"))
                 || has(&format!("LuminanceAdjustment{c}"))
         }),
+        color_grading: [
+            "SplitToningShadowSaturation",
+            "SplitToningHighlightSaturation",
+            "ColorGradeShadowLum",
+            "ColorGradeHighlightLum",
+            "ColorGradeMidtoneSat",
+            "ColorGradeMidtoneLum",
+            "ColorGradeGlobalSat",
+            "ColorGradeGlobalLum",
+        ]
+        .iter()
+        .any(|k| has(k)),
     };
     let lua = Lua::Table(entries);
     let mapped = map_settings(&lua);
@@ -1202,6 +1234,32 @@ Whites2012 = 6 }
         .unwrap();
         assert_eq!(old.settings.spots.len(), 1);
         assert!(old.unsupported.is_empty());
+    }
+
+    #[test]
+    fn maps_color_grading_and_split_toning() {
+        let m = map_develop(
+            r#"s = { SplitToningShadowHue = 220, SplitToningShadowSaturation = 30,
+                ColorGradeShadowLum = -10, SplitToningHighlightHue = 45,
+                SplitToningHighlightSaturation = 20, SplitToningBalance = 15,
+                ColorGradeMidtoneHue = 100, ColorGradeMidtoneSat = 5, ColorGradeBlending = 70,
+                ColorGradeGlobalHue = 0, ColorGradeGlobalSat = 0, ColorGradeGlobalLum = 0 }"#,
+        )
+        .unwrap();
+        let g = m.settings.color_grading;
+        assert!(m.unsupported.is_empty(), "{:?}", m.unsupported);
+        assert_eq!(
+            (g.shadows.hue, g.shadows.saturation, g.shadows.luminance),
+            (220.0, 30.0, -10.0)
+        );
+        assert_eq!((g.highlights.hue, g.highlights.saturation), (45.0, 20.0));
+        assert_eq!((g.midtones.hue, g.midtones.saturation), (100.0, 5.0));
+        assert_eq!((g.blending, g.balance), (70.0, 15.0));
+        // Hues alone (Lightroom writes them with zero saturation): no grading.
+        let none = map_develop(r#"s = { SplitToningShadowHue = 220, ColorGradeMidtoneHue = 30 }"#)
+            .unwrap();
+        assert!(none.settings.color_grading.is_identity());
+        assert_eq!(none.settings.color_grading, Default::default());
     }
 
     #[test]

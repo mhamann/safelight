@@ -291,3 +291,128 @@ pub fn ColorMixer(
         </div>
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GradeTab {
+    Shadows,
+    Midtones,
+    Highlights,
+    Global,
+}
+
+impl GradeTab {
+    fn wheel(self, g: &mut safelight_pipeline::adjust::ColorGrading) -> &mut Wheel {
+        match self {
+            GradeTab::Shadows => &mut g.shadows,
+            GradeTab::Midtones => &mut g.midtones,
+            GradeTab::Highlights => &mut g.highlights,
+            GradeTab::Global => &mut g.global,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            GradeTab::Shadows => "Shadows",
+            GradeTab::Midtones => "Midtones",
+            GradeTab::Highlights => "Highlights",
+            GradeTab::Global => "Global",
+        }
+    }
+}
+
+use safelight_pipeline::adjust::Wheel;
+
+/// Color grading: a tab per wheel (hue, saturation, luminance), then blending and
+/// balance. Each tab shows a swatch of its tint.
+#[component]
+pub fn ColorGradingPanel(
+    settings: RwSignal<DevelopSettings>,
+    last_label: RwSignal<String>,
+) -> impl IntoView {
+    let tab = RwSignal::new(GradeTab::Shadows);
+    let wheel = move |t: GradeTab| settings.with(|s| *t.wheel(&mut s.color_grading.clone()));
+    let set = move |what: &str, f: &dyn Fn(&mut Wheel)| {
+        let t = tab.get_untracked();
+        last_label.set(format!("Grading {} {what}", t.name().to_lowercase()));
+        settings.update(|s| f(t.wheel(&mut s.color_grading)));
+    };
+    let row = move |label: &'static str,
+                    min: f32,
+                    max: f32,
+                    get: fn(&Wheel) -> f32,
+                    put: fn(&mut Wheel, f32),
+                    class: &'static str| {
+        view! {
+            <div class=format!("dev-slider {class}")>
+                <label title="Double-click to reset"
+                    on:dblclick=move |_| set(label, &|w| put(w, 0.0))>
+                    <span>{label}</span>
+                    <span class="value">{move || format!("{:.0}", get(&wheel(tab.get())))}</span>
+                </label>
+                <input type="range" min=min max=max step="1"
+                    prop:value=move || get(&wheel(tab.get())).to_string()
+                    on:input=move |ev| {
+                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                            set(label, &|w| put(w, v));
+                        }
+                    } />
+            </div>
+        }
+    };
+    let global =
+        move |label: &'static str,
+              min: f32,
+              max: f32,
+              reset: f32,
+              get: fn(&safelight_pipeline::adjust::ColorGrading) -> f32,
+              put: fn(&mut safelight_pipeline::adjust::ColorGrading, f32)| {
+            view! {
+                <div class="dev-slider">
+                    <label title="Double-click to reset"
+                        on:dblclick=move |_| {
+                            last_label.set(format!("Grading {}", label.to_lowercase()));
+                            settings.update(|s| put(&mut s.color_grading, reset));
+                        }>
+                        <span>{label}</span>
+                        <span class="value">{move || format!("{:.0}", settings.with(|s| get(&s.color_grading)))}</span>
+                    </label>
+                    <input type="range" min=min max=max step="1"
+                        prop:value=move || settings.with(|s| get(&s.color_grading)).to_string()
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                last_label.set(format!("Grading {}", label.to_lowercase()));
+                                settings.update(|s| put(&mut s.color_grading, v));
+                            }
+                        } />
+                </div>
+            }
+        };
+    let swatch = move |t: GradeTab| {
+        let w = wheel(t);
+        format!(
+            "background: hsl({}deg 80% 50% / {})",
+            w.hue,
+            0.1 + 0.9 * (w.saturation / 100.0).clamp(0.0, 1.0)
+        )
+    };
+    view! {
+        <div class="mixer grading">
+            <div class="curve-tabs">
+                {[GradeTab::Shadows, GradeTab::Midtones, GradeTab::Highlights, GradeTab::Global]
+                    .into_iter().map(|t| view! {
+                        <button class:on=move || tab.get() == t on:click=move |_| tab.set(t)>
+                            <span class="hue-dot" style=move || swatch(t)></span>{t.name()}
+                        </button>
+                    }).collect_view()}
+            </div>
+            <div class="mask-color">
+                {row("Hue", 0.0, 359.0, |w| w.hue, |w, v| w.hue = v, "")}
+                <span class="hue-swatch" style=move || swatch(tab.get())></span>
+            </div>
+            {row("Saturation", 0.0, 100.0, |w| w.saturation, |w, v| w.saturation = v, "")}
+            {row("Luminance", -100.0, 100.0, |w| w.luminance, |w, v| w.luminance = v, "")}
+            {global("Blending", 0.0, 100.0, 50.0, |g| g.blending, |g, v| g.blending = v)}
+            {global("Balance", -100.0, 100.0, 0.0, |g| g.balance, |g, v| g.balance = v)}
+        </div>
+    }
+}

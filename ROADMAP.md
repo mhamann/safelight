@@ -697,7 +697,32 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - Still left out: combined masks (3 photos), color grading (1), parametric
         curve (1), third-party camera profiles (3).
 - Protocol v20.
-- Next: HDR merge, panorama, AI denoise; Lightroom color grading and parametric curve.
+
+### Slice K: color grading ✅
+
+- [x] `adjust::ColorGrading`: shadows, midtones, highlights and global wheels (hue,
+      saturation, luminance), plus blending and balance, like Lightroom's.
+      - Each pixel's display-encoded luminance weights the three ranges. They cross
+        over at ⅓ and ⅔, moved by balance (±0.2) and blended over a half-width of
+        0.05–0.35. The weights always sum to 1.
+      - The weighted tints add as chroma vectors and apply as the masks' luminance-
+        keeping pastel cast. Luminance is ±1 EV in its range.
+      - Applied in working space after the color mixer, before masks.
+- [x] GPU: 5 more vec4s (79 total) and the same math, with the cast shared with masks
+      (`apply_cast`). Golden within 1 level on all sample raws.
+- [x] Develop: a Color grading section with a tab per wheel (each showing its tint),
+      Hue (with swatch), Saturation, Luminance, Blending, Balance. A "Color grading"
+      Sync/preset group, on by default.
+- [x] Lightroom: shadows and highlights keep split toning's names
+      (`SplitToningShadowHue/Saturation`, `…Highlight…`, `SplitToningBalance`); the
+      rest is `ColorGrade*` (`ShadowLum`, `HighlightLum`, `Midtone*`, `Global*`,
+      `Blending`), in catalogs and `.xmp` presets. Hues without saturation are no
+      edit. The real catalog's graded photo (`IMG_6543`: shadows +54, midtones +16,
+      balance 82) carries over as a gentle lift. Left out of the whole real catalog
+      now: combined masks (3 photos), a parametric curve (1), third-party camera
+      profiles (3).
+- Protocol v21.
+- Next: parametric curve; HDR merge, panorama; AI denoise.
 
 
 ## Later
