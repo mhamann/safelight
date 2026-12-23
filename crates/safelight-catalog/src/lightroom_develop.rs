@@ -319,7 +319,14 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
                 Some(Lua::Str(p)) => p == "Adobe Standard",
                 _ => true,
             };
-            if crate::looks::UNSUPPORTED.iter().any(|k| param(k).is_some()) || !on_standard {
+            if crate::looks::ADAPTIVE.contains(&name.as_str()) {
+                // Safelight's own adaptive tone stands in for Adobe's AI-made one.
+                let mut r = safelight_pipeline::look::LookRef::named(name);
+                if let Some(Lua::Num(a)) = look.get("Amount") {
+                    r.amount = (*a as f32).clamp(0.0, 2.0);
+                }
+                s.look = Some(r);
+            } else if crate::looks::UNSUPPORTED.iter().any(|k| param(k).is_some()) || !on_standard {
                 unsupported.push("adaptive profile");
             } else if param("LookTable").is_some() || param("RGBTable").is_some() {
                 let mut r = safelight_pipeline::look::LookRef::named(name);

@@ -88,6 +88,14 @@ pub fn attach(
         }
         look
     });
+    // An adaptive look's tone for this photo.
+    settings.attach_adaptive(|| match adaptive(source, data) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            problems.push(format!("adaptive profile: {e}"));
+            None
+        }
+    });
     let lens = settings.lens_correction;
     settings.attach_detections(|what| match detection(source, what, lens, data) {
         Ok(a) => Some(a),
@@ -97,6 +105,56 @@ pub fn attach(
         }
     });
     problems
+}
+
+/// Bump when adaptive tone is made differently (part of its cache key).
+const ADAPTIVE: &str = "auto1";
+
+/// A photo's adaptive tone ([`safelight_pipeline::auto::adaptive_tone`], at its
+/// as-shot white balance): from memory, the disk cache, or made now (~0.5 s).
+/// Rendered files (JPEG...) have none: looks don't apply to them.
+pub fn adaptive(
+    source: &DetectSource,
+    data: Option<&Arc<Vec<u8>>>,
+) -> std::result::Result<safelight_pipeline::look::AdaptiveTone, String> {
+    use safelight_pipeline::look::AdaptiveTone;
+    static MEMO: Mutex<Vec<(PathBuf, AdaptiveTone)>> = Mutex::new(Vec::new());
+    if !source.kind.is_raw() {
+        return Ok(AdaptiveTone::default());
+    }
+    let path = cache_path(source, "adaptive", ADAPTIVE, false, "json");
+    if let Some((_, t)) = MEMO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(p, _)| *p == path)
+    {
+        return Ok(*t);
+    }
+    let tone = match std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<AdaptiveTone>(&b).ok())
+    {
+        Some(t) => t,
+        None => {
+            let scene = raw::decode(read(source, data)?, Demosaicing::HalfSize)
+                .map_err(|e| e.to_string())?
+                .downscale(512);
+            let t = safelight_pipeline::auto::adaptive_tone(
+                &scene,
+                safelight_pipeline::WhiteBalance::AsShot,
+            );
+            if let Ok(json) = serde_json::to_vec(&t) {
+                write_cached(&path, &json);
+            }
+            t
+        }
+    };
+    let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+    memo.retain(|(p, _)| *p != path);
+    memo.insert(0, (path, tone));
+    memo.truncate(256);
+    Ok(tone)
 }
 
 /// Which detector makes a target's maps (part of the cache key).

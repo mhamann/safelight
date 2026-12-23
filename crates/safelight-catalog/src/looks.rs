@@ -92,8 +92,36 @@ fn installed() -> &'static [(String, PathBuf)] {
     FOUND.get_or_init(|| scan(&look_dirs()))
 }
 
+/// Safelight's own adaptive looks, under Adobe's names (so Lightroom edits using
+/// Adobe's carry over): tone made for each photo, with Adobe's color table when
+/// it's installed.
+pub const ADAPTIVE: [&str; 2] = ["Adaptive Color", "Adaptive B&W"];
+
+fn adaptive_look(name: &str) -> Option<Look> {
+    if !ADAPTIVE.contains(&name) {
+        return None;
+    }
+    // Adobe's file isn't usable as a whole (its tables are made per photo by an AI
+    // model), but its look table is the same kind as any other.
+    let table = look_dirs().iter().find_map(|d| {
+        let xml = std::fs::read_to_string(d.join("Adaptive").join(format!("{name}.xmp"))).ok()?;
+        let hash = attr(&xml, "LookTable")?;
+        decode_table(&attr(&xml, &format!("Table_{hash}"))?)
+    });
+    Some(Look {
+        name: name.to_owned(),
+        table,
+        settings: Box::default(),
+        grayscale: name.contains("B&W"),
+        rgb_table: None,
+        rgb_amount: 0.0,
+        adaptive: true,
+    })
+}
+
 /// The installed looks as (group, name), for the profile menu: the group is the
-/// folder Adobe files them in ("Adobe Raw", "B&W", "Modern"...), Adobe Raw first.
+/// folder Adobe files them in ("Adobe Raw", "B&W", "Modern"...), Adobe Raw first,
+/// then Safelight's adaptive looks.
 pub fn names() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = installed()
         .iter()
@@ -106,7 +134,15 @@ pub fn names() -> Vec<(String, String)> {
             (group, n.clone())
         })
         .collect();
-    out.sort_by(|a, b| (a.0 != "Adobe Raw", &a.0, &a.1).cmp(&(b.0 != "Adobe Raw", &b.0, &b.1)));
+    out.extend(ADAPTIVE.map(|n| ("Adaptive".to_owned(), n.to_owned())));
+    out.sort_by(|a, b| {
+        let rank = |g: &str| match g {
+            "Adobe Raw" => 0,
+            "Adaptive" => 1,
+            _ => 2,
+        };
+        (rank(&a.0), &a.0, &a.1).cmp(&(rank(&b.0), &b.0, &b.1))
+    });
     out
 }
 
@@ -118,11 +154,14 @@ pub fn find(name: &str) -> Option<Arc<Look>> {
     if let Some(l) = loaded.get(name) {
         return l.clone();
     }
-    let look = installed()
-        .iter()
-        .find(|(n, _)| n == name)
-        .and_then(|(_, path)| std::fs::read_to_string(path).ok())
-        .and_then(|xml| parse(&xml))
+    let look = adaptive_look(name)
+        .or_else(|| {
+            installed()
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, path)| std::fs::read_to_string(path).ok())
+                .and_then(|xml| parse(&xml))
+        })
         .map(Arc::new);
     if look.is_none() {
         tracing::debug!("look {name:?}: not installed or unreadable");
@@ -173,6 +212,7 @@ pub fn parse(xml: &str) -> Option<Look> {
         rgb_table,
         settings: Box::new(settings),
         grayscale,
+        adaptive: false,
     })
 }
 
@@ -505,5 +545,20 @@ mod tests {
                 .iter()
                 .any(|(_, p)| p.to_string_lossy().contains("/Camera/"))
         );
+    }
+
+    /// Safelight's adaptive looks are always offered and found, under Adobe's names.
+    #[test]
+    fn adaptive_looks_are_built_in() {
+        let names = names();
+        for n in ADAPTIVE {
+            assert!(
+                names.iter().any(|(g, m)| g == "Adaptive" && m == n),
+                "{names:?}"
+            );
+            let look = find(n).expect(n);
+            assert!(look.adaptive);
+            assert_eq!(look.grayscale, n.contains("B&W"));
+        }
     }
 }

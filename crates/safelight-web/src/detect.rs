@@ -36,6 +36,9 @@ thread_local! {
     /// Profile looks by name (`None` while loading or when unavailable).
     static LOOKS: RefCell<HashMap<String, Option<Arc<safelight_pipeline::look::Look>>>> =
         RefCell::new(HashMap::new());
+    /// Adaptive looks' tone per photo (`None` while loading or when unavailable).
+    static ADAPTIVE: RefCell<HashMap<PhotoId, Option<safelight_pipeline::look::AdaptiveTone>>> =
+        RefCell::new(HashMap::new());
     /// Bumped whenever a detection arrives (or fails): redraw.
     static CHANGED: ArcRwSignal<u64> = ArcRwSignal::new(0);
 }
@@ -92,6 +95,7 @@ pub fn status(id: PhotoId, what: Detect, lens: bool) -> Status {
 pub fn attach(id: PhotoId, lens: bool, settings: &DevelopSettings) -> DevelopSettings {
     let mut out = settings.clone();
     out.attach_look(look);
+    out.attach_adaptive(|| adaptive(id));
     if !settings.detections_needed().is_empty() {
         out.attach_detections(|what| match status(id, what, lens) {
             Status::Ready(a) => Some(a),
@@ -146,6 +150,27 @@ fn look(name: &str) -> Option<Arc<safelight_pipeline::look::Look>> {
             }
         };
         LOOKS.with(|l| l.borrow_mut().insert(name, look));
+        CHANGED.with(|c| c.update(|n| *n += 1));
+    });
+    None
+}
+
+/// A photo's adaptive tone, starting its download if not asked for yet ([`changed`]
+/// fires when it's in).
+fn adaptive(id: PhotoId) -> Option<safelight_pipeline::look::AdaptiveTone> {
+    if let Some(t) = ADAPTIVE.with(|a| a.borrow().get(&id).copied()) {
+        return t;
+    }
+    ADAPTIVE.with(|a| a.borrow_mut().insert(id, None));
+    leptos::task::spawn_local(async move {
+        let tone = match crate::gpu::fetch_detection(&format!("/adaptive/{id}")).await {
+            Ok(bytes) => safelight_protocol::decode(&bytes).ok(),
+            Err(e) => {
+                leptos::logging::warn!("adaptive tone for {id}: {e}");
+                None
+            }
+        };
+        ADAPTIVE.with(|a| a.borrow_mut().insert(id, tone));
         CHANGED.with(|c| c.update(|n| *n += 1));
     });
     None

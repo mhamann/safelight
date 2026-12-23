@@ -204,6 +204,26 @@ pub fn auto_tone(scene: &SceneImage, base: &DevelopSettings) -> DevelopSettings 
     s
 }
 
+/// What an adaptive look sets for this photo: auto tone on the camera profile at
+/// this white balance, from neutral sliders, a little gentler than the Auto button
+/// (it sits under the edit, which can push further).
+pub fn adaptive_tone(scene: &SceneImage, white_balance: WhiteBalance) -> crate::look::AdaptiveTone {
+    let base = DevelopSettings {
+        white_balance,
+        profile: crate::develop::ProfileChoice::Camera,
+        process: 2,
+        ..Default::default()
+    };
+    let t = auto_tone(scene, &base);
+    crate::look::AdaptiveTone {
+        exposure: t.exposure,
+        highlights: t.highlights,
+        shadows: t.shadows * 0.8,
+        whites: t.whites * 0.8,
+        blacks: t.blacks * 0.8,
+    }
+}
+
 /// The scene's light, as a color temperature and tint: the average of its near-
 /// neutral pixels (gray world, refined toward pixels that come out gray), ignoring
 /// clipped and very dark ones.

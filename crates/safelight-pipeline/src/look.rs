@@ -8,6 +8,11 @@
 //!
 //! A look's Amount (0–200%, like Lightroom's) scales all of it: the table's shifts,
 //! the curve's bend, the offsets and the RGB table's blend.
+//!
+//! Adaptive looks ([`Look::adaptive`]) also carry tone settings made for each photo
+//! ([`AdaptiveTone`], from auto tone), attached per photo and added underneath the
+//! edit's own sliders. Adobe's Adaptive profiles are made by an AI model Safelight
+//! doesn't have; these are Safelight's own.
 
 use std::sync::Arc;
 
@@ -31,6 +36,30 @@ pub struct Look {
     pub rgb_table: Option<Arc<RgbTable>>,
     #[serde(default)]
     pub rgb_amount: f32,
+    /// Tone made for each photo ([`AdaptiveTone`]) goes under the edit's.
+    #[serde(default)]
+    pub adaptive: bool,
+}
+
+/// The tone an adaptive look sets for one photo (slider units, added to the edit's).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveTone {
+    pub exposure: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+}
+
+/// A photo's adaptive tone attached for rendering; like [`AttachedLook`], never part
+/// of the edit.
+#[derive(Debug, Clone, Default)]
+pub struct AttachedTone(pub Option<AdaptiveTone>);
+
+impl PartialEq for AttachedTone {
+    fn eq(&self, _: &AttachedTone) -> bool {
+        true
+    }
 }
 
 /// A 3D RGB → RGB table (the DNG SDK's `dng_rgb_table`), applied to the rendered
@@ -201,6 +230,8 @@ pub struct LookRef {
     pub amount: f32,
     #[serde(skip)]
     pub data: AttachedLook,
+    #[serde(skip)]
+    pub tone: AttachedTone,
 }
 
 fn full() -> f32 {
@@ -213,6 +244,7 @@ impl LookRef {
             name: name.into(),
             amount: 1.0,
             data: AttachedLook::default(),
+            tone: AttachedTone::default(),
         }
     }
 }
@@ -268,6 +300,27 @@ impl Look {
         if self.grayscale && amount > 0.0 {
             s.saturation = -100.0;
             s.vibrance = 0.0;
+        }
+        s
+    }
+
+    /// [`Look::adjust`] plus an adaptive look's tone for this photo (if attached).
+    pub fn adjust_for(
+        &self,
+        settings: &crate::DevelopSettings,
+        amount: f32,
+        tone: Option<AdaptiveTone>,
+    ) -> crate::DevelopSettings {
+        let mut s = self.adjust(settings, amount);
+        if let Some(t) = tone.filter(|_| self.adaptive) {
+            let add = |a: f32, b: f32| (a + b * amount).clamp(-100.0, 100.0);
+            s.exposure = (s.exposure + t.exposure * amount).clamp(-5.0, 5.0);
+            s.highlights = add(s.highlights, t.highlights);
+            s.shadows = add(s.shadows, t.shadows);
+            s.whites = add(s.whites, t.whites);
+            s.blacks = add(s.blacks, t.blacks);
+            // Adaptive tone is local (process version 2).
+            s.process = s.process.max(2);
         }
         s
     }
@@ -339,6 +392,7 @@ mod tests {
             grayscale: true,
             rgb_table: None,
             rgb_amount: 0.0,
+            adaptive: false,
         };
         let s = crate::DevelopSettings {
             clarity: 95.0,
@@ -416,5 +470,62 @@ mod tests {
         );
         let half = RgbTablePlan::new(invert, 0.5).apply([0.2, 0.5, 0.8]);
         assert!((half[0] - 0.5).abs() < 0.01, "{half:?}");
+    }
+
+    /// An adaptive look adds its photo's tone (scaled by the amount) under the edit;
+    /// other looks ignore it, and an unattached tone changes nothing.
+    #[test]
+    fn adaptive_looks_add_the_photos_tone() {
+        let look = Look {
+            name: "Adaptive Color".into(),
+            table: None,
+            settings: Box::default(),
+            grayscale: false,
+            rgb_table: None,
+            rgb_amount: 0.0,
+            adaptive: true,
+        };
+        let tone = AdaptiveTone {
+            exposure: 0.8,
+            highlights: -40.0,
+            shadows: 30.0,
+            whites: 10.0,
+            blacks: -6.0,
+        };
+        let edit = crate::DevelopSettings {
+            exposure: 0.5,
+            shadows: 80.0,
+            process: 1,
+            ..Default::default()
+        };
+        let s = look.adjust_for(&edit, 0.5, Some(tone));
+        assert_eq!((s.exposure, s.highlights, s.shadows), (0.9, -20.0, 95.0));
+        assert_eq!(s.process, 2, "adaptive tone is local");
+        assert_eq!(look.adjust_for(&edit, 1.0, None), look.adjust(&edit, 1.0));
+        let plain = Look {
+            adaptive: false,
+            ..look.clone()
+        };
+        assert_eq!(plain.adjust_for(&edit, 1.0, Some(tone)).exposure, 0.5);
+    }
+
+    /// A dark, flat scene: the adaptive tone brightens it.
+    #[test]
+    fn adaptive_tone_brightens_dark_photos() {
+        let (w, h) = (96usize, 64usize);
+        let scene = crate::develop::SceneImage {
+            width: w,
+            height: h,
+            pixels: (0..w * h)
+                .map(|i| {
+                    let v = 0.004 + 0.01 * ((i % w) as f32 / w as f32);
+                    [v, v, v]
+                })
+                .collect(),
+            color: crate::develop::CameraColor::srgb(),
+            orientation: 1,
+        };
+        let t = crate::auto::adaptive_tone(&scene, crate::WhiteBalance::AsShot);
+        assert!(t.exposure > 1.0, "{t:?}");
     }
 }

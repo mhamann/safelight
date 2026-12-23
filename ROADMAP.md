@@ -1066,7 +1066,7 @@ and Safelight dropped it.
       within 1 level for every camera-profile case. Headless Chrome: each look
       renders distinctly on the GPU (Monochrome exactly neutral).
 - Protocol v29.
-- Not yet: Adaptive profiles. *(Creative profiles and the Amount slider: Slice Y.)*
+- *(Creative profiles and the Amount slider: Slice Y; adaptive profiles: Slice Z.)*
 
 ### Slice V: crop-aware zoom, histogram and a straighten ruler ✅
 
@@ -1180,6 +1180,29 @@ The Stage 5 crop leftovers.
       case "creative look at 140%" (sRGB look table, per-channel curves, Adobe RGB
       gamma 2.2 table) matches the CPU.
 - Protocol 30 (`LookRef.amount`, `HsvTable.srgb`, `Look.settings`).
+
+### Slice Z: adaptive profiles ✅
+
+Adobe's Adaptive Color / Adaptive B&W are made per photo by an AI model (their XMP
+holds only a look table; `ProfileGainTableMap` and `RGBTables` are generated). Safelight
+can't run that model, so its adaptive profiles are its own, under the same names (so
+Lightroom edits that use them carry over):
+
+- [x] **Per-photo tone** (`AdaptiveTone`: exposure, highlights, shadows, whites,
+      blacks): auto tone on the camera profile at the as-shot white balance from
+      neutral sliders, shadows/whites/blacks at 80% (it sits under the edit). Added
+      under the edit's sliders, scaled by the Amount; local (process version 2).
+- [x] Attached per photo like detections: the catalog makes it from a half-size
+      decode (~0.5 s) and caches it (`{hash}-adaptive-auto1-v1.json`); the server
+      serves it at `/adaptive/{id}` for the GPU path.
+- [x] Adobe's look table from their Adaptive XMP when installed; B&W is grayscale.
+- [x] Offered in the profile menu ("Adaptive" group) whether or not Adobe's files are
+      installed. Lightroom's Adaptive Color / B&W import as these (with Amount).
+- [x] Tests: tone added by amount (and only for adaptive looks); a dark scene gets
+      more than a stop; the looks are built in.
+- Not yet: a DNG's own `ProfileGainTableMap` (none in your library); semantic
+      (subject/sky) color tables like Adobe's.
+- Protocol 31 (`Look.adaptive`).
 
 ## Later
 

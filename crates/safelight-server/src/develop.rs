@@ -723,6 +723,36 @@ pub async fn get_look(
     }
 }
 
+/// `GET /adaptive/{id}`: the tone an adaptive look sets for this photo
+/// ([`safelight_pipeline::look::AdaptiveTone`], postcard). Made on first request
+/// (~0.5 s), then cached.
+pub async fn get_adaptive(
+    _user: AuthUser,
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<PhotoId>,
+) -> HttpResponse {
+    let source = match state.read(move |c| c.detect_source(id)).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
+    };
+    let made =
+        tokio::task::spawn_blocking(move || safelight_catalog::detect::adaptive(&source, None))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+    match made {
+        Ok(t) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+            ],
+            safelight_protocol::encode(&t),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
 /// `GET /detect/{id}/{target}?lens=1&person=x,y`: what a detected mask selects
 /// (`subject`, `sky`, a people part; `person`: just the person at that point),
 /// as an 8-bit alpha map on the displayed photo ([`Alpha::to_bytes`]), or with `png=1`

@@ -851,6 +851,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/proxy/{id}/region", get(proxy::get_region_proxy))
         .route("/profile/{id}", get(develop::get_profile))
         .route("/look/{name}", get(develop::get_look))
+        .route("/adaptive/{id}", get(develop::get_adaptive))
         .route("/detect/{id}/{target}", get(develop::get_detection))
         .route("/health", get(|| async { "ok" }))
         .route("/auth/status", get(auth::status))

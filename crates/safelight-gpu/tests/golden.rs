@@ -691,6 +691,7 @@ fn synthetic_look() -> safelight_pipeline::look::LookRef {
         grayscale: false,
         rgb_table: None,
         rgb_amount: 0.0,
+        adaptive: false,
     }));
     r
 }
@@ -751,6 +752,7 @@ fn synthetic_creative_look(amount: f32) -> safelight_pipeline::look::LookRef {
             max_amount: 1.5,
         })),
         rgb_amount: 0.5,
+        adaptive: false,
     }));
     r
 }

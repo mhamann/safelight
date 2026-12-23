@@ -342,6 +342,21 @@ impl DevelopSettings {
         }
     }
 
+    /// Whether the attached look wants this photo's adaptive tone
+    /// ([`Self::attach_adaptive`]).
+    pub fn wants_adaptive(&self) -> bool {
+        self.active_look().is_some_and(|l| l.adaptive)
+    }
+
+    /// Give an adaptive look this photo's tone (after [`Self::attach_look`]).
+    pub fn attach_adaptive(&mut self, make: impl FnOnce() -> Option<crate::look::AdaptiveTone>) {
+        if self.wants_adaptive()
+            && let Some(l) = &mut self.look
+        {
+            l.tone.0 = make();
+        }
+    }
+
     /// The attached look, when it applies (camera profile).
     pub fn active_look(&self) -> Option<std::sync::Arc<crate::look::Look>> {
         self.look
@@ -757,7 +772,8 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
     let adjusted;
     let s = match &look {
         Some(l) => {
-            adjusted = l.adjust(s, look_amount);
+            let tone = s.look.as_ref().and_then(|r| r.tone.0);
+            adjusted = l.adjust_for(s, look_amount, tone);
             &adjusted
         }
         None => s,
