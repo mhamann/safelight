@@ -315,17 +315,35 @@ impl Catalog {
                 .prepare("SELECT photo_id FROM develop")?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
+            // Masks are stored on the unrotated image: they need its orientation and
+            // aspect to land in the right place.
             let mut stmt = lr.prepare(
-                "SELECT image, text FROM Adobe_imageDevelopSettings WHERE text IS NOT NULL",
+                "SELECT s.image, s.text, i.orientation, i.fileWidth, i.fileHeight
+                 FROM Adobe_imageDevelopSettings s LEFT JOIN Adobe_images i ON i.id_local = s.image
+                 WHERE s.text IS NOT NULL",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([], |r| {
+                let aspect = match (r.get::<_, Option<f64>>(3)?, r.get::<_, Option<f64>>(4)?) {
+                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some((w / h) as f32),
+                    _ => None,
+                };
+                let frame = crate::lightroom_develop::LrFrame {
+                    orientation: r
+                        .get::<_, Option<String>>(2)?
+                        .as_deref()
+                        .and_then(crate::lightroom_develop::lr_orientation)
+                        .unwrap_or(1),
+                    aspect,
+                };
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, frame))
+            })?;
             let mut planned = HashSet::new();
             for row in rows {
-                let (image, text) = row?;
+                let (image, text, frame) = row?;
                 let Some(&photo_id) = matched.get(&image) else {
                     continue;
                 };
-                let Some(mapped) = crate::lightroom_develop::map_develop(&text) else {
+                let Some(mapped) = crate::lightroom_develop::map_develop_in(&text, frame) else {
                     continue;
                 };
                 crate::lightroom_develop::tally(
@@ -481,7 +499,7 @@ mod tests {
              CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder INTEGER, pathFromRoot TEXT);
              CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder INTEGER, baseName TEXT, extension TEXT);
              CREATE TABLE Adobe_images (id_local INTEGER PRIMARY KEY, rootFile INTEGER, captureTime TEXT,
-                 rating, pick, colorLabels, masterImage INTEGER);
+                 rating, pick, colorLabels, masterImage INTEGER, orientation TEXT, fileWidth, fileHeight);
              CREATE TABLE AgLibraryIPTC (id_local INTEGER PRIMARY KEY, image INTEGER, caption TEXT);
              CREATE TABLE AgLibraryKeyword (id_local INTEGER PRIMARY KEY, parent INTEGER, name TEXT);
              CREATE TABLE AgLibraryKeywordImage (id_local INTEGER PRIMARY KEY, image INTEGER, tag INTEGER);
@@ -498,10 +516,10 @@ mod tests {
         c.execute_batch(
             "INSERT INTO AgLibraryFolder VALUES (1, 1, '2025/');
              INSERT INTO AgLibraryFile VALUES (1, 1, 'a', 'jpg'), (2, 1, 'b', 'jpg'), (3, 1, 'gone', 'dng');
-             INSERT INTO Adobe_images VALUES (10, 1, '2025-12-25T10:00:00', 4.0, 1.0, 'Red', NULL),
-                                             (11, 2, NULL, 0.0, -1.0, 'Fuchsia', NULL),
-                                             (12, 1, NULL, 5.0, 0.0, '', 10),
-                                             (13, 3, NULL, 2.0, 0.0, '', NULL);
+             INSERT INTO Adobe_images VALUES (10, 1, '2025-12-25T10:00:00', 4.0, 1.0, 'Red', NULL, 'AB', 96, 64),
+                                             (11, 2, NULL, 0.0, -1.0, 'Fuchsia', NULL, 'AB', 96, 64),
+                                             (12, 1, NULL, 5.0, 0.0, '', 10, 'AB', 96, 64),
+                                             (13, 3, NULL, 2.0, 0.0, '', NULL, NULL, NULL, NULL);
              INSERT INTO AgLibraryIPTC VALUES (1, 10, 'Christmas morning');
              INSERT INTO AgLibraryKeyword VALUES (1, NULL, NULL), (2, 1, 'People'), (3, 2, 'Charlotte');
              INSERT INTO AgLibraryKeywordImage VALUES (1, 10, 3);

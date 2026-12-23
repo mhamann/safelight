@@ -203,13 +203,57 @@ pub struct MappedDevelop {
     pub unsupported: Vec<&'static str>,
 }
 
+/// The photo a Lightroom record belongs to, for placing its masks: Lightroom stores
+/// mask geometry on the stored (unrotated) image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LrFrame {
+    /// EXIF-style orientation (1–8) Lightroom shows the photo in.
+    pub orientation: u16,
+    /// Stored width / height, if known.
+    pub aspect: Option<f32>,
+}
+
+impl Default for LrFrame {
+    fn default() -> Self {
+        LrFrame {
+            orientation: 1,
+            aspect: None,
+        }
+    }
+}
+
+/// Lightroom's orientation codes (`Adobe_images.orientation`: where the stored image's
+/// top-left and top-right corners end up) as EXIF orientations.
+pub fn lr_orientation(code: &str) -> Option<u16> {
+    Some(match code {
+        "AB" => 1,
+        "BA" => 2,
+        "CD" => 3,
+        "DC" => 4,
+        "CB" => 5,
+        "BC" => 6,
+        "AD" => 7,
+        "DA" => 8,
+        _ => return None,
+    })
+}
+
 /// Map one photo's Lightroom settings. `None` if the text doesn't parse.
 pub fn map_develop(text: &str) -> Option<MappedDevelop> {
-    Some(map_settings(&parse_settings(text)?))
+    map_develop_in(text, LrFrame::default())
+}
+
+/// [`map_develop`] for a photo shown as `frame` (places masks correctly).
+pub fn map_develop_in(text: &str, frame: LrFrame) -> Option<MappedDevelop> {
+    Some(map_settings_in(&parse_settings(text)?, frame))
 }
 
 /// Map an already-parsed settings table.
 pub fn map_settings(lua: &Lua) -> MappedDevelop {
+    map_settings_in(lua, LrFrame::default())
+}
+
+fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
     let num = |k: &str| match lua.get(k) {
         Some(Lua::Num(n)) => Some(*n as f32),
         _ => None,
@@ -221,7 +265,7 @@ pub fn map_settings(lua: &Lua) -> MappedDevelop {
     let set = |k: &str| num(k).is_some_and(|v| v.abs() > 1e-6);
     let mut s = DevelopSettings::default();
     let mut unsupported = Vec::new();
-    let masks = map_masks(lua);
+    let masks = map_masks(lua, frame);
 
     match string("WhiteBalance") {
         None | Some("As Shot") => {}
@@ -395,11 +439,12 @@ struct MappedMasks {
     partial: bool,
 }
 
-/// Lightroom's AI Select Subject / Select Sky corrections (one mask each) as detected
-/// masks, with exposure, contrast, temperature, tint and saturation. Local sliders are
-/// stored as −1…1 (exposure: ±4 EV), scaled by the correction's amount.
-fn map_masks(lua: &Lua) -> MappedMasks {
-    use safelight_pipeline::masks::{LocalAdjust, MAX_MASKS, Mask, MaskShape, Target};
+/// Lightroom masks with one component each (Select Subject / Select Sky, linear and
+/// radial gradients, brush), with exposure, contrast, temperature, tint and
+/// saturation. Local sliders are stored as −1…1 (exposure: ±4 EV), scaled by the
+/// correction's amount.
+fn map_masks(lua: &Lua, frame: LrFrame) -> MappedMasks {
+    use safelight_pipeline::masks::{LocalAdjust, MAX_MASKS, Mask};
     let mut out = MappedMasks {
         masks: Vec::new(),
         skipped: false,
@@ -420,19 +465,13 @@ fn map_masks(lua: &Lua) -> MappedMasks {
             Some(Lua::Table(m)) => m.iter().map(|(_, v)| v).collect(),
             _ => Vec::new(),
         };
-        let target = match parts[..] {
-            [m] if matches!(m.get("What"), Some(Lua::Str(w)) if w == "Mask/Image")
-                && !matches!(m.get("MaskActive"), Some(Lua::Bool(false))) =>
-            {
-                match num(m, "MaskSubType") {
-                    Some(1.0) => Some((Target::Subject, m)),
-                    Some(2.0) => Some((Target::Sky, m)),
-                    _ => None,
-                }
+        let shape = match parts[..] {
+            [m] if !matches!(m.get("MaskActive"), Some(Lua::Bool(false))) => {
+                map_component(m, frame).map(|shape| (shape, m))
             }
             _ => None,
         };
-        let Some((target, m)) = target else {
+        let Some((shape, m)) = shape else {
             out.skipped = true;
             continue;
         };
@@ -470,12 +509,126 @@ fn map_masks(lua: &Lua) -> MappedMasks {
         ];
         out.partial |= other.iter().any(|k| local(k).abs() > 1e-6);
         out.masks.push(Mask {
-            shape: MaskShape::detected(target),
+            shape,
             invert: matches!(m.get("MaskInverted"), Some(Lua::Bool(true))),
             adjust,
         });
     }
     out
+}
+
+/// One Lightroom mask component as a Safelight mask shape, carried from the stored
+/// image to the displayed one. `None` for kinds Safelight doesn't have.
+fn map_component(m: &Lua, frame: LrFrame) -> Option<safelight_pipeline::masks::MaskShape> {
+    use safelight_pipeline::masks::{MaskShape, Stroke, Target, orient_point};
+    let num = |t: &Lua, k: &str| match t.get(k) {
+        Some(Lua::Num(n)) => Some(*n as f32),
+        _ => None,
+    };
+    let o = frame.orientation;
+    let shown = |x: f32, y: f32| {
+        let (u, v) = orient_point(o, x, y);
+        [u, v]
+    };
+    let swaps = (5..=8).contains(&o);
+    // Stored width / height; shown width and height in long-edge units.
+    let aspect = frame.aspect.filter(|a| a.is_finite() && *a > 0.0);
+    let shown_size = {
+        let a = aspect.unwrap_or(1.5);
+        let a = if swaps { 1.0 / a } else { a };
+        if a >= 1.0 { [1.0, 1.0 / a] } else { [a, 1.0] }
+    };
+    let what = match m.get("What") {
+        Some(Lua::Str(w)) => w.as_str(),
+        _ => return None,
+    };
+    let paint = |p: &Lua| -> Option<Stroke> {
+        let Some(Lua::Table(dabs)) = p.get("Dabs") else {
+            return None;
+        };
+        // "d x y" / "M x y" are points along the stroke; "r", "f", "h" set per-dab
+        // radius, flow and hardness (the stroke's own fields are used instead).
+        let points: Vec<[f32; 2]> = dabs
+            .iter()
+            .filter_map(|(_, d)| match d {
+                Lua::Str(t) => {
+                    let mut it = t.split_whitespace();
+                    match (it.next(), it.next(), it.next()) {
+                        (Some("d" | "M"), Some(x), Some(y)) => {
+                            Some(shown(x.parse().ok()?, y.parse().ok()?))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        (!points.is_empty()).then(|| Stroke {
+            points,
+            radius: num(p, "Radius").unwrap_or(0.05).max(1e-4),
+            // CenterWeight is the hard core's share: 1 hard, 0 fully soft.
+            feather: (1.0 - num(p, "CenterWeight").unwrap_or(0.0)).clamp(0.0, 1.0),
+            erase: num(p, "MaskValue") == Some(0.0),
+        })
+    };
+    Some(match what {
+        "Mask/Image" => match num(m, "MaskSubType") {
+            Some(1.0) => MaskShape::detected(Target::Subject),
+            Some(2.0) => MaskShape::detected(Target::Sky),
+            _ => return None,
+        },
+        "Mask/Gradient" => MaskShape::Linear {
+            start: shown(num(m, "FullX")?, num(m, "FullY")?),
+            end: shown(num(m, "ZeroX")?, num(m, "ZeroY")?),
+        },
+        "Mask/CircularGradient" => {
+            let (left, right) = (num(m, "Left")?, num(m, "Right")?);
+            let (top, bottom) = (num(m, "Top")?, num(m, "Bottom")?);
+            let angle = num(m, "Angle").unwrap_or(0.0);
+            // Lightroom stores the box the ellipse's rotated semi-axes span, in stored
+            // fractions; rotation is clockwise. Undo that (with the stored aspect, in
+            // height units) to get the ellipse's own width and height.
+            let ratio = if angle == 0.0 { 1.0 } else { aspect? };
+            let (s, c) = angle.to_radians().sin_cos();
+            let (bw, bh) = ((right - left) / 2.0 * ratio, (bottom - top) / 2.0);
+            let width = 2.0 * (bw * c + bh * s).abs() / ratio;
+            let height = 2.0 * (bh * c - bw * s).abs();
+            let (width, height) = if swaps {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            // Mirroring reverses the turn.
+            let angle = if matches!(o, 2 | 4 | 5 | 7) {
+                -angle
+            } else {
+                angle
+            };
+            MaskShape::Radial {
+                center: shown((left + right) / 2.0, (top + bottom) / 2.0),
+                radius: [width / 2.0 * shown_size[0], height / 2.0 * shown_size[1]],
+                angle,
+                feather: (num(m, "Feather").unwrap_or(50.0) / 100.0).clamp(0.01, 1.0),
+            }
+        }
+        "Mask/Paint" => MaskShape::Brush {
+            strokes: vec![paint(m)?],
+        },
+        "Mask/Aggregate" => {
+            let Some(Lua::Table(parts)) = m.get("Masks") else {
+                return None;
+            };
+            let strokes: Vec<Stroke> = parts
+                .iter()
+                .map(|(_, p)| match p.get("What") {
+                    Some(Lua::Str(w)) if w == "Mask/Paint" => paint(p),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            MaskShape::Brush { strokes }
+        }
+        _ => return None,
+    })
 }
 
 /// A Lightroom / Camera Raw preset (`.xmp`).
@@ -792,6 +945,133 @@ Whites2012 = 6 }
                 "mask adjustments other than exposure, contrast, white balance, saturation"
             ]
         );
+    }
+
+    /// A correction holding one mask component (Lua text).
+    fn correction(component: &str) -> String {
+        format!(
+            r#"s = {{ MaskGroupBasedCorrections = {{ {{ CorrectionActive = true, CorrectionAmount = 1,
+                CorrectionMasks = {{ {component} }}, LocalExposure2012 = 0.25, What = "Correction" }} }} }}"#
+        )
+    }
+
+    /// Lightroom's stored box for a radial gradient (as the Lightroom plugin writes it,
+    /// for rotations within ±45°): center, width and height (fractions of the stored
+    /// image), clockwise degrees, stored aspect.
+    fn radial_box(center: [f32; 2], w: f32, h: f32, angle: f32, ratio: f32) -> [f32; 4] {
+        let (s, c) = angle.to_radians().sin_cos();
+        let (a, b) = (w / 2.0 * ratio, h / 2.0);
+        let half_w = (a * c - b * s) / ratio;
+        let half_h = a * s + b * c;
+        [
+            center[0] - half_w,
+            center[1] - half_h,
+            center[0] + half_w,
+            center[1] + half_h,
+        ]
+    }
+
+    #[test]
+    fn maps_gradients_and_brushes_onto_the_displayed_photo() {
+        use safelight_pipeline::masks::MaskShape;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // Radial, 30° on a 3:2 photo shown as stored.
+        let [l, t, r, b] = radial_box([0.4, 0.6], 0.3, 0.2, 30.0, 1.5);
+        let text = correction(&format!(
+            r#"{{ What = "Mask/CircularGradient", Left = {l}, Top = {t}, Right = {r}, Bottom = {b},
+                Angle = 30, Feather = 40, Midpoint = 50, Roundness = 0, MaskInverted = true }}"#
+        ));
+        let frame = LrFrame {
+            orientation: 1,
+            aspect: Some(1.5),
+        };
+        let m = map_develop_in(&text, frame).unwrap();
+        assert!(m.unsupported.is_empty(), "{:?}", m.unsupported);
+        let mask = &m.settings.masks[0];
+        assert!(mask.invert);
+        assert_eq!(mask.adjust.exposure, 1.0);
+        let MaskShape::Radial {
+            center,
+            radius,
+            angle,
+            feather,
+        } = mask.shape
+        else {
+            panic!("{:?}", mask.shape)
+        };
+        assert!(near(center[0], 0.4) && near(center[1], 0.6), "{center:?}");
+        // Half of 0.3 of the width (long edge) and of 0.2 of the height (2/3 of it).
+        assert!(
+            near(radius[0], 0.15) && near(radius[1], 0.1 / 1.5),
+            "{radius:?}"
+        );
+        assert!(near(angle, 30.0) && near(feather, 0.4));
+
+        // Shown rotated 90° clockwise (Lightroom "BC"): stored top-left goes top-right,
+        // and width and height trade places.
+        let rotated = LrFrame {
+            orientation: lr_orientation("BC").unwrap(),
+            aspect: Some(1.5),
+        };
+        let [l, t, r, b] = radial_box([0.25, 0.5], 0.3, 0.2, 0.0, 1.5);
+        let text = correction(&format!(
+            r#"{{ What = "Mask/CircularGradient", Left = {l}, Top = {t}, Right = {r}, Bottom = {b},
+                Angle = 0, Feather = 50 }}"#
+        ));
+        let MaskShape::Radial { center, radius, .. } =
+            map_develop_in(&text, rotated).unwrap().settings.masks[0]
+                .shape
+                .clone()
+        else {
+            panic!()
+        };
+        // Shown 2:3: stored x 0.25 → shown y 0.25; the stored height (0.2 of it) now
+        // runs across the shown width (2/3 of the long edge).
+        assert!(near(center[0], 0.5) && near(center[1], 0.25), "{center:?}");
+        assert!(
+            near(radius[0], 0.1 / 1.5) && near(radius[1], 0.15),
+            "{radius:?}"
+        );
+
+        // Linear: full effect at FullX/Y.
+        let text = correction(
+            r#"{ What = "Mask/Gradient", FullX = 0.5, FullY = 0.1, ZeroX = 0.5, ZeroY = 0.4 }"#,
+        );
+        let m = map_develop_in(&text, rotated).unwrap();
+        assert_eq!(
+            m.settings.masks[0].shape,
+            MaskShape::Linear {
+                start: [0.9, 0.5],
+                end: [0.6, 0.5]
+            }
+        );
+
+        // Brush: an aggregate of paints, one erasing; per-dab tokens are skipped.
+        let text = correction(
+            r#"{ What = "Mask/Aggregate", Masks = {
+                { What = "Mask/Paint", Radius = 0.05, CenterWeight = 0, MaskValue = 1, Flow = 1,
+                  Dabs = { "M 0.1 0.2", "M 0.2 0.2", "M 0.3 0.25" } },
+                { What = "Mask/Paint", Radius = 0.02, CenterWeight = 1, MaskValue = 0, Flow = 1,
+                  Dabs = { "h 0.5000", "d 0.2 0.2", "r 0.02" } } } }"#,
+        );
+        let m = map_develop_in(&text, frame).unwrap();
+        let MaskShape::Brush { strokes } = &m.settings.masks[0].shape else {
+            panic!()
+        };
+        assert_eq!(strokes.len(), 2);
+        assert_eq!(strokes[0].points, vec![[0.1, 0.2], [0.2, 0.2], [0.3, 0.25]]);
+        assert!(!strokes[0].erase && strokes[0].feather == 1.0 && strokes[0].radius == 0.05);
+        assert!(strokes[1].erase && strokes[1].feather == 0.0);
+        assert_eq!(strokes[1].points, vec![[0.2, 0.2]]);
+
+        // A rotated radial needs the photo's aspect; without it, it's left out.
+        let text = correction(
+            r#"{ What = "Mask/CircularGradient", Left = 0.2, Top = 0.2, Right = 0.6, Bottom = 0.6,
+                Angle = 20, Feather = 50 }"#,
+        );
+        let m = map_develop(&text).unwrap();
+        assert!(m.settings.masks.is_empty());
+        assert_eq!(m.unsupported, vec!["masks"]);
     }
 
     #[test]

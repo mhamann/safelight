@@ -577,14 +577,39 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
 - [x] Lightroom: a correction with a single Select Subject / Select Sky mask imports, with
       exposure, contrast, temperature, tint and saturation (local sliders are stored as
       ±1, exposure as ±4 EV, scaled by the correction amount). Real catalog: 1 sky mask
-      carried over. Not carried over: people parts (6 Teeth masks), radial masks,
-      combined masks.
+      carried over. Not carried over: people parts (6 Teeth masks) and combined masks.
 - Limits:
       - The sky heuristic can take pale walls or murals indoors. It is meant for photos
         that have a sky.
       - Detection works at 512 px, so fine hair edges are soft at 100%.
-- Next in Stage 6: Lightroom radial/gradient mask import, spot removal / heal,
-      HDR/panorama, AI denoise.
+
+### Slice G: Lightroom gradient, radial & brush masks ✅
+
+- [x] Every single-component Lightroom mask now imports: `Mask/Gradient` → linear,
+      `Mask/CircularGradient` → radial, and `Mask/Aggregate` / `Mask/Paint` → brush.
+      Combined masks and people parts are still left out.
+      - **Frame:** Lightroom stores geometry on the unrotated image, so the importer
+        reads each photo's orientation (`Adobe_images.orientation`: AB=1, BA=2, CD=3,
+        DC=4, CB=5, BC=6, AD=7, DA=8) and stored aspect, and maps points with
+        `orient_point`.
+      - **Radial:** the stored box is decoded back to the ellipse's own width and
+        height. That needs the stored aspect when the ellipse is rotated. Width and
+        height trade places on 90° photos, and the angle flips on mirrored ones.
+        Feather 0–100 → 0–1.
+      - **Linear:** full effect at `FullX/Y`, none at `ZeroX/Y`.
+      - **Brush:** "d"/"M" dabs become stroke points. `Radius` is a long-edge fraction
+        (the same as ours), feather is 1 − `CenterWeight`, and `MaskValue` 0 means
+        erase. Flow, density and per-dab tokens are ignored.
+      - The formats come from the Lightroom plugin that writes them (its geometry
+        encoder is ported into the tests), checked against the real catalog.
+- [x] Correction: the 23 `Mask/Ellipse` entries in the real catalog are spot-removal
+      circles (`RetouchAreas`), not radial masks. The catalog has none. Its one brush
+      correction (5 strokes, a portrait shown `DA`) lands on the forehead and face, as
+      painted. It only lowers highlights, which masks don't do yet, so it is reported
+      under "mask adjustments other than…".
+- Next: highlights/shadows (and clarity, dehaze) as local adjustments (the real
+      catalog's masks use them); spot removal / heal (2 photos); HDR/panorama; AI
+      denoise.
 
 
 ## Later
