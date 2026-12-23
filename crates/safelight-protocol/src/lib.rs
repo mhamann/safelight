@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -161,6 +161,11 @@ pub enum Request {
     MergeHdr {
         ids: Vec<PhotoId>,
     },
+    /// Stitch overlapping raws into a new panorama photo. Answered with `Merged`;
+    /// everyone gets `LibraryChanged`.
+    MergePano {
+        ids: Vec<PhotoId>,
+    },
 }
 
 // Messages are decoded, handled and dropped one at a time; boxing the big variant
@@ -208,6 +213,13 @@ pub enum Response {
         id: PhotoId,
         name: String,
         stops: Vec<f32>,
+    },
+    /// Answer to `MergePano`: the new photo and its (cropped) size.
+    Merged {
+        id: PhotoId,
+        name: String,
+        width: u32,
+        height: u32,
     },
     /// Answer to `Auto`.
     AutoSettings {

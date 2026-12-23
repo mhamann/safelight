@@ -248,8 +248,7 @@ pub fn merge(frames: &[SceneImage]) -> Result<Merged, HdrError> {
             let max = p[0].max(p[1]).max(p[2]);
             let l = luma(p);
             // Away from clipping and from the noise floor; more light, more weight.
-            let mut weight =
-                (1.0 - smooth(0.85, 0.97, max)) * smooth(0.001, 0.02, l) * exposure;
+            let mut weight = (1.0 - smooth(0.85, 0.97, max)) * smooth(0.001, 0.02, l) * exposure;
             // Deghost: disagreeing with a trustworthy reference means motion.
             if i != reference && ref_trusted && weight > 0.0 {
                 let r = l / exposure;
@@ -315,11 +314,7 @@ pub fn merge(frames: &[SceneImage]) -> Result<Merged, HdrError> {
     })
 }
 
-fn dng_err(e: impl std::fmt::Display) -> HdrError {
-    HdrError::Dng(e.to_string())
-}
-
-/// Write a merge as a floating-point linear DNG, with the reference raw's camera,
+/// Write a merge as a linear DNG (16-bit lossless), with the reference raw's camera,
 /// color matrices, white balance and metadata (capture time, exposure...).
 /// `preview` is embedded for other apps.
 pub fn write_dng(
@@ -337,6 +332,40 @@ pub fn write_dng_with(
     preview: Option<&image::DynamicImage>,
     compact: bool,
 ) -> Result<Vec<u8>, HdrError> {
+    write_linear_dng(
+        reference_raw,
+        &merged.scene,
+        &LinearDng {
+            preview,
+            compact,
+            software: "Safelight HDR merge",
+            ..Default::default()
+        },
+    )
+    .map_err(HdrError::Dng)
+}
+
+/// How to write a linear DNG ([`write_linear_dng`]).
+#[derive(Default)]
+pub struct LinearDng<'a> {
+    pub preview: Option<&'a image::DynamicImage>,
+    /// 16-bit lossless (else 32-bit float, uncompressed).
+    pub compact: bool,
+    /// The image is upright already (orientation 1), whatever the reference's was.
+    pub upright: bool,
+    /// Default crop `(x, y, w, h)`: what readers show (the rest stays in the file).
+    pub crop: Option<(usize, usize, usize, usize)>,
+    pub software: &'a str,
+}
+
+/// A scene-linear image (camera RGB of the reference raw's camera, 0–1, its
+/// `color.baseline_exposure` recorded) as a linear DNG carrying the reference raw's
+/// camera, color matrices, white balance and metadata.
+pub fn write_linear_dng(
+    reference_raw: Arc<Vec<u8>>,
+    s: &SceneImage,
+    opts: &LinearDng,
+) -> Result<Vec<u8>, String> {
     use rawler::RawImageData;
     use rawler::decoders::{RawDecodeParams, RawPhotometricInterpretation, WhiteLevel};
     use rawler::dng::writer::DngWriter;
@@ -346,17 +375,26 @@ pub fn write_dng_with(
     use rawler::rawsource::RawSource;
     use rawler::tags::{DngTag, ExifTag, TiffCommonTag};
     let src = RawSource::new_from_shared_vec(reference_raw);
-    let decoder = rawler::get_decoder(&src).map_err(dng_err)?;
+    let decoder = rawler::get_decoder(&src).map_err(|e| e.to_string())?;
     let params = RawDecodeParams::default();
-    let mut raw = decoder.raw_image(&src, &params, true).map_err(dng_err)?;
-    let metadata = decoder.raw_metadata(&src, &params).map_err(dng_err)?;
-    let s = &merged.scene;
+    let mut raw = decoder
+        .raw_image(&src, &params, true)
+        .map_err(|e| e.to_string())?;
+    let metadata = decoder
+        .raw_metadata(&src, &params)
+        .map_err(|e| e.to_string())?;
     raw.width = s.width;
     raw.height = s.height;
     raw.cpp = 3;
     raw.bps = 32;
     raw.active_area = None;
-    raw.crop_area = None;
+    raw.crop_area = opts.crop.map(|(x, y, w, h)| {
+        use rawler::imgop::{Dim2, Point, Rect};
+        Rect::new(Point::new(x, y), Dim2::new(w, h))
+    });
+    if opts.upright {
+        raw.orientation = rawler::Orientation::Normal;
+    }
     raw.blackareas.clear();
     raw.whitelevel = WhiteLevel::new([1, 1, 1]);
     raw.blacklevel = rawler::decoders::BlackLevel::zero(1, 1, 3);
@@ -370,13 +408,17 @@ pub fn write_dng_with(
     }
 
     let mut out = std::io::Cursor::new(Vec::new());
-    let mut dng = DngWriter::new(&mut out, DNG_VERSION_V1_4).map_err(dng_err)?;
+    let mut dng = DngWriter::new(&mut out, DNG_VERSION_V1_4).map_err(|e| e.to_string())?;
     {
         let mut sub = dng.subframe(0);
         sub.raw_image(
             &raw,
-            CropMode::None,
-            if compact {
+            if opts.crop.is_some() {
+                CropMode::Best
+            } else {
+                CropMode::None
+            },
+            if opts.compact {
                 DngCompression::Lossless
             } else {
                 DngCompression::Uncompressed
@@ -384,18 +426,18 @@ pub fn write_dng_with(
             DngPhotometricConversion::Original,
             1,
         )
-        .map_err(dng_err)?;
-        sub.finalize().map_err(dng_err)?;
+        .map_err(|e| e.to_string())?;
+        sub.finalize().map_err(|e| e.to_string())?;
     }
-    if let Some(p) = preview {
+    if let Some(p) = opts.preview {
         let mut sub = dng.subframe(1);
-        sub.preview(p, 0.85).map_err(dng_err)?;
-        sub.finalize().map_err(dng_err)?;
-        dng.thumbnail(p).map_err(dng_err)?;
+        sub.preview(p, 0.85).map_err(|e| e.to_string())?;
+        sub.finalize().map_err(|e| e.to_string())?;
+        dng.thumbnail(p).map_err(|e| e.to_string())?;
     }
-    dng.load_base_tags(&raw).map_err(dng_err)?;
-    dng.load_metadata(&metadata).map_err(dng_err)?;
-    if !dng.root_ifd().contains(ExifTag::Orientation) {
+    dng.load_base_tags(&raw).map_err(|e| e.to_string())?;
+    dng.load_metadata(&metadata).map_err(|e| e.to_string())?;
+    if opts.upright || !dng.root_ifd().contains(ExifTag::Orientation) {
         dng.root_ifd_mut()
             .add_tag(ExifTag::Orientation, raw.orientation.to_u16());
     }
@@ -405,8 +447,8 @@ pub fn write_dng_with(
         SRational::new((baseline * 1000.0).round() as i32, 1000),
     );
     dng.root_ifd_mut()
-        .add_tag(TiffCommonTag::Software, "Safelight HDR merge");
-    dng.close().map_err(dng_err)?;
+        .add_tag(TiffCommonTag::Software, opts.software);
+    dng.close().map_err(|e| e.to_string())?;
     Ok(out.into_inner())
 }
 
@@ -480,7 +522,10 @@ mod tests {
     fn refuses_mismatched_inputs() {
         let a = SceneImage::from_srgb8(8, 8, &[0u8; 8 * 8 * 3], 1);
         let b = SceneImage::from_srgb8(8, 6, &[0u8; 8 * 6 * 3], 1);
-        assert!(matches!(merge(std::slice::from_ref(&a)), Err(HdrError::Count(1))));
+        assert!(matches!(
+            merge(std::slice::from_ref(&a)),
+            Err(HdrError::Count(1))
+        ));
         assert!(matches!(merge(&[a, b]), Err(HdrError::Size(_))));
     }
 }

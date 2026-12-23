@@ -32,7 +32,7 @@ impl Catalog {
                 let detail = self.photo(id)?;
                 if !detail.summary.kind.is_raw() {
                     return Err(CatalogError::Invalid(format!(
-                        "photo {id} isn't a raw file: HDR merge needs raws"
+                        "photo {id} isn't a raw file: merging needs raws"
                     )));
                 }
                 let file = detail.files.iter().find(|f| !f.missing).ok_or_else(|| {
@@ -91,7 +91,7 @@ pub fn merge_files(files: &[PathBuf]) -> Result<HdrResult> {
         safelight_pipeline::hdr::write_dng(data[merged.reference].clone(), &merged, Some(&preview))
             .map_err(|e| CatalogError::Invalid(e.to_string()))?;
     let reference = &files[merged.reference];
-    let path = free_name(reference);
+    let path = free_name(reference, "HDR");
     let tmp = path.with_extension("dng.part");
     std::fs::write(&tmp, &dng)?;
     std::fs::rename(&tmp, &path)?;
@@ -104,8 +104,8 @@ pub fn merge_files(files: &[PathBuf]) -> Result<HdrResult> {
     })
 }
 
-/// `<dir>/<stem>-HDR.dng`, or `-HDR-2`, … if taken.
-fn free_name(reference: &Path) -> PathBuf {
+/// `<dir>/<stem>-<tag>.dng`, or `-<tag>-2`, … if taken.
+pub(crate) fn free_name(reference: &Path, tag: &str) -> PathBuf {
     let dir = reference.parent().unwrap_or(Path::new("."));
     let stem = reference
         .file_stem()
@@ -118,7 +118,7 @@ fn free_name(reference: &Path) -> PathBuf {
             } else {
                 format!("-{n}")
             };
-            dir.join(format!("{stem}-HDR{suffix}.dng"))
+            dir.join(format!("{stem}-{tag}{suffix}.dng"))
         })
         .find(|p| !p.exists())
         .expect("a free name")

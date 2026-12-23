@@ -249,6 +249,31 @@ pub fn Inspector(app: App) -> impl IntoView {
         });
     };
     let hdr_count = move || app.selection.with(|s| s.len());
+    let stitch_pano = move |_| {
+        let ids: Vec<safelight_core::PhotoId> = app.selection.with_untracked(|s| {
+            let mut v: Vec<_> = s.iter().copied().collect();
+            v.sort_unstable();
+            v
+        });
+        hdr_busy.set(true);
+        hdr_status.set(Some(format!("Stitching {} photos…", ids.len())));
+        leptos::task::spawn_local(async move {
+            let result = crate::api::request(safelight_protocol::Request::MergePano { ids }).await;
+            let _ = hdr_busy.try_set(false);
+            let _ = hdr_status.try_set(Some(match result {
+                Ok(safelight_protocol::Response::Merged {
+                    name,
+                    width,
+                    height,
+                    ..
+                }) => {
+                    format!("Made {name} ({width} × {height}).")
+                }
+                Ok(_) => "Unexpected answer from the server.".into(),
+                Err(e) => e,
+            }));
+        });
+    };
     let collection_input = RwSignal::new(String::new());
 
     view! {
@@ -342,14 +367,17 @@ pub fn Inspector(app: App) -> impl IntoView {
                         <a class="export-btn" href=format!("/export/{}?format=tiff", s.id) download title="16-bit TIFF">"TIFF"</a>
                     </div>
 
-                    <Show when=move || (2..=9).contains(&hdr_count())>
+                    <Show when=move || (2..=30).contains(&hdr_count())>
                         <h3>"Merge"</h3>
                         <div class="export-row">
+                            <Show when=move || { hdr_count() <= 9 }>
+                                <button class="export-btn" disabled=move || hdr_busy.get()
+                                    title="Merge the selected exposures of one scene into an HDR raw (DNG) beside the middle one"
+                                    on:click=merge_hdr>"HDR"</button>
+                            </Show>
                             <button class="export-btn" disabled=move || hdr_busy.get()
-                                title="Merge the selected exposures of one scene into an HDR raw (DNG) beside the middle one"
-                                on:click=merge_hdr>
-                                {move || format!("HDR from {} photos", hdr_count())}
-                            </button>
+                                title="Stitch the selected overlapping photos into a panorama raw (DNG)"
+                                on:click=stitch_pano>"Panorama"</button>
                         </div>
                     </Show>
                     {move || hdr_status.get().map(|t| view! { <p class="dev-hint">{t}</p> })}

@@ -462,6 +462,27 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 },
             })
         }
+        Request::MergePano { ids } => {
+            let files = state.read(move |c| c.hdr_sources(&ids)).await?;
+            let result =
+                tokio::task::spawn_blocking(move || safelight_catalog::pano::stitch_files(&files))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+            let path = result.path.clone();
+            let id = state.write(move |c| c.add_file(&path)).await?;
+            state.emit(Event::LibraryChanged);
+            Ok(Response::Merged {
+                id,
+                name: result
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                width: result.crop.0 as u32,
+                height: result.crop.1 as u32,
+            })
+        }
         Request::DeletePreset { preset } => {
             state.write(move |c| c.delete_preset(preset)).await?;
             state.presets_changed().await

@@ -771,8 +771,44 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       Verified in headless Chrome on a throwaway library. Protocol v23.
 - Not yet: rotation/perspective alignment (hand-held brackets with roll), real
   bracket sets to test against (the library has none), panorama.
-- Next: panorama; AI denoise; People masks (needs a face-parsing model: license to
-  choose).
+
+### Slice N: panorama ✅
+
+- [x] `pipeline::pano::stitch`: 2–30 overlapping frames from a turning camera.
+      - **Features:** frames are made upright first. Harris corners on a ~1200 px √
+        brightness copy, the strongest 20 per cell of a 10 × 10 grid, each described
+        by an 8 × 8 normalized patch from a 32 px window. Matching is both ways, with
+        a ratio test of 0.6.
+      - **Pairs:** a RANSAC homography per pair (1500 draws, 2.5 px), refit on its
+        inliers (normalized DLT). A pair needs ≥ 12 inliers that are at least 20% of
+        its matches.
+      - **Layout:** the reference is the most-linked frame, and frames join through
+        the strongest-link tree. The focal length is the median of Szeliski & Shum
+        estimates from the pairwise homographies.
+      - **Projection:** cylindrical around the reference (planar if no focal length).
+        Each output pixel is a ray onto the reference plane, then through each frame's
+        homography. The output is capped at 60 MP and 30,000 px.
+      - **Blend:** exposure gains come from overlaps (least squares, reference
+        fixed), then a feathered average. The largest fully covered rectangle becomes
+        the suggested crop.
+- [x] Probe (a camera simulated turning −15°/0/+15° inside a real raw, with exposures
+      ×0.9/1/1.15): focal 2294 vs 2333 true, gains 1.111/0.870 (exactly 1/0.9 and
+      1/1.15), ~270 inliers per pair, 150 ms. The stitch shows no visible seams.
+- [x] Output: `hdr::write_linear_dng` generalizes the HDR writer (`LinearDng`:
+      upright, default crop, software tag). The panorama is a 16-bit linear DNG at
+      orientation 1, with the suggested crop as `DefaultCrop`: readers show the crop,
+      and the curved edges stay in the file. Written as `<reference>-Pano.dng` and
+      added to the library.
+- [x] `safelight pano <photos…>`, server `MergePano`, and an Inspector "Panorama"
+      button beside "HDR" for 2–30 selected photos. Verified in headless Chrome on a
+      throwaway library (2388 × 1253 from three 1200 × 1300 views). Protocol v24.
+- Not yet:
+      - Multi-band blending (moving subjects ghost in the overlaps).
+      - Bundle adjustment.
+      - Spherical projection for tall or 360° panoramas.
+      - Boundary warp.
+      - Real panorama sets to test against (the library has none).
+- Next: AI denoise and People masks (each needs a model: license to choose).
 
 
 ## Later

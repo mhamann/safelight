@@ -179,6 +179,12 @@ enum Command {
         #[arg(required = true, num_args = 2..=9)]
         targets: Vec<String>,
     },
+    /// Stitch overlapping raws (taken by turning the camera) into a panorama DNG
+    /// beside the middle shot, and add it to the library.
+    Pano {
+        #[arg(required = true, num_args = 2..=30)]
+        targets: Vec<String>,
+    },
     /// Subject-detection models for Subject masks (downloaded separately).
     Models {
         #[command(subcommand)]
@@ -539,6 +545,24 @@ fn run(cli: Cli) -> Result<()> {
             for (p, e) in &report.failed {
                 println!("  FAILED {}: {e}", p.display());
             }
+        }
+        Command::Pano { targets } => {
+            let ids = resolve_all(&cat, &targets)?;
+            let (id, r) = cat.merge_pano(&ids)?;
+            println!(
+                "Stitched {} photos in {:.1} s ({}): photo {id}, {} ({}×{}, cropped to {}×{})",
+                ids.len(),
+                r.elapsed_ms as f64 / 1000.0,
+                match r.focal {
+                    Some(f) => format!("cylindrical, focal {f:.0} px"),
+                    None => "flat".to_owned(),
+                },
+                r.path.display(),
+                r.width,
+                r.height,
+                r.crop.0,
+                r.crop.1
+            );
         }
         Command::Hdr { targets } => {
             let ids = resolve_all(&cat, &targets)?;

@@ -24,6 +24,7 @@ pub mod hdr;
 mod import;
 mod lightroom;
 pub mod lightroom_develop;
+pub mod pano;
 mod query;
 mod scan;
 
