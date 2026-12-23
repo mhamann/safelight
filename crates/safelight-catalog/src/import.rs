@@ -245,7 +245,7 @@ impl Catalog {
 
         let mut report = ImportReport::default();
         let mut walk = ScanReport::default();
-        let found = discover(&source, &mut walk);
+        let found = discover(&source, &self.excluded_folders()?, &mut walk);
         report.failed.extend(walk.failed);
         report.found = found.len() as u64;
         let total = report.found;

@@ -186,7 +186,8 @@ impl Catalog {
             ..Default::default()
         };
 
-        let found = discover(&root.path, &mut report);
+        let excluded = self.excluded_folders()?;
+        let found = discover(&root.path, &excluded, &mut report);
         let existing = load_existing(&self.conn, root.id)?;
         let seen: HashSet<(String, String)> = found
             .iter()
@@ -289,12 +290,12 @@ fn is_ignored(entry: &DirEntry) -> bool {
         && (IGNORED_DIRS.contains(&name) || IGNORED_DIR_SUFFIXES.iter().any(|s| name.ends_with(s)))
 }
 
-pub(crate) fn discover(root: &Path, report: &mut ScanReport) -> Vec<Found> {
+pub(crate) fn discover(root: &Path, excluded: &[PathBuf], report: &mut ScanReport) -> Vec<Found> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root)
         .follow_links(true)
         .into_iter()
-        .filter_entry(|e| !is_ignored(e))
+        .filter_entry(|e| !is_ignored(e) && !crate::exclude::is_under(e.path(), excluded))
     {
         let entry = match entry {
             Ok(e) => e,

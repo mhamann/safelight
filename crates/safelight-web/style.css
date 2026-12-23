@@ -547,3 +547,12 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
   .loupe { padding: 6px; }
   .modal { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
 }
+
+/* Folder actions (exclude), shown on hover; Include on excluded ones. */
+.nav-action {
+  visibility: hidden; color: var(--muted); font-size: 12px; padding: 0 2px; margin-left: 4px;
+}
+.nav-item:hover .nav-action, .nav-action.shown { visibility: visible; }
+.nav-action:hover { color: var(--text); }
+.nav-item.excluded { color: var(--muted); cursor: default; }
+@media (hover: none) { .nav-item.active .nav-action { visibility: visible; } }

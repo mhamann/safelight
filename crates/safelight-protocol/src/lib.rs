@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 31;
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -173,6 +173,21 @@ pub enum Request {
         ids: Vec<PhotoId>,
         amount: f32,
     },
+    /// How many photos excluding a folder would forget (and how many of those are
+    /// edited). Answered with `ExclusionImpact`.
+    ExclusionImpact {
+        path: String,
+    },
+    /// Leave a folder (and its subfolders) out of the library, forgetting the photos
+    /// only there. Answered with `Changed`; everyone gets `LibraryChanged`.
+    ExcludeFolder {
+        path: String,
+    },
+    /// Stop excluding a folder, and rescan to bring its photos back. Answered with
+    /// `ScanStarted`.
+    IncludeFolder {
+        path: String,
+    },
     /// The faces found in a photo, for picking one person's People masks (detects
     /// people if not done yet: a few seconds). Answered with `Faces`.
     Faces {
@@ -209,6 +224,10 @@ pub enum Response {
     Sidebar(Sidebar),
     Changed {
         count: u64,
+    },
+    ExclusionImpact {
+        photos: u64,
+        edited: u64,
     },
     ScanStarted,
     Directory(DirListing),
@@ -430,6 +449,8 @@ pub struct Sidebar {
     pub folders: Vec<FolderInfo>,
     pub collections: Vec<CollectionInfo>,
     pub keywords: Vec<KeywordInfo>,
+    /// Folders left out of the library.
+    pub excluded: Vec<String>,
 }
 
 /// Pushed to every connected client.

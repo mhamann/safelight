@@ -54,6 +54,7 @@ fn start_server(catalog: PathBuf, web_dir: Option<PathBuf>, token: String) -> Re
         secure_cookies: false,
         proxy_cache_bytes: 4 << 30,
         local_token: Some(token),
+        watch: true,
     };
     std::thread::Builder::new()
         .name("safelight-server".into())

@@ -74,6 +74,24 @@ pub fn Sidebar(app: App) -> impl IntoView {
                             })}
                         </ul>
                     </section>
+                    {sb.as_ref().filter(|s| !s.excluded.is_empty()).map(|s| {
+                        let rows = s.excluded.iter().map(|p| {
+                            let path = p.clone();
+                            view! {
+                                <li class="nav-item excluded" title=p.clone()>
+                                    <span class="nav-label">{base_name(p).to_owned()}</span>
+                                    <button class="nav-action shown" title="Bring this folder back into the library (rescans)"
+                                        on:click=move |_| api::fire(Request::IncludeFolder { path: path.clone() })>"Include"</button>
+                                </li>
+                            }
+                        }).collect_view();
+                        view! {
+                            <section>
+                                <h3>"Excluded"</h3>
+                                <ul>{rows}</ul>
+                            </section>
+                        }
+                    })}
                     <section>
                         <h3>"Keywords"</h3>
                         <ul>
@@ -162,6 +180,44 @@ pub fn folder_tree(folders: &[FolderInfo]) -> Vec<FolderNode> {
     out
 }
 
+fn confirm(message: &str) -> bool {
+    web_sys::window()
+        .and_then(|w| w.confirm_with_message(message).ok())
+        .unwrap_or(false)
+}
+
+/// Ask what excluding a folder would forget, confirm, and exclude it.
+fn exclude_folder(app: App, path: String) {
+    leptos::task::spawn_local(async move {
+        let (photos, edited) =
+            match api::request(Request::ExclusionImpact { path: path.clone() }).await {
+                Ok(safelight_protocol::Response::ExclusionImpact { photos, edited }) => {
+                    (photos, edited)
+                }
+                _ => return,
+            };
+        let mut message = format!(
+            "Leave “{path}” and its subfolders out of the library?\n\n{photos} photo{} only there will be removed from Safelight, and new ones won't be added. The files themselves aren't touched.",
+            if photos == 1 { "" } else { "s" }
+        );
+        if edited > 0 {
+            message.push_str(&format!(
+                "\n\n{edited} of them have edits, which will be lost."
+            ));
+        }
+        if !confirm(&message) {
+            return;
+        }
+        if api::request(Request::ExcludeFolder { path: path.clone() })
+            .await
+            .is_ok()
+            && matches!(app.source.get_untracked(), Source::Folder(p) if std::path::Path::new(&p).starts_with(&path))
+        {
+            app.source.set(Source::All);
+        }
+    });
+}
+
 fn folder_items(
     app: App,
     folders: &[FolderInfo],
@@ -186,6 +242,7 @@ fn folder_items(
             }
             let source = Source::Folder(node.path.clone());
             let s2 = source.clone();
+            let excluded_path = node.path.clone();
             let key = node.path.clone();
             let twisty = node.has_children.then(|| {
                 view! {
@@ -215,6 +272,11 @@ fn folder_items(
                     <span class="twisty-slot">{twisty}</span>
                     <span class="nav-label">{node.name.clone()}</span>
                     <span class="count">{node.count}</span>
+                    <button class="nav-action" title="Leave this folder out of the library"
+                        on:click=move |ev| {
+                            ev.stop_propagation();
+                            exclude_folder(app, excluded_path.clone());
+                        }>"⊘"</button>
                 </li>
             })
         })

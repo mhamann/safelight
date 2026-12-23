@@ -17,6 +17,7 @@ pub fn embedded_web() -> bool {
 }
 mod import;
 mod proxy;
+mod watch;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -60,6 +61,8 @@ pub struct ServerConfig {
     pub secure_cookies: bool,
     /// Disk budget for editing proxies (`<catalog>.proxies/`).
     pub proxy_cache_bytes: u64,
+    /// Watch the library's folders and rescan when files change.
+    pub watch: bool,
     /// A secret the desktop app opens `/auth/local?token=…` with, to be signed in
     /// without a password (from this machine only). `None`: no such sign-in.
     pub local_token: Option<String>,
@@ -343,12 +346,20 @@ impl AppState {
 
     /// Rescan every reachable root in the background, streaming progress as events.
     pub fn start_rescan(self: &Arc<Self>) -> Result<Response, String> {
+        self.start_rescan_of(None)
+    }
+
+    /// Rescan some roots (`None`: all of them) in the background.
+    pub(crate) fn start_rescan_of(
+        self: &Arc<Self>,
+        only: Option<Vec<PathBuf>>,
+    ) -> Result<Response, String> {
         if self.scanning.swap(true, Ordering::SeqCst) {
             return Err("a scan is already running".into());
         }
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
-            let result = state.rescan_blocking();
+            let result = state.rescan_blocking(only.as_deref());
             state.scanning.store(false, Ordering::SeqCst);
             match result {
                 Ok(finished) => {
@@ -362,11 +373,19 @@ impl AppState {
         Ok(Response::ScanStarted)
     }
 
-    fn rescan_blocking(&self) -> CatResult<Event> {
+    /// Whether a scan is running.
+    pub(crate) fn is_scanning(&self) -> bool {
+        self.scanning.load(Ordering::SeqCst)
+    }
+
+    fn rescan_blocking(&self, only: Option<&[PathBuf]>) -> CatResult<Event> {
         // Own connection: commits in batches, so edits from clients interleave.
         let mut cat = Catalog::open(&self.catalog_path)?;
         let (mut added, mut updated, mut moved, mut missing, mut failed) = (0, 0, 0, 0, 0);
         for root in cat.roots()? {
+            if only.is_some_and(|o| !o.contains(&root.path)) {
+                continue;
+            }
             if !root.available {
                 tracing::warn!("skipping offline root {}", root.path.display());
                 continue;
@@ -463,6 +482,11 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                     folders: c.folders()?,
                     collections: c.collections()?,
                     keywords: c.keywords()?,
+                    excluded: c
+                        .excluded_folders()?
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
                 })
             })
             .await
@@ -615,6 +639,27 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
             })
         }
         Request::Denoise { ids, amount } => state.denoise(ids, amount).await,
+        Request::ExclusionImpact { path } => state
+            .read(move |c| c.exclusion_impact(std::path::Path::new(&path)))
+            .await
+            .map(|i| Response::ExclusionImpact {
+                photos: i.photos,
+                edited: i.edited,
+            }),
+        Request::ExcludeFolder { path } => {
+            let count = state
+                .write(move |c| c.exclude_folder(std::path::Path::new(&path)))
+                .await?;
+            state.emit(Event::LibraryChanged);
+            Ok(Response::Changed { count })
+        }
+        Request::IncludeFolder { path } => {
+            state
+                .write(move |c| c.include_folder(std::path::Path::new(&path)))
+                .await?;
+            state.emit(Event::LibraryChanged);
+            state.start_rescan()
+        }
         Request::Faces { id, lens } => {
             let source = state.read(move |c| c.detect_source(id)).await?;
             let (faces, aspect) = tokio::task::spawn_blocking(move || {
@@ -912,6 +957,9 @@ pub async fn serve_on(
         tracing::warn!(
             "no accounts yet: open Safelight in a browser on this computer to create one, or run `safelight user add`"
         );
+    }
+    if config.watch {
+        watch::spawn(state.clone());
     }
     if config.scan_on_start {
         let _ = state.start_rescan();

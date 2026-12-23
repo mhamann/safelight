@@ -19,6 +19,7 @@ pub mod detect;
 mod develop;
 mod edit;
 pub mod enhance;
+mod exclude;
 mod export;
 mod fts;
 pub mod hdr;
@@ -31,6 +32,7 @@ mod query;
 mod scan;
 
 pub use develop::{HistoryEntry, Preset, PresetImportReport, Snapshot};
+pub use exclude::ExclusionImpact;
 pub use export::{ExportFormat, ExportOptions, Exported};
 pub use import::{ImportOptions, ImportReport};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
@@ -62,6 +64,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/004_import_sources.sql"),
     include_str!("../migrations/005_develop.sql"),
     include_str!("../migrations/006_snapshots_presets.sql"),
+    include_str!("../migrations/007_excluded_folders.sql"),
 ];
 
 /// A top-level folder Safelight watches.

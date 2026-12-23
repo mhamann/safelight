@@ -48,7 +48,7 @@ Remaining for Stage 1:
 - [ ] XMP sidecars: read on import; optionally write ratings/keywords back for interop.
 - [ ] Videos (MOV/MP4): catalog with poster frames (338 of the Lightroom catalog's entries are videos or missing files).
 - [ ] Smart collections (store a `PhotoFilter` as JSON; the schema already allows it).
-- [ ] Filesystem watcher (`notify`) so new imports appear without a manual scan.
+- [x] Filesystem watcher (`notify`) so new imports appear without a manual scan. *(Stage 7 Slice AE.)*
 - [ ] HEIF/AVIF decode (phone photos) — metadata already works.
 - [ ] Bounded worker memory for low-RAM NAS boxes (cap concurrent full-size decodes).
 - [ ] Report the rawler DNG `dummy`-decode issue upstream (see Findings).
@@ -85,7 +85,7 @@ Remaining for Stage 2:
 - [x] Filmstrip (Stage 4, Slice D). Compare/survey views (side-by-side culling) build on it.
 - [ ] Page grid results for very large libraries (>100k) instead of one response.
 - [x] Phone layout. *(Stage 7 Slice AB.)*
-- [ ] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`).
+- [x] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`). *(Stage 7 Slice AE.)*
 
 ## Stage 3: Raw pipeline ✅ (core done)
 
@@ -1290,6 +1290,31 @@ Lightroom edits that use them carry over):
       as `safelight mcp` on the default library.
 - [x] Tests: the launchd agent and systemd unit (arguments, escaping, keep-alive);
       the built-in web app served (page, app routes, manifest type, caching).
+
+### Slice AE: excluded folders and folder watching ✅
+
+- [x] **Excluded folders** (`excluded_folders` table, migration 7): scans and
+      imports skip them and everything below; excluding one forgets the photos that
+      only live there (a photo with a copy elsewhere keeps it). Files are never
+      touched; including the folder again and rescanning brings them back, without
+      their edits.
+      - Sidebar: ⊘ on a folder (hover; on touch, the open folder) asks first, saying
+        how many photos would go and how many have edits. An "Excluded" section
+        lists them, each with Include (which rescans).
+      - CLI: `safelight exclude PATH [--yes]` (without `--yes` it only says what
+        would go), `safelight include PATH`, `safelight excluded`.
+      - Paths are canonicalized like roots (`/var` → `/private/var` on macOS).
+- [x] **Folder watching** (`notify`: FSEvents, inotify, ReadDirectoryChangesW): the
+      server watches every available root; changes in a root rescan it after 3 s of
+      quiet (at most 30 s after the first change), one scan at a time. Hidden files
+      (below the root), excluded folders and Safelight's own files are ignored. The
+      watched roots are refreshed every minute. `serve --no-watch` turns it off.
+      Network shares may not report changes; Rescan still works there.
+- [x] Tests: exclusion (impact, forgetting, copies elsewhere kept, rescans skip,
+      include brings back); the watcher's filters; end to end, a photo copied into
+      a watched library appears in the catalog by itself.
+- Protocol 32 (`ExclusionImpact`, `ExcludeFolder`, `IncludeFolder`,
+      `Sidebar.excluded`).
 
 ## Findings log
 

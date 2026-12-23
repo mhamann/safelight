@@ -212,6 +212,18 @@ enum Command {
     },
     /// Check database integrity and rebuild the search index.
     Maintain,
+    /// Leave a folder (and its subfolders) out of the library: scans skip it, and the
+    /// photos only there are forgotten (files aren't touched). Shows what would go
+    /// unless `--yes`.
+    Exclude {
+        path: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Bring an excluded folder back (then rescans its root).
+    Include { path: PathBuf },
+    /// List excluded folders.
+    Excluded,
     /// Run a Model Context Protocol server on stdin/stdout, so an AI assistant
     /// (Claude Desktop, Claude Code...) can search, view, organize, edit and export
     /// this library. Add it to the assistant as a stdio server running `safelight mcp`.
@@ -237,6 +249,9 @@ enum Command {
         /// in Develop takes ~8 MB; least recently used go first.
         #[arg(long, default_value_t = 4096)]
         proxy_cache_mb: u64,
+        /// Don't watch the library's folders for new or changed photos.
+        #[arg(long)]
+        no_watch: bool,
     },
     /// Manage accounts that can sign in to the web app.
     #[command(subcommand)]
@@ -580,6 +595,7 @@ fn run(cli: Cli) -> Result<()> {
         scan,
         secure_cookies,
         proxy_cache_mb,
+        no_watch,
     } = cli.command
     {
         let web_dir = web_dir.or_else(|| {
@@ -595,6 +611,7 @@ fn run(cli: Cli) -> Result<()> {
             secure_cookies,
             proxy_cache_bytes: proxy_cache_mb << 20,
             local_token: None,
+            watch: !no_watch,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
     }
@@ -1135,6 +1152,32 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),
+        Command::Exclude { path, yes } => {
+            let impact = cat.exclusion_impact(&path)?;
+            if !yes {
+                println!(
+                    "excluding {} would forget {} photos ({} edited); add --yes to do it",
+                    path.display(),
+                    impact.photos,
+                    impact.edited
+                );
+            } else {
+                let n = cat.exclude_folder(&path)?;
+                println!("excluded {} ({n} photos forgotten)", path.display());
+            }
+        }
+        Command::Include { path } => {
+            if !cat.include_folder(&path)? {
+                bail!("{} isn't excluded", path.display());
+            }
+            let report = cat.scan(&path, &ScanOptions::default(), &mut |_| {})?;
+            println!("included {}: {} photos added", path.display(), report.added);
+        }
+        Command::Excluded => {
+            for p in cat.excluded_folders()? {
+                println!("{}", p.display());
+            }
+        }
         Command::Mcp | Command::Service(_) => unreachable!("handled above"),
         Command::Serve { .. } | Command::Models { .. } => unreachable!("handled above"),
         Command::User(cmd) => match cmd {
