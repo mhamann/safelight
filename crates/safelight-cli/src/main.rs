@@ -173,6 +173,12 @@ enum Command {
         #[arg(long)]
         overwrite_develop: bool,
     },
+    /// Merge bracketed raws (2–9 exposures of one scene) into an HDR DNG beside the
+    /// middle exposure, and add it to the library.
+    Hdr {
+        #[arg(required = true, num_args = 2..=9)]
+        targets: Vec<String>,
+    },
     /// Subject-detection models for Subject masks (downloaded separately).
     Models {
         #[command(subcommand)]
@@ -533,6 +539,23 @@ fn run(cli: Cli) -> Result<()> {
             for (p, e) in &report.failed {
                 println!("  FAILED {}: {e}", p.display());
             }
+        }
+        Command::Hdr { targets } => {
+            let ids = resolve_all(&cat, &targets)?;
+            let (id, r) = cat.merge_hdr(&ids)?;
+            let stops: Vec<String> = r
+                .exposures
+                .iter()
+                .map(|e| format!("{:+.1}", e.log2()))
+                .collect();
+            println!(
+                "Merged {} exposures ({} EV, aligned by {:?}) in {:.1} s: photo {id}, {}",
+                ids.len(),
+                stops.join(" / "),
+                r.shifts,
+                r.elapsed_ms as f64 / 1000.0,
+                r.path.display()
+            );
         }
         Command::Export {
             targets,

@@ -20,6 +20,7 @@ mod develop;
 mod edit;
 mod export;
 mod fts;
+pub mod hdr;
 mod import;
 mod lightroom;
 pub mod lightroom_develop;

@@ -13,6 +13,8 @@ pub mod dcp;
 pub mod detail;
 pub mod develop;
 pub mod geometry;
+#[cfg(feature = "raw")]
+pub mod hdr;
 pub mod histogram;
 pub mod icc;
 pub mod lens;

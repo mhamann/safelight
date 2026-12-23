@@ -1,0 +1,486 @@
+//! HDR merge: several exposures of one scene → one scene-linear image with the
+//! highlights of the darkest and the shadows of the brightest, written as a
+//! floating-point linear DNG so it develops like any raw.
+//!
+//! 1. **Align** each frame to the reference (the middle exposure) by translation,
+//!    with median threshold bitmaps (Ward 2003): exposure-invariant, coarse to fine,
+//!    up to ±64 px.
+//! 2. **Measure** each frame's exposure against the reference from the pixels both
+//!    expose well (median ratio): no trust in EXIF needed.
+//! 3. **Merge** per pixel: each frame's value scaled to the reference's exposure,
+//!    weighted away from clipping and from the noise floor, and more for longer
+//!    exposures (more light, less noise). Frames that disagree with a well-exposed
+//!    reference (moving subjects) are left out there.
+//! 4. **Normalize** so the darkest frame's clip point is 1 (nothing clips), and
+//!    record `BaselineExposure` to bring the reference's brightness back.
+
+use std::sync::Arc;
+
+use crate::SceneImage;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HdrError {
+    #[error("HDR merge needs 2 to 9 photos, got {0}")]
+    Count(usize),
+    #[error("the photos differ in size ({0})")]
+    Size(String),
+    #[error("couldn't measure the exposures (the photos may not overlap): {0}")]
+    Exposure(String),
+    #[error("DNG: {0}")]
+    Dng(String),
+}
+
+/// The merge result.
+pub struct Merged {
+    /// Camera RGB, 1.0 = the darkest frame's clip point; the reference's color.
+    pub scene: SceneImage,
+    /// EV to add (on top of the reference's own baseline) to look like the reference.
+    pub baseline_ev: f32,
+    /// Which input is the reference (middle exposure).
+    pub reference: usize,
+    /// Per input: shift applied (pixels, x/y) and exposure relative to the reference
+    /// (2 = one stop brighter).
+    pub shifts: Vec<[i32; 2]>,
+    pub exposures: Vec<f32>,
+}
+
+/// Brightness used for alignment and exposure matching: green-weighted camera RGB.
+fn luma(p: [f32; 3]) -> f32 {
+    0.25 * p[0] + 0.5 * p[1] + 0.25 * p[2]
+}
+
+/// Halve an image (2 × 2 means).
+fn half(v: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let (hw, hh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = vec![0.0; hw * hh];
+    for y in 0..hh {
+        for x in 0..hw {
+            let at =
+                |dx: usize, dy: usize| v[((2 * y + dy).min(h - 1)) * w + (2 * x + dx).min(w - 1)];
+            out[y * hw + x] = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0;
+        }
+    }
+    (out, hw, hh)
+}
+
+/// Median threshold bitmap and exclusion mask (pixels too near the median to trust).
+fn mtb(v: &[f32]) -> (Vec<bool>, Vec<bool>) {
+    let mut sorted: Vec<f32> = v.to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let median = sorted[sorted.len() / 2];
+    // Too near the median to trust: relative, so dark frames count too.
+    let tol = (median * 0.08).max(1e-4);
+    (
+        v.iter().map(|x| *x > median).collect(),
+        v.iter().map(|x| (x - median).abs() > tol).collect(),
+    )
+}
+
+/// Translation (pixels) that best lines `img` up with `reference` (both brightness,
+/// encoded as √ so a threshold means similar things in shadows and highlights).
+fn align(reference: &[f32], img: &[f32], w: usize, h: usize) -> [i32; 2] {
+    const LEVELS: usize = 6;
+    let mut pyramid = vec![(reference.to_vec(), img.to_vec(), w, h)];
+    for _ in 0..LEVELS {
+        let (r, i, w, h) = pyramid.last().expect("pyramid");
+        if (*w).min(*h) < 64 {
+            break;
+        }
+        let (r2, w2, h2) = half(r, *w, *h);
+        let (i2, _, _) = half(i, *w, *h);
+        pyramid.push((r2, i2, w2, h2));
+    }
+    let mut shift = [0i32; 2];
+    for (r, i, w, h) in pyramid.iter().rev() {
+        shift = [shift[0] * 2, shift[1] * 2];
+        let (rb, re) = mtb(r);
+        let (ib, ie) = mtb(i);
+        let (w, h) = (*w as i32, *h as i32);
+        let mut best = (u64::MAX, shift);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let s = [shift[0] + dx, shift[1] + dy];
+                let mut errors = 0u64;
+                // Sample every other pixel on big levels: plenty for a count.
+                let step = if w * h > 1_000_000 { 2 } else { 1 };
+                for y in (0..h).step_by(step) {
+                    let sy = y + s[1];
+                    if sy < 0 || sy >= h {
+                        continue;
+                    }
+                    for x in (0..w).step_by(step) {
+                        let sx = x + s[0];
+                        if sx < 0 || sx >= w {
+                            continue;
+                        }
+                        let (a, b) = ((y * w + x) as usize, (sy * w + sx) as usize);
+                        if re[a] && ie[b] && rb[a] != ib[b] {
+                            errors += 1;
+                        }
+                    }
+                }
+                if errors < best.0 {
+                    best = (errors, s);
+                }
+            }
+        }
+        shift = best.1;
+    }
+    shift
+}
+
+/// Merge exposures of one scene (same camera and size). `frames` in any order.
+pub fn merge(frames: &[SceneImage]) -> Result<Merged, HdrError> {
+    if !(2..=9).contains(&frames.len()) {
+        return Err(HdrError::Count(frames.len()));
+    }
+    let (w, h) = (frames[0].width, frames[0].height);
+    if let Some(f) = frames.iter().find(|f| (f.width, f.height) != (w, h)) {
+        return Err(HdrError::Size(format!(
+            "{}×{} and {}×{}",
+            w, h, f.width, f.height
+        )));
+    }
+    // Brightness in each frame's own normalization (1 = its white balance-free
+    // clip point).
+    let lumas: Vec<Vec<f32>> = frames
+        .iter()
+        .map(|f| f.pixels.iter().map(|p| luma(*p)).collect())
+        .collect();
+    // Reference: the middle exposure, by median brightness.
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    let median = |v: &[f32]| {
+        let mut s: Vec<f32> = v.iter().step_by(97).copied().collect();
+        s.sort_unstable_by(f32::total_cmp);
+        s[s.len() / 2]
+    };
+    let medians: Vec<f32> = lumas.iter().map(|l| median(l)).collect();
+    order.sort_by(|a, b| medians[*a].total_cmp(&medians[*b]));
+    let reference = order[order.len() / 2];
+
+    // Align on √ brightness (downscaled for speed: the shift is scaled back up).
+    let scale = (w.max(h) / 1600).max(1);
+    let small = |l: &[f32]| -> (Vec<f32>, usize, usize) {
+        let mut v: Vec<f32> = l.iter().map(|x| x.max(0.0).sqrt()).collect();
+        let (mut sw, mut sh) = (w, h);
+        let mut s = 1;
+        while s < scale {
+            let (v2, w2, h2) = half(&v, sw, sh);
+            v = v2;
+            sw = w2;
+            sh = h2;
+            s *= 2;
+        }
+        (v, sw, sh)
+    };
+    let (ref_small, sw, sh) = small(&lumas[reference]);
+    let shifts: Vec<[i32; 2]> = (0..frames.len())
+        .map(|i| {
+            if i == reference {
+                return [0, 0];
+            }
+            let (img, _, _) = small(&lumas[i]);
+            let s = align(&ref_small, &img, sw, sh);
+            let k = (w / sw) as i32;
+            [s[0] * k, s[1] * k]
+        })
+        .collect();
+
+    // Value of frame `i` at reference pixel (x, y), if inside it.
+    let at = |i: usize, x: usize, y: usize| -> Option<[f32; 3]> {
+        let (sx, sy) = (x as i32 + shifts[i][0], y as i32 + shifts[i][1]);
+        (sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h)
+            .then(|| frames[i].pixels[sy as usize * w + sx as usize])
+    };
+
+    // Exposure of each frame relative to the reference: median of reference ÷ frame
+    // where both are well exposed.
+    let mut exposures = vec![1.0f32; frames.len()];
+    for (i, exposure) in exposures.iter_mut().enumerate() {
+        if i == reference {
+            continue;
+        }
+        let mut ratios = Vec::new();
+        for y in (0..h).step_by(3) {
+            for x in (0..w).step_by(3) {
+                let (Some(a), Some(b)) = (at(reference, x, y), at(i, x, y)) else {
+                    continue;
+                };
+                let (la, lb) = (luma(a), luma(b));
+                let ok = |l: f32, p: [f32; 3]| l > 0.02 && p.iter().all(|v| *v < 0.85);
+                if ok(la, a) && ok(lb, b) {
+                    ratios.push(lb / la);
+                }
+            }
+        }
+        if ratios.len() < 500 {
+            return Err(HdrError::Exposure(format!(
+                "only {} usable pixels in photo {}",
+                ratios.len(),
+                i + 1
+            )));
+        }
+        ratios.sort_unstable_by(f32::total_cmp);
+        *exposure = ratios[ratios.len() / 2];
+    }
+    // The darkest frame's clip point, in reference units: where output 1.0 goes.
+    let darkest = exposures.iter().copied().fold(f32::INFINITY, f32::min);
+    let ceiling = 1.0 / darkest;
+    let brightest = (0..frames.len())
+        .max_by(|a, b| exposures[*a].total_cmp(&exposures[*b]))
+        .unwrap_or(reference);
+    let darkest_i = (0..frames.len())
+        .min_by(|a, b| exposures[*a].total_cmp(&exposures[*b]))
+        .unwrap_or(reference);
+
+    let smooth = |e0: f32, e1: f32, x: f32| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let merge_px = |x: usize, y: usize| -> [f32; 3] {
+        let reference_px = at(reference, x, y).unwrap_or([0.0; 3]);
+        let ref_radiance = luma(reference_px);
+        let ref_trusted = reference_px.iter().all(|v| *v < 0.85) && ref_radiance > 0.02;
+        let mut acc = [0.0f32; 3];
+        let mut total = 0.0f32;
+        for (i, &exposure) in exposures.iter().enumerate() {
+            let Some(p) = at(i, x, y) else { continue };
+            let max = p[0].max(p[1]).max(p[2]);
+            let l = luma(p);
+            // Away from clipping and from the noise floor; more light, more weight.
+            let mut weight =
+                (1.0 - smooth(0.85, 0.97, max)) * smooth(0.001, 0.02, l) * exposure;
+            // Deghost: disagreeing with a trustworthy reference means motion.
+            if i != reference && ref_trusted && weight > 0.0 {
+                let r = l / exposure;
+                if (r.max(1e-6) / ref_radiance).log2().abs() > 0.7 {
+                    weight = 0.0;
+                }
+            }
+            if weight > 0.0 {
+                (0..3).for_each(|k| acc[k] += weight * p[k] / exposure);
+                total += weight;
+            }
+        }
+        let radiance = if total > 1e-6 {
+            acc.map(|v| v / total)
+        } else {
+            // Nothing usable: clipped everywhere (take the darkest) or black (the
+            // brightest).
+            let i = if luma(reference_px) > 0.5 {
+                darkest_i
+            } else {
+                brightest
+            };
+            at(i, x, y)
+                .or(at(reference, x, y))
+                .unwrap_or([0.0; 3])
+                .map(|v| v / exposures[i])
+        };
+        radiance.map(|v| (v / ceiling).clamp(0.0, 1.0))
+    };
+
+    let mut pixels = vec![[0.0f32; 3]; w * h];
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        pixels.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            row.iter_mut()
+                .enumerate()
+                .for_each(|(x, p)| *p = merge_px(x, y))
+        });
+    }
+    #[cfg(not(feature = "parallel"))]
+    for y in 0..h {
+        for x in 0..w {
+            pixels[y * w + x] = merge_px(x, y);
+        }
+    }
+    let r = &frames[reference];
+    let mut color = r.color.clone();
+    let baseline_ev = ceiling.log2();
+    color.baseline_exposure += baseline_ev;
+    Ok(Merged {
+        scene: SceneImage {
+            width: w,
+            height: h,
+            pixels,
+            color,
+            orientation: r.orientation,
+        },
+        baseline_ev,
+        reference,
+        shifts,
+        exposures,
+    })
+}
+
+fn dng_err(e: impl std::fmt::Display) -> HdrError {
+    HdrError::Dng(e.to_string())
+}
+
+/// Write a merge as a floating-point linear DNG, with the reference raw's camera,
+/// color matrices, white balance and metadata (capture time, exposure...).
+/// `preview` is embedded for other apps.
+pub fn write_dng(
+    reference_raw: Arc<Vec<u8>>,
+    merged: &Merged,
+    preview: Option<&image::DynamicImage>,
+) -> Result<Vec<u8>, HdrError> {
+    write_dng_with(reference_raw, merged, preview, true)
+}
+
+/// [`write_dng`], choosing 16-bit lossless (`compact`) or 32-bit float samples.
+pub fn write_dng_with(
+    reference_raw: Arc<Vec<u8>>,
+    merged: &Merged,
+    preview: Option<&image::DynamicImage>,
+    compact: bool,
+) -> Result<Vec<u8>, HdrError> {
+    use rawler::RawImageData;
+    use rawler::decoders::{RawDecodeParams, RawPhotometricInterpretation, WhiteLevel};
+    use rawler::dng::writer::DngWriter;
+    use rawler::dng::{CropMode, DNG_VERSION_V1_4, DngCompression, DngPhotometricConversion};
+    use rawler::formats::tiff::SRational;
+    use rawler::imgop::xyz::Illuminant;
+    use rawler::rawsource::RawSource;
+    use rawler::tags::{DngTag, ExifTag, TiffCommonTag};
+    let src = RawSource::new_from_shared_vec(reference_raw);
+    let decoder = rawler::get_decoder(&src).map_err(dng_err)?;
+    let params = RawDecodeParams::default();
+    let mut raw = decoder.raw_image(&src, &params, true).map_err(dng_err)?;
+    let metadata = decoder.raw_metadata(&src, &params).map_err(dng_err)?;
+    let s = &merged.scene;
+    raw.width = s.width;
+    raw.height = s.height;
+    raw.cpp = 3;
+    raw.bps = 32;
+    raw.active_area = None;
+    raw.crop_area = None;
+    raw.blackareas.clear();
+    raw.whitelevel = WhiteLevel::new([1, 1, 1]);
+    raw.blacklevel = rawler::decoders::BlackLevel::zero(1, 1, 3);
+    raw.photometric = RawPhotometricInterpretation::LinearRaw;
+    raw.data = RawImageData::Float(s.pixels.iter().flatten().copied().collect());
+    // Keep at least one color matrix (a camera rawler doesn't know has none).
+    if raw.color_matrix.is_empty() {
+        let m = s.color.xyz_to_cam;
+        raw.color_matrix
+            .insert(Illuminant::D65, m.iter().flatten().copied().collect());
+    }
+
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut out, DNG_VERSION_V1_4).map_err(dng_err)?;
+    {
+        let mut sub = dng.subframe(0);
+        sub.raw_image(
+            &raw,
+            CropMode::None,
+            if compact {
+                DngCompression::Lossless
+            } else {
+                DngCompression::Uncompressed
+            },
+            DngPhotometricConversion::Original,
+            1,
+        )
+        .map_err(dng_err)?;
+        sub.finalize().map_err(dng_err)?;
+    }
+    if let Some(p) = preview {
+        let mut sub = dng.subframe(1);
+        sub.preview(p, 0.85).map_err(dng_err)?;
+        sub.finalize().map_err(dng_err)?;
+        dng.thumbnail(p).map_err(dng_err)?;
+    }
+    dng.load_base_tags(&raw).map_err(dng_err)?;
+    dng.load_metadata(&metadata).map_err(dng_err)?;
+    if !dng.root_ifd().contains(ExifTag::Orientation) {
+        dng.root_ifd_mut()
+            .add_tag(ExifTag::Orientation, raw.orientation.to_u16());
+    }
+    let baseline = s.color.baseline_exposure;
+    dng.root_ifd_mut().add_tag(
+        DngTag::BaselineExposure,
+        SRational::new((baseline * 1000.0).round() as i32, 1000),
+    );
+    dng.root_ifd_mut()
+        .add_tag(TiffCommonTag::Software, "Safelight HDR merge");
+    dng.close().map_err(dng_err)?;
+    Ok(out.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scene with a bright window and dark corners, as camera RGB radiance.
+    fn radiance(w: usize, h: usize) -> Vec<[f32; 3]> {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                // Blocky texture (an 8 px pseudo-random pattern) over a gradient.
+                let (bx, by) = ((i % w) / 8, (i / w) / 8);
+                let n = ((bx * 7919 + by * 104_729) % 97) as f32 / 97.0;
+                let base = 0.02 + 0.2 * x * y + 0.15 * n;
+                let window = if (0.6..0.85).contains(&x) && (0.15..0.4).contains(&y) {
+                    6.0
+                } else {
+                    0.0
+                };
+                [base + window, (base + window) * 0.9, (base + window) * 0.8]
+            })
+            .collect()
+    }
+
+    fn frame(rad: &[[f32; 3]], w: usize, h: usize, exposure: f32, shift: [i32; 2]) -> SceneImage {
+        let mut img = SceneImage::from_srgb8(w, h, &vec![0u8; w * h * 3], 1);
+        for y in 0..h {
+            for x in 0..w {
+                // This frame sees the scene moved by −shift: the merge undoes it.
+                let sx = (x as i32 - shift[0]).clamp(0, w as i32 - 1) as usize;
+                let sy = (y as i32 - shift[1]).clamp(0, h as i32 - 1) as usize;
+                img.pixels[y * w + x] = rad[sy * w + sx].map(|v| (v * exposure).min(1.0));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn merges_brackets_into_unclipped_radiance() {
+        let (w, h) = (320, 240);
+        let rad = radiance(w, h);
+        let frames = vec![
+            frame(&rad, w, h, 0.125, [3, -2]),
+            frame(&rad, w, h, 0.5, [0, 0]),
+            frame(&rad, w, h, 2.0, [-4, 1]),
+        ];
+        let m = merge(&frames).unwrap();
+        assert_eq!(m.reference, 1);
+        assert_eq!(m.shifts[0], [3, -2]);
+        assert_eq!(m.shifts[2], [-4, 1]);
+        assert!((m.exposures[0] - 0.25).abs() < 0.01, "{:?}", m.exposures);
+        assert!((m.exposures[2] - 4.0).abs() < 0.05, "{:?}", m.exposures);
+        // Output is radiance × reference exposure ÷ ceiling (= 1 / 0.25), and the
+        // window, clipped in the reference, keeps its detail.
+        assert!((m.baseline_ev - 2.0).abs() < 0.05, "{}", m.baseline_ev);
+        let expect = |x: usize, y: usize| rad[y * w + x][1] * 0.5 / 4.0;
+        for (x, y) in [(230, 60), (40, 200), (160, 120), (300, 230)] {
+            let got = m.scene.pixels[y * w + x][1];
+            let e = expect(x, y);
+            assert!(
+                (got - e).abs() < 0.02 * e.max(0.01),
+                "({x}, {y}): {got} vs {e}"
+            );
+        }
+        assert!(m.scene.pixels.iter().flatten().all(|v| *v <= 1.0));
+    }
+
+    #[test]
+    fn refuses_mismatched_inputs() {
+        let a = SceneImage::from_srgb8(8, 8, &[0u8; 8 * 8 * 3], 1);
+        let b = SceneImage::from_srgb8(8, 6, &[0u8; 8 * 6 * 3], 1);
+        assert!(matches!(merge(std::slice::from_ref(&a)), Err(HdrError::Count(1))));
+        assert!(matches!(merge(&[a, b]), Err(HdrError::Size(_))));
+    }
+}

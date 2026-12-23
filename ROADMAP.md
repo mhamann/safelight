@@ -734,9 +734,45 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
 - [x] Develop: a "Region" block under the curve editor (four sliders; splits folded
       away). Lightroom `Parametric*` import (splits alone are no edit). Real catalog:
       `IMG_6543` (lights −49, splits 10/54/90) carries over.
-- The real catalog's remaining gaps are now only combined masks (3 photos) and
-  third-party camera profiles (3). Protocol v22.
-- Next: HDR merge, panorama; AI denoise; combined masks.
+- The real catalog's remaining gaps are now only People masks (3 photos, "Teeth":
+  `MaskSubType` 3, not combined masks as first noted) and third-party camera profiles
+  (3). Protocol v22.
+
+### Slice M: HDR merge ✅
+
+- [x] `pipeline::hdr::merge`: 2–9 exposures of one scene → one scene-linear image.
+      - **Align:** frames align to the middle exposure by translation, with median
+        threshold bitmaps (Ward 2003) on √ brightness, coarse to fine (±64 px), with a
+        relative exclusion band so dark frames count.
+      - **Measure:** each frame's exposure comes from the median ratio over pixels
+        both frames expose well; EXIF isn't trusted.
+      - **Merge:** values scaled to the reference, weighted away from clipping and the
+        noise floor and toward longer exposures. A frame is dropped where it disagrees
+        (> 0.7 EV) with a well-exposed reference (simple deghosting). Where nothing is
+        usable, the darkest frame is used for clipped pixels and the brightest for
+        black ones.
+      - **Normalize:** 1.0 is the darkest frame's clip point, so nothing clips, and
+        `BaselineExposure` gains log₂ of the range, so the merge opens looking like
+        the middle exposure.
+- [x] `hdr::write_dng`: a linear DNG built from the reference raw. It keeps the
+      camera, color matrices, white balance and EXIF, and adds an embedded preview
+      and thumbnail.
+      - 16-bit lossless (LJPEG). In a round trip on a real raw with synthetic
+        brackets (−2/0/+2 EV, shifted), 16-bit lossless is 3.6× smaller than 32-bit
+        float and about as accurate: 0.26% vs 0.25% error in mid-tones, 6.4% vs 6.3%
+        in deep shadows (noise-dominated). Shifts and exposures come back exactly.
+      - Safelight reads it back like any DNG (installed profile by camera model).
+- [x] `catalog::hdr`: `merge_files` writes `<reference>-HDR.dng` (then `-HDR-2`…)
+      beside the reference shot, needing no catalog. `Catalog::merge_hdr` / `add_file`
+      add it to the library (rescan of its root; unchanged files are skipped).
+- [x] `safelight hdr <photos…>`. Server `MergeHdr` (the merge runs off the database);
+      everyone gets `LibraryChanged`. Inspector: with 2–9 photos selected, "HDR from
+      N photos" reports e.g. "Made BRK_1-HDR.dng from −2.0 / +0.0 / +2.0 EV".
+      Verified in headless Chrome on a throwaway library. Protocol v23.
+- Not yet: rotation/perspective alignment (hand-held brackets with roll), real
+  bracket sets to test against (the library has none), panorama.
+- Next: panorama; AI denoise; People masks (needs a face-parsing model: license to
+  choose).
 
 
 ## Later

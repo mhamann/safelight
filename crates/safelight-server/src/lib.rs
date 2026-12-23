@@ -437,6 +437,31 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
                 unsupported: report.unsupported.into_iter().collect(),
             })
         }
+        Request::MergeHdr { ids } => {
+            let files = state.read(move |c| c.hdr_sources(&ids)).await?;
+            // The merge is seconds of CPU: off the database.
+            let result =
+                tokio::task::spawn_blocking(move || safelight_catalog::hdr::merge_files(&files))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+            let path = result.path.clone();
+            let id = state.write(move |c| c.add_file(&path)).await?;
+            state.emit(Event::LibraryChanged);
+            Ok(Response::HdrMerged {
+                id,
+                name: result
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                stops: {
+                    let mut stops: Vec<f32> = result.exposures.iter().map(|e| e.log2()).collect();
+                    stops.sort_by(f32::total_cmp);
+                    stops
+                },
+            })
+        }
         Request::DeletePreset { preset } => {
             state.write(move |c| c.delete_preset(preset)).await?;
             state.presets_changed().await

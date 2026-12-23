@@ -224,6 +224,31 @@ fn folder_items(
 #[component]
 pub fn Inspector(app: App) -> impl IntoView {
     let keyword_input = RwSignal::new(String::new());
+    // Merge to HDR: the selected raws (2–9), and how the last merge went.
+    let hdr_status = RwSignal::new(None::<String>);
+    let hdr_busy = RwSignal::new(false);
+    let merge_hdr = move |_| {
+        let ids: Vec<safelight_core::PhotoId> = app.selection.with_untracked(|s| {
+            let mut v: Vec<_> = s.iter().copied().collect();
+            v.sort_unstable();
+            v
+        });
+        hdr_busy.set(true);
+        hdr_status.set(Some(format!("Merging {} photos…", ids.len())));
+        leptos::task::spawn_local(async move {
+            let result = crate::api::request(safelight_protocol::Request::MergeHdr { ids }).await;
+            let _ = hdr_busy.try_set(false);
+            let _ = hdr_status.try_set(Some(match result {
+                Ok(safelight_protocol::Response::HdrMerged { name, stops, .. }) => {
+                    let stops: Vec<String> = stops.iter().map(|s| format!("{s:+.1}")).collect();
+                    format!("Made {name} from {} EV.", stops.join(" / "))
+                }
+                Ok(_) => "Unexpected answer from the server.".into(),
+                Err(e) => e,
+            }));
+        });
+    };
+    let hdr_count = move || app.selection.with(|s| s.len());
     let collection_input = RwSignal::new(String::new());
 
     view! {
@@ -316,6 +341,18 @@ pub fn Inspector(app: App) -> impl IntoView {
                         <a class="export-btn" href=format!("/export/{}?size=2048", s.id) download>"2048 px"</a>
                         <a class="export-btn" href=format!("/export/{}?format=tiff", s.id) download title="16-bit TIFF">"TIFF"</a>
                     </div>
+
+                    <Show when=move || (2..=9).contains(&hdr_count())>
+                        <h3>"Merge"</h3>
+                        <div class="export-row">
+                            <button class="export-btn" disabled=move || hdr_busy.get()
+                                title="Merge the selected exposures of one scene into an HDR raw (DNG) beside the middle one"
+                                on:click=merge_hdr>
+                                {move || format!("HDR from {} photos", hdr_count())}
+                            </button>
+                        </div>
+                    </Show>
+                    {move || hdr_status.get().map(|t| view! { <p class="dev-hint">{t}</p> })}
 
                     <h3>"Files"</h3>
                     <ul class="files">

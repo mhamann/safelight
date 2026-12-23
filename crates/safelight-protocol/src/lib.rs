@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -155,6 +155,12 @@ pub enum Request {
     ImportPresets {
         files: Vec<(String, String)>,
     },
+    /// Merge bracketed raws into a new HDR photo (beside the middle exposure).
+    /// Answered with `HdrMerged` (takes a few seconds); everyone gets
+    /// `LibraryChanged`.
+    MergeHdr {
+        ids: Vec<PhotoId>,
+    },
 }
 
 // Messages are decoded, handled and dropped one at a time; boxing the big variant
@@ -195,6 +201,13 @@ pub enum Response {
         /// Lightroom adjustments the presets use that Safelight doesn't have, with how
         /// many presets use each.
         unsupported: Vec<(String, u64)>,
+    },
+    /// Answer to `MergeHdr`: the new photo, and the inputs' exposures relative to the
+    /// middle one (EV, darkest first).
+    HdrMerged {
+        id: PhotoId,
+        name: String,
+        stops: Vec<f32>,
     },
     /// Answer to `Auto`.
     AutoSettings {

@@ -60,6 +60,10 @@ Lens corrections use Adobe's installed lens profiles. Pick Profile → Adobe Sta
 shadows open up without flattening their detail. Edits made before this keep the
 older global curves until you click "Update to v2".
 
+Select 2–9 bracketed raws and click "HDR from N photos" (or run `safelight hdr <photos>`)
+to merge them into an HDR DNG beside the middle exposure; it's added to the library
+and edits like any raw (pull Highlights to bring back the bright areas).
+
 Subject masks need a detection model, downloaded once with `safelight models fetch`
 (U²-Netp, 4.6 MB; `safelight models fetch isnet` gets ISNet, 179 MB, for cleaner edges).
 Models live in `models/` next to the default catalog, or in `SAFELIGHT_MODELS`. Sky masks
