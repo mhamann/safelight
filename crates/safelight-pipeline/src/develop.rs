@@ -698,6 +698,8 @@ pub struct RenderPlan {
     /// `cam_to_working`.
     pub profile: Option<ProfilePlan>,
     pub prophoto_to_working: Mat3,
+    /// The crop, applied after rendering; the histogram counts only what it keeps.
+    pub crop: Crop,
 }
 
 /// Shadows at +100 brighten the darkest neighborhoods by this many EV.
@@ -837,6 +839,7 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         luma: color::REC2020_TO_XYZ[1],
         profile,
         prophoto_to_working,
+        crop: s.crop,
         // Masks can dehaze where the photo as a whole isn't.
         dehaze: (s.dehaze != 0.0 || s.masks.iter().any(|m| m.adjust.dehaze != 0.0)).then(|| {
             (

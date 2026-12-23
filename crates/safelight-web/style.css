@@ -356,6 +356,7 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 }
 .zoom-view:active { cursor: grabbing; }
 .zoom-view canvas.hidden { display: none; }
+.zoom-clip { position: absolute; overflow: hidden; }
 .zoom-view img, .zoom-view canvas { position: absolute; max-width: none; user-select: none; -webkit-user-drag: none; }
 .zoom-badge {
   position: absolute; top: 24px; right: 24px; z-index: 2; background: #000b; color: var(--text);
@@ -395,7 +396,9 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .photo-window { position: absolute; overflow: hidden; }
 .photo-frame { position: absolute; transform-origin: 50% 50%; }
 .photo-frame img, .photo-frame canvas { width: 100%; height: 100%; display: block; }
-.crop-layer { position: absolute; inset: 0; touch-action: none; }
+.crop-layer { position: absolute; inset: 0; touch-action: none; cursor: crosshair; }
+.straighten-line { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.straighten-line line { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 6 4; }
 .crop-box {
   position: absolute; cursor: move; outline: 1px solid #fffc;
   box-shadow: 0 0 0 100vmax #000a;

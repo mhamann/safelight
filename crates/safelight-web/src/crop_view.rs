@@ -49,6 +49,12 @@ impl Framing {
         )
     }
 
+    /// A box point → its position in the crop's frame, in fractions of the photo.
+    pub fn frame_at(&self, photo: (f64, f64), x: f64, y: f64) -> (f64, f64) {
+        let (w, h) = photo;
+        ((x - self.ox) / self.k / w, (y - self.oy) / self.k / h)
+    }
+
     /// A box point → the photo position under it, in fractions of the photo (may be
     /// outside 0–1).
     pub fn photo_at(&self, photo: (f64, f64), crop: &Crop, x: f64, y: f64) -> (f64, f64) {
@@ -156,6 +162,29 @@ pub fn drag(
     c.inside(w, h).then_some(c)
 }
 
+/// The straighten angle that makes a line drawn at `line` degrees on the shown
+/// (already turned by `current`) photo level, or plumb if it's nearer vertical;
+/// within ±[`safelight_pipeline::geometry::MAX_ANGLE`].
+pub fn level_angle(current: f32, line: f64) -> f32 {
+    // Lines have no direction: fold into (−90, 90], then the nearer of level/plumb.
+    let mut a = line % 180.0;
+    if a <= -90.0 {
+        a += 180.0;
+    } else if a > 90.0 {
+        a -= 180.0;
+    }
+    if a > 45.0 {
+        a -= 90.0;
+    } else if a < -45.0 {
+        a += 90.0;
+    }
+    let max = safelight_pipeline::geometry::MAX_ANGLE;
+    (current - a as f32).clamp(-max, max)
+}
+
+/// Shortest line that counts as drawn (CSS px).
+const MIN_LINE: f64 = 12.0;
+
 const HANDLES: [&str; 8] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
 
 /// The crop box over the whole photo: drag inside to move it, handles to resize.
@@ -168,21 +197,40 @@ pub fn CropOverlay(
     aspect: Signal<Option<f64>>,
     on_change: Callback<Crop>,
     on_commit: Callback<Crop>,
+    /// A straighten line was drawn, at this angle (degrees clockwise from level).
+    on_level: Callback<f64>,
 ) -> impl IntoView {
     // (handle, pointer start, crop at start)
     let drag_state = StoredValue::new(None::<(String, (f64, f64), Crop)>);
+    // A straighten line being drawn: from, to (layer px).
+    let line = RwSignal::new(None::<((f64, f64), (f64, f64))>);
     let root = NodeRef::<leptos::html::Div>::new();
+    let layer_point = move |ev: &web_sys::PointerEvent| {
+        let r = root.get_untracked()?.get_bounding_client_rect();
+        Some((
+            ev.client_x() as f64 - r.left(),
+            ev.client_y() as f64 - r.top(),
+        ))
+    };
     let on_down = move |ev: web_sys::PointerEvent| {
         let handle = ev
             .target()
             .and_then(|t| wasm_bindgen::JsCast::dyn_into::<web_sys::Element>(t).ok())
             .and_then(|el| el.get_attribute("data-handle"));
-        let Some(handle) = handle else { return };
-        ev.prevent_default();
-        ev.stop_propagation();
         if let Some(el) = root.get_untracked() {
             let _ = el.set_pointer_capture(ev.pointer_id());
         }
+        // Off the crop box (or with Alt): draw a line to straighten along.
+        let Some(handle) = handle.filter(|_| !ev.alt_key()) else {
+            ev.prevent_default();
+            ev.stop_propagation();
+            if let Some(p) = layer_point(&ev) {
+                line.set(Some((p, p)));
+            }
+            return;
+        };
+        ev.prevent_default();
+        ev.stop_propagation();
         drag_state.set_value(Some((
             handle,
             (ev.client_x() as f64, ev.client_y() as f64),
@@ -198,6 +246,17 @@ pub fn CropOverlay(
         drag(&start, &handle, dx, dy, aspect.get_untracked(), (w, h))
     };
     let on_move = move |ev: web_sys::PointerEvent| {
+        if line.with_untracked(Option::is_some) {
+            ev.stop_propagation();
+            if let Some(p) = layer_point(&ev) {
+                line.update(|l| {
+                    if let Some((_, to)) = l {
+                        *to = p;
+                    }
+                });
+            }
+            return;
+        }
         if drag_state.with_value(Option::is_some) {
             ev.stop_propagation();
             if let Some(c) = current(&ev) {
@@ -206,6 +265,16 @@ pub fn CropOverlay(
         }
     };
     let on_up = move |ev: web_sys::PointerEvent| {
+        if let Some((from, _)) = line.get_untracked() {
+            ev.stop_propagation();
+            line.set(None);
+            let to = layer_point(&ev).unwrap_or(from);
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            if dx.hypot(dy) >= MIN_LINE {
+                on_level.run(dy.atan2(dx).to_degrees());
+            }
+            return;
+        }
         if drag_state.with_value(Option::is_none) {
             return;
         }
@@ -222,6 +291,11 @@ pub fn CropOverlay(
         <div class="crop-layer" node_ref=root
             on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
             on:click=|ev| ev.stop_propagation()>
+            {move || line.get().map(|((x1, y1), (x2, y2))| view! {
+                <svg class="straighten-line">
+                    <line x1=x1 y1=y1 x2=x2 y2=y2 />
+                </svg>
+            })}
             <div class="crop-box" style=style data-handle="move">
                 <div class="crop-thirds" data-handle="move"></div>
                 {HANDLES.iter().map(|h| view! {
@@ -275,5 +349,21 @@ mod tests {
         // Free edge drag changes one side only.
         let e = drag(&Crop::FULL, "w", 0.2, 0.0, None, photo).unwrap();
         assert_eq!((e.left, e.right, e.top), (0.2, 1.0, 0.0));
+    }
+
+    #[test]
+    fn a_drawn_line_becomes_level_or_plumb() {
+        // A horizon drawn 3° clockwise on an unturned photo: turn back 3°.
+        assert!((level_angle(0.0, 3.0) + 3.0).abs() < 1e-5);
+        // Drawn right to left, same line.
+        assert!((level_angle(0.0, 183.0) + 3.0).abs() < 1e-5);
+        assert!((level_angle(0.0, -177.0) + 3.0).abs() < 1e-5);
+        // A wall leaning 2° right at the top (turned clockwise), drawn either way:
+        // turn 2° back.
+        assert!((level_angle(0.0, -88.0) + 2.0).abs() < 1e-5);
+        assert!((level_angle(0.0, 92.0) + 2.0).abs() < 1e-5);
+        // On an already-turned photo it adds up, within the limit.
+        assert!((level_angle(5.0, 1.5) - 3.5).abs() < 1e-5);
+        assert_eq!(level_angle(44.0, -10.0), 45.0);
     }
 }

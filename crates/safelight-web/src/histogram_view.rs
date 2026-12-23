@@ -12,8 +12,12 @@ const CLIP_WARNING: f32 = 0.0005;
 /// Long edge to sample server-rendered images at.
 const SAMPLE_EDGE: u32 = 1280;
 
-/// Histogram of a loaded (same-origin) image, via a scratch 2D canvas.
-pub fn from_image(img: &web_sys::HtmlImageElement) -> Option<Histogram> {
+/// Histogram of a loaded (same-origin) image of the whole photo, via a scratch 2D
+/// canvas, counting what `crop` keeps.
+pub fn from_image(
+    img: &web_sys::HtmlImageElement,
+    crop: &safelight_pipeline::Crop,
+) -> Option<Histogram> {
     let (w, h) = (img.natural_width(), img.natural_height());
     if w == 0 || h == 0 {
         return None;
@@ -38,12 +42,14 @@ pub fn from_image(img: &web_sys::HtmlImageElement) -> Option<Histogram> {
         .get_image_data(0.0, 0.0, cw as f64, ch as f64)
         .ok()?
         .data();
-    Some(Histogram::from_pixels(
+    let (w, h) = (cw as f32, ch as f32);
+    Some(Histogram::from_pixels_where(
         &data,
         cw as usize,
         ch as usize,
         4,
         1,
+        |x, y| crop.keeps(x as f32 + 0.5, y as f32 + 0.5, w, h),
     ))
 }
 

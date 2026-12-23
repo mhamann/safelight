@@ -29,10 +29,26 @@ impl Histogram {
         channels: usize,
         stride: usize,
     ) -> Self {
+        Self::from_pixels_where(pixels, width, height, channels, stride, |_, _| true)
+    }
+
+    /// [`Histogram::from_pixels`] counting only pixels `keep(x, y)` says to (e.g. those
+    /// a crop keeps: [`crate::Crop::keeps`]).
+    pub fn from_pixels_where(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        channels: usize,
+        stride: usize,
+        keep: impl Fn(usize, usize) -> bool,
+    ) -> Self {
         let mut h = Self::default();
         let stride = stride.max(1);
         for y in (0..height).step_by(stride) {
             for x in (0..width).step_by(stride) {
+                if !keep(x, y) {
+                    continue;
+                }
                 let i = (y * width + x) * channels;
                 if let Some(p) = pixels.get(i..i + 3) {
                     h.red[p[0] as usize] += 1;

@@ -53,6 +53,10 @@ struct Plan {
     // with the display's width / height in w.
     frame0: vec4f,
     frame1: vec4f,
+    // The crop (`Crop`): edges in the rotated frame (fractions), then sin and cos of
+    // the straighten angle and z: 1 = cropped. Only the histogram uses it.
+    crop: vec4f,
+    crop_rot: vec4f,
     // x: how many masks.
     mask_count: vec4f,
     // Per mask, 4 vec4s: [kind (0 linear, 1 radial), invert, feather, angle°],
@@ -423,6 +427,23 @@ struct MaskSum {
     c: vec4f, // dehaze, color cast (2)
 }
 
+// Whether a pixel is inside the crop (`Framing::photo_at` in reverse: the display
+// position rotated about the photo's center into the crop's frame).
+fn in_crop(pixel: vec2u) -> bool {
+    if (plan.crop_rot.z < 0.5) {
+        return true;
+    }
+    let q = vec3f(vec2f(pixel) + 0.5, 1.0);
+    let p = vec2f(dot(plan.frame0.xyz, q), dot(plan.frame1.xyz, q));
+    let size = vec2f(plan.frame0.w, plan.frame1.w);
+    let c = size * 0.5;
+    let d = p - c;
+    let s = plan.crop_rot.x;
+    let co = plan.crop_rot.y;
+    let f = (c + vec2f(co * d.x - s * d.y, s * d.x + co * d.y)) / size;
+    return all(f >= plan.crop.xy) && all(f <= plan.crop.zw);
+}
+
 fn mask_sum(pixel: vec2u) -> MaskSum {
     let q = vec3f(vec2f(pixel) + 0.5, 1.0);
     let p = vec2f(dot(plan.frame0.xyz, q), dot(plan.frame1.xyz, q));
@@ -571,7 +592,7 @@ fn cs_histogram(
     workgroupBarrier();
     let size = textureDimensions(scene);
     let p = gid.xy * HISTOGRAM_STRIDE;
-    if (p.x < size.x && p.y < size.y) {
+    if (p.x < size.x && p.y < size.y && in_crop(p)) {
         let rgb = develop(textureLoad(scene, p, 0).rgb, p);
         let b = vec3u(min(rgb * 255.0 + 0.5, vec3f(255.0)));
         atomicAdd(&local_bins[b.r], 1u);

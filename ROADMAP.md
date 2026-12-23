@@ -319,8 +319,9 @@ color grading. These are candidates for Stage 6.
 - [x] Headless Chrome: handle drag, move, 4° straighten (no blank corners), framing
       aspect = crop aspect (0.379), click-to-zoom on the cropped view, filmstrip
       thumbnail re-rendered cropped (341×512 → 194×512).
-- Not yet: the 100% zoom view shows the uncropped, unrotated photo; the histogram
-      covers the whole photo, not just the crop; no straighten-by-drawing-a-line tool.
+- ~~Not yet: the 100% zoom view shows the uncropped, unrotated photo; the histogram
+      covers the whole photo, not just the crop; no straighten-by-drawing-a-line
+      tool.~~ All three done in Stage 6 Slice V.
 
 ### Slice B: auto tone & auto white balance ✅
 
@@ -1065,6 +1066,36 @@ and Safelight dropped it.
 - Protocol v29.
 - Not yet: the Amount slider of creative looks, 3D RGB tables (Artistic, Vintage),
   Adaptive profiles, calibrating Exposure/Shadows against Lightroom.
+
+### Slice V: crop-aware zoom, histogram and a straighten ruler ✅
+
+The Stage 5 crop leftovers.
+
+- [x] **100% zoom follows the crop.** The zoom center is in the crop's rotated
+      frame and stays inside the crop (a crop smaller than the view is centered).
+      - The tile fetched is the upright photo region covering the turned viewport.
+        It's shown rotated by the straighten angle (CSS, about the photo's center)
+        inside a box clipped to the crop. The GPU tile and the server-JPEG fallback
+        share the placement.
+      - Clicking the fitted view zooms on the clicked point in the frame; Z zooms
+        into the crop's middle.
+      - Verified in headless Chrome: no blank corners at −4°; panning stops flush
+        at the crop's edge.
+      - At an angle the 1:1 pixels are resampled by the browser's rotation.
+- [x] **The histogram counts only what the crop keeps.** `Crop::keeps` tests a
+      pixel; `RenderPlan.crop` reaches the GPU (2 uniform vec4s, 82 in all) and the
+      compute pass skips pixels outside.
+      - Develop renders stay uncropped (the crop is placement), so the plan's crop
+        is only for the histogram.
+      - The server-image fallback samples the same way.
+      - A new crop redraws on the GPU (cheap) to refresh it.
+      - Golden: a cropped and straightened case. The GPU histogram equals the CPU
+        one restricted by `keeps`.
+- [x] **Straighten ruler:** in the crop tool, drag outside the crop box (or anywhere
+      with Alt) to draw a line. On release the photo turns so the line is level, or
+      plumb if it's nearer vertical. Lines have no direction, and the angle adds to
+      the current one, within ±45°.
+      - Verified in headless Chrome: a line drawn 4° off level sets −4.0°.
 
 ## Later
 

@@ -267,7 +267,13 @@ pub fn DevelopView(app: App) -> impl IntoView {
             if !gpu_ready_for(id) || renderer.borrow().photo() != Some(id) {
                 return;
             }
-            let drawn = renderer.borrow().draw(&current_settings());
+            // The render is of the whole photo; the histogram counts what the crop
+            // keeps (the plan's crop is only for that).
+            let mut s = current_settings();
+            s.crop = crop_draft
+                .get_untracked()
+                .unwrap_or_else(|| settings.with_untracked(|s| s.crop));
+            let drawn = renderer.borrow().draw(&s);
             match drawn {
                 Ok(()) => request_gpu_histogram(renderer, histogram, histogram_again.get_value()),
                 Err(e) => {
@@ -434,14 +440,28 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let s = current_settings();
         // Server renders feed the histogram only while the GPU isn't showing the photo.
         let on_load: OnLoad = Rc::new(move |img: &web_sys::HtmlImageElement| {
+            let crop = crop_draft
+                .get_untracked()
+                .unwrap_or_else(|| settings.with_untracked(|s| s.crop));
             if !gpu_ready_for(id)
-                && let Some(h) = crate::histogram_view::from_image(img)
+                && let Some(h) = crate::histogram_view::from_image(img, &crop)
             {
                 histogram.set(Some(h));
             }
         });
         loader.with_value(|l| l.request(render_url(id, width, Some(&s)), shown, on_load));
     };
+
+    // A new crop changes what the histogram counts (GPU: redraw, it's cheap).
+    Effect::new(move |_| {
+        let _ = crop_draft.get();
+        let _ = settings.with(|s| s.crop);
+        if let Some(id) = photo.get_untracked()
+            && gpu_ready_for(id)
+        {
+            draw_gpu();
+        }
+    });
 
     // Re-render on every change (GPU: next frame; server: small now, full size once
     // things settle).
@@ -649,13 +669,16 @@ pub fn DevelopView(app: App) -> impl IntoView {
             return;
         };
         let r = el.get_bounding_client_rect();
-        let (u, v) = framing.get_untracked().photo_at(
+        // Zoom centers on the clicked point, in the crop's frame.
+        let (u, v) = framing.get_untracked().frame_at(
             photo_size.get_untracked(),
-            &shown_crop.get_untracked(),
             ev.client_x() as f64 - r.left(),
             ev.client_y() as f64 - r.top(),
         );
-        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+        let c = shown_crop.get_untracked();
+        if (c.left as f64..=c.right as f64).contains(&u)
+            && (c.top as f64..=c.bottom as f64).contains(&v)
+        {
             zoom.set(Some((u, v)));
         }
     };
@@ -786,7 +809,13 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     }
                 }
                 DevelopCommand::ToggleZoom => {
-                    zoom.update(|z| *z = if z.is_some() { None } else { Some((0.5, 0.5)) })
+                    // Into the middle of the crop.
+                    let c = settings.with_untracked(|s| s.crop);
+                    let middle = (
+                        ((c.left + c.right) / 2.0) as f64,
+                        ((c.top + c.bottom) / 2.0) as f64,
+                    );
+                    zoom.update(|z| *z = if z.is_some() { None } else { Some(middle) })
                 }
             }
         }
@@ -931,11 +960,14 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         on_commit=Callback::new(move |c| {
                             crop_draft.set(None);
                             set_crop("Crop", c);
+                        })
+                        on_level=Callback::new(move |line: f64| {
+                            straighten(crop_view::level_angle(shown_crop.get_untracked().angle, line));
                         }) />
                 </Show>
                 <Show when=move || zoom.with(Option::is_some)>
                     <ZoomView info=info zoom=zoom render_settings=render_settings
-                        main=canvas gpu_ready=Signal::derive(on_gpu) />
+                        crop=shown_crop main=canvas gpu_ready=Signal::derive(on_gpu) />
                 </Show>
                 <Show when=move || app.before.get()>
                     <div class="before-badge">"Before"</div>

@@ -163,12 +163,15 @@ fn check(gpu: &Gpu, name: &str, scene: &SceneImage, cases: &[(&str, DevelopSetti
             .expect("GPU finished");
         let gpu_hist = slot.lock().unwrap().take().flatten().expect("histogram");
         // The histogram is of the developed image (before the detail pass).
-        let cpu_hist = Histogram::from_pixels(
+        // Only what the crop keeps.
+        let (w, h) = (info.width as f32, info.height as f32);
+        let cpu_hist = Histogram::from_pixels_where(
             developed.as_raw(),
             info.width as usize,
             info.height as usize,
             3,
             safelight_gpu::HISTOGRAM_STRIDE as usize,
+            |x, y| settings.crop.keeps(x as f32 + 0.5, y as f32 + 0.5, w, h),
         );
         assert_eq!(gpu_hist.total(), cpu_hist.total(), "{name} / {case}");
         let distance = gpu_hist.distance(&cpu_hist);
@@ -271,6 +274,20 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
             "camera profile",
             DevelopSettings {
                 profile: safelight_pipeline::ProfileChoice::Camera,
+                ..d()
+            },
+        ),
+        (
+            "cropped and straightened",
+            DevelopSettings {
+                crop: safelight_pipeline::Crop {
+                    left: 0.2,
+                    top: 0.15,
+                    right: 0.7,
+                    bottom: 0.8,
+                    angle: 7.5,
+                },
+                exposure: 0.4,
                 ..d()
             },
         ),

@@ -28,7 +28,7 @@ use safelight_pipeline::masks::MaskFrame;
 pub const SHADER: &str = include_str!("develop.wgsl");
 pub const DETAIL_SHADER: &str = include_str!("detail.wgsl");
 pub const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UNIFORM_LEN: usize = 80 * 16;
+const UNIFORM_LEN: usize = 82 * 16;
 /// Largest profile table the GPU path takes (Adobe's: 90 × 30 and 36 × 8 × 16).
 const TABLE_W: u32 = 128;
 const TABLE_H: u32 = 512;
@@ -38,7 +38,7 @@ pub const HISTOGRAM_STRIDE: u32 = 2;
 const HISTOGRAM_BYTES: u64 = 768 * 4;
 const WORKGROUP: u32 = 16;
 
-/// The uniform block for a plan, laid out as `struct Plan` in the shader (80 × vec4f).
+/// The uniform block for a plan, laid out as `struct Plan` in the shader (82 × vec4f).
 /// `map` places the source's pixels in its tone guide.
 pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Vec<u8> {
     let mut v: Vec<f32> = Vec::with_capacity(UNIFORM_LEN / 4);
@@ -122,6 +122,11 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
     v.push(frame.size[0]);
     v.extend_from_slice(&frame.m[1]);
     v.push(frame.size[1]);
+    // The crop (for the histogram): edges in the rotated frame, and the rotation.
+    let c = &plan.crop;
+    v.extend_from_slice(&[c.left, c.top, c.right, c.bottom]);
+    let (sin, cos) = c.angle.to_radians().sin_cos();
+    v.extend_from_slice(&[sin, cos, if c.is_identity() { 0.0 } else { 1.0 }, 0.0]);
     let masks = plan.masks.as_ref().map_or(&[][..], |m| &m.masks[..]);
     let alpha_size = frame_alpha_size(frame);
     let tone = plan.masks.as_ref().is_some_and(|m| m.tone);

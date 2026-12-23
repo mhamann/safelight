@@ -71,6 +71,20 @@ impl Crop {
         (cx + c * dx + s * dy, cy - s * dx + c * dy)
     }
 
+    /// Whether the crop keeps the photo point `(x, y)` (pixels of a `w × h` render of
+    /// the whole displayed photo): the point rotated into the crop's frame lies inside
+    /// its edges.
+    pub fn keeps(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.is_identity() {
+            return true;
+        }
+        let (s, c) = self.angle.to_radians().sin_cos();
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let (dx, dy) = (x - cx, y - cy);
+        let (fx, fy) = ((cx + c * dx - s * dy) / w, (cy + s * dx + c * dy) / h);
+        (self.left..=self.right).contains(&fx) && (self.top..=self.bottom).contains(&fy)
+    }
+
     /// Whether every corner of the crop lies on the photo (no blank corners).
     pub fn inside(&self, w: f32, h: f32) -> bool {
         let eps = 1e-3;
