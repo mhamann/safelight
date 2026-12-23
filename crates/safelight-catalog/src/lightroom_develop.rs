@@ -684,20 +684,40 @@ fn map_component(m: &Lua, frame: LrFrame) -> Option<safelight_pipeline::masks::M
         "Mask/Image" => match (num(m, "MaskSubType"), num(m, "MaskSubCategoryID")) {
             (Some(1.0), _) => MaskShape::detected(Target::Subject),
             (Some(2.0), _) | (Some(0.0), Some(50006.0)) => MaskShape::detected(Target::Sky),
-            (Some(3.0), category) => MaskShape::detected(match category {
-                None | Some(13.0) => Target::Person,
-                Some(2.0) => Target::FaceSkin,
-                Some(3.0) => Target::Iris,
-                Some(4.0) => Target::BodySkin,
-                Some(5.0) => Target::Hair,
-                Some(6.0) => Target::Lips,
-                Some(8.0) => Target::Sclera,
-                Some(9.0) => Target::Eyebrows,
-                Some(11.0) => Target::Clothes,
-                Some(12.0) => Target::Teeth,
-                // Facial hair (7) and anything newer.
-                _ => return None,
-            }),
+            (Some(3.0), category) => {
+                let target = match category {
+                    None | Some(13.0) => Target::Person,
+                    Some(2.0) => Target::FaceSkin,
+                    Some(3.0) => Target::Iris,
+                    Some(4.0) => Target::BodySkin,
+                    Some(5.0) => Target::Hair,
+                    Some(6.0) => Target::Lips,
+                    Some(8.0) => Target::Sclera,
+                    Some(9.0) => Target::Eyebrows,
+                    Some(11.0) => Target::Clothes,
+                    Some(12.0) => Target::Teeth,
+                    // Facial hair (7) and anything newer.
+                    _ => return None,
+                };
+                // Lightroom's People masks are one person's: the one at the reference
+                // point ("x y", stored fractions).
+                let person = match m.get("ReferencePoint") {
+                    Some(Lua::Str(p)) => {
+                        let mut it = p.split_whitespace().map(|v| v.parse::<f32>().ok());
+                        match (it.next().flatten(), it.next().flatten()) {
+                            (Some(x), Some(y)) => Some(shown(x, y)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                MaskShape::Detected {
+                    target,
+                    strokes: Vec::new(),
+                    person,
+                    detection: Default::default(),
+                }
+            }
             _ => return None,
         },
         "Mask/Gradient" => MaskShape::Linear {
@@ -1054,7 +1074,7 @@ Whites2012 = 6 }
                   What = "Correction" },
                 { CorrectionActive = true, CorrectionAmount = 1,
                   CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 12,
-                    What = "Mask/Image" } },
+                    ReferencePoint = "0.651639 0.526908", What = "Mask/Image" } },
                   LocalExposure2012 = 0.05, What = "Correction" },
                 { CorrectionActive = true, CorrectionAmount = 1,
                   CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 7,
@@ -1071,8 +1091,9 @@ Whites2012 = 6 }
             masks[2].shape,
             MaskShape::Detected {
                 target: Target::Teeth,
+                person: Some([x, y]),
                 ..
-            }
+            } if (x - 0.651639).abs() < 1e-6 && (y - 0.526908).abs() < 1e-6
         ));
         assert!(matches!(
             masks[0].shape,

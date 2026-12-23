@@ -62,7 +62,14 @@ fn mask_name(m: &Mask, i: usize) -> String {
         MaskShape::Brush { .. } => "Brush",
         MaskShape::Detected { target, .. } => target.label(),
     };
-    format!("{} {}", kind, i + 1)
+    match m.shape {
+        MaskShape::Detected {
+            target,
+            person: Some(_),
+            ..
+        } if target.is_people() => format!("{} {} (one person)", kind, i + 1),
+        _ => format!("{} {}", kind, i + 1),
+    }
 }
 
 /// What a handle drag changes.
@@ -447,11 +454,10 @@ pub fn MasksPanel(
     let detection_note = move || {
         detections.track();
         let (_, m) = selected_mask()?;
-        let MaskShape::Detected { target, .. } = m.shape else {
-            return None;
-        };
+        let what = m.shape.detect()?;
+        let target = what.target;
         let lens = settings.with(|s| s.lens_correction);
-        Some(match crate::detect::status(photo.get()?, target, lens) {
+        Some(match crate::detect::status(photo.get()?, what, lens) {
             crate::detect::Status::Loading => match target {
                 Target::Subject => "Finding the subject…".to_owned(),
                 Target::Sky => "Finding the sky…".to_owned(),
@@ -466,7 +472,12 @@ pub fn MasksPanel(
                 } else {
                     covered * 500 < a.data.len()
                 };
-                if none {
+                if none && what.person.is_some() {
+                    format!(
+                        "No {} found on this person. Paint to add to the mask.",
+                        target.label().to_lowercase()
+                    )
+                } else if none {
                     format!("No {} found. Paint to add to the mask.", target.name())
                 } else {
                     "Paint to add to the mask; Alt (or Erase) to subtract.".to_owned()
@@ -488,6 +499,79 @@ pub fn MasksPanel(
                 f(m);
             }
         });
+    };
+    // People masks: everyone, or one person (picked by face).
+    let people_mask = move || {
+        selected_mask()
+            .and_then(|(_, m)| m.shape.detect())
+            .filter(|d| d.target.is_people())
+    };
+    let set_person = move |person: Option<[f32; 2]>| {
+        let label = if person.is_some() {
+            "Select one person"
+        } else {
+            "Select everyone"
+        };
+        update(label, &move |m| {
+            if let MaskShape::Detected { person: p, .. } = &mut m.shape {
+                *p = person;
+            }
+        });
+    };
+    let person_picker = move || {
+        detections.track();
+        let what = people_mask()?;
+        let lens = settings.with(|s| s.lens_correction);
+        let id = photo.get()?;
+        let (faces, aspect) = match crate::detect::faces(id, lens) {
+            crate::detect::Faces::Ready(f, a) => (f, a),
+            crate::detect::Faces::Loading => {
+                return Some(view! { <p class="dev-hint">"Finding faces…"</p> }.into_any());
+            }
+            crate::detect::Faces::Failed(e) => {
+                return Some(view! { <p class="dev-hint">{e}</p> }.into_any());
+            }
+        };
+        if faces.is_empty() {
+            return None;
+        }
+        // The chosen face: the one nearest the mask's point (it's on that person).
+        let chosen = what.person.and_then(|[px, py]| {
+            (0..faces.len()).min_by(|&a, &b| {
+                let d = |f: &[f32; 4]| {
+                    let (cx, cy) = (f[0] + f[2] / 2.0, f[1] + f[3] / 2.0);
+                    ((cx - px) * aspect).powi(2) + (cy - py).powi(2)
+                };
+                d(&faces[a]).total_cmp(&d(&faces[b]))
+            })
+        });
+        // The photo uncropped, unedited, as the chips' backdrop.
+        let backdrop = safelight_protocol::render_url(id, 640, Some(&DevelopSettings::default()));
+        let chips = faces
+            .iter()
+            .enumerate()
+            .map(|(k, f)| {
+                let center = [f[0] + f[2] / 2.0, f[1] + f[3] / 2.0];
+                let style = face_style(&backdrop, f, aspect);
+                view! {
+                    <button class="face-chip" class:on=move || chosen == Some(k)
+                        title=format!("Person {} only", k + 1)
+                        style=style
+                        on:click=move |_| set_person(Some(center))></button>
+                }
+            })
+            .collect_view();
+        Some(
+            view! {
+                <div class="person-pick">
+                    <button class="face-chip everyone" class:on=move || chosen.is_none()
+                        title="Everyone in the photo"
+                        on:click=move |_| set_person(None)>"All"</button>
+                    {chips}
+                </div>
+            }
+            .into_any(),
+        )
     };
     let slider = move |label: &'static str,
                        min: f32,
@@ -592,6 +676,7 @@ pub fn MasksPanel(
                 }).collect_view()}
             </ul>
             <Show when=move || selected_mask().is_some()>
+                {person_picker}
                 {slider("Exposure", -4.0, 4.0, 0.05, |m| m.adjust.exposure, |m, v| m.adjust.exposure = v)}
                 {slider("Contrast", -100.0, 100.0, 1.0, |m| m.adjust.contrast, |m, v| m.adjust.contrast = v)}
                 {slider("Highlights", -100.0, 100.0, 1.0, |m| m.adjust.highlights, |m, v| m.adjust.highlights = v)}
@@ -669,4 +754,30 @@ pub fn MasksPanel(
             </Show>
         </details>
     }
+}
+
+/// CSS for a face chip: `backdrop` (the whole displayed photo) scaled and placed so a
+/// square around the face fills the chip. `face` is in fractions of the photo,
+/// `aspect` its width / height.
+fn face_style(backdrop: &str, face: &[f32; 4], aspect: f32) -> String {
+    // In photo-height units, so the square is square.
+    let (cx, cy) = ((face[0] + face[2] / 2.0) * aspect, face[1] + face[3] / 2.0);
+    let side = 1.5 * (face[2] * aspect).max(face[3]);
+    let (bw, bh) = (side / aspect, side);
+    let (bx, by) = ((cx - side / 2.0) / aspect, cy - side / 2.0);
+    // background-position percentages line up p% of the image with p% of the chip.
+    let pos = |start: f32, size: f32| {
+        if (1.0 - size).abs() < 1e-4 {
+            0.0
+        } else {
+            start / (1.0 - size) * 100.0
+        }
+    };
+    format!(
+        "background-image:url('{backdrop}');background-size:{:.2}% {:.2}%;background-position:{:.2}% {:.2}%",
+        100.0 / bw,
+        100.0 / bh,
+        pos(bx, bw),
+        pos(by, bh)
+    )
 }

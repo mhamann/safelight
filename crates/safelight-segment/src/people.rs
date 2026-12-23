@@ -2,6 +2,9 @@
 //! (skin, brows, eyes, lips, teeth; SegFormer-B0 at 512 px, weights CC BY-SA 4.0),
 //! hair, body skin and clothes by MediaPipe's selfie multiclass model (Apache-2.0),
 //! eyes split into sclera and iris by brightness. All permissively licensed.
+//!
+//! Each pixel also gets an owner (see [`Owners`]): the person it belongs to, so a
+//! mask can select one person's parts in a group.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -255,12 +258,24 @@ const MP_HAIR: usize = 1;
 const MP_BODY_SKIN: usize = 2;
 const MP_CLOTHES: usize = 4;
 
-/// People's parts in a `w × h` sRGB image (display orientation): one alpha map per
-/// [`Part`], the image's size, plus the faces found.
-pub fn people(rgb: &[u8], w: usize, h: usize) -> Result<(Parts, Vec<Face>), SegmentError> {
+/// What [`people`] finds.
+pub struct People {
+    /// One alpha map per [`Part`], at the image's size, covering everyone.
+    pub parts: Parts,
+    /// Faces, left to right.
+    pub faces: Vec<Face>,
+    /// Whose each pixel is.
+    pub owners: Owners,
+}
+
+/// People's parts in a `w × h` sRGB image (display orientation).
+pub fn people(rgb: &[u8], w: usize, h: usize) -> Result<People, SegmentError> {
     let m = shared()?;
     let img = to_float(rgb);
-    let faces = faces(&m, &img, w, h)?;
+    let mut faces = faces(&m, &img, w, h)?;
+    // Left to right (by center), so "person 2" means the same one every time.
+    faces.sort_by(|a, b| (a.rect[0] + a.rect[2] / 2.0).total_cmp(&(b.rect[0] + b.rect[2] / 2.0)));
+    faces.truncate(Owners::MAX_PEOPLE);
     // Working planes, indexed by Part's position in Part::PEOPLE.
     let idx = |p: Part| Part::PEOPLE.iter().position(|q| *q == p).expect("part");
     let mut planes = vec![vec![0.0f32; w * h]; Part::PEOPLE.len()];
@@ -429,6 +444,7 @@ pub fn people(rgb: &[u8], w: usize, h: usize) -> Result<(Parts, Vec<Face>), Segm
             .fold(0.0f32, f32::max);
         planes[person][i] = planes[person][i].max(most);
     }
+    let owners = Owners::new(&planes[person], w, h, &faces);
     // Snap to the photo's edges: fine parts with a small radius, big ones larger.
     let maps = Part::PEOPLE
         .iter()
@@ -446,7 +462,11 @@ pub fn people(rgb: &[u8], w: usize, h: usize) -> Result<(Parts, Vec<Face>), Segm
             (*part, refine_with(&img, w, h, &plane, r))
         })
         .collect();
-    Ok((maps, faces))
+    Ok(People {
+        parts: maps,
+        faces,
+        owners,
+    })
 }
 
 /// Guided filter of a mask against the image's luminance with radius `r`.
@@ -464,5 +484,284 @@ fn refine_with(rgb: &[f32], w: usize, h: usize, mask: &[f32], r: usize) -> Alpha
             .zip(&ab)
             .map(|(i, [a, b])| (a * i + b).clamp(0.0, 1.0))
             .collect(),
+    }
+}
+
+/// Who each pixel belongs to, on a small grid: label `k` is the `k`th face (from 1),
+/// 0 nobody (no faces found). Every pixel goes to the nearest face, measured along
+/// the people's silhouettes (crossing background costs much more), with sideways
+/// steps costing double: bodies hang below faces, so a person's body stays theirs
+/// even beside someone nearer the camera, and touching people split between them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Owners {
+    pub width: usize,
+    pub height: usize,
+    pub labels: Vec<u8>,
+    /// Face boxes `[x, y, w, h]` as fractions of the image, left to right.
+    pub faces: Vec<[f32; 4]>,
+}
+
+impl Owners {
+    /// Long edge of the grid.
+    pub const EDGE: usize = 512;
+    /// Most people told apart.
+    pub const MAX_PEOPLE: usize = 250;
+
+    /// Owners for `faces` (image pixels) over `person` (the people's probability,
+    /// `w × h`).
+    pub fn new(person: &[f32], w: usize, h: usize, faces: &[Face]) -> Owners {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let s = (Self::EDGE as f32 / w.max(h) as f32).min(1.0);
+        let ow = ((w as f32 * s).round() as usize).max(1);
+        let oh = ((h as f32 * s).round() as usize).max(1);
+        // Mean person probability over each cell.
+        let mut sum = vec![(0.0f32, 0u32); ow * oh];
+        for y in 0..h {
+            let cy = (y * oh / h).min(oh - 1);
+            for x in 0..w {
+                let c = &mut sum[cy * ow + (x * ow / w).min(ow - 1)];
+                c.0 += person[y * w + x];
+                c.1 += 1;
+            }
+        }
+        let inside: Vec<bool> = sum.iter().map(|(v, n)| *v > 0.5 * *n as f32).collect();
+        let boxes: Vec<[f32; 4]> = faces
+            .iter()
+            .take(Self::MAX_PEOPLE)
+            .map(|f| {
+                [
+                    f.rect[0] / w as f32,
+                    f.rect[1] / h as f32,
+                    f.rect[2] / w as f32,
+                    f.rect[3] / h as f32,
+                ]
+            })
+            .collect();
+        let mut labels = vec![0u8; ow * oh];
+        let mut dist = vec![u64::MAX; ow * oh];
+        let mut heap = BinaryHeap::new();
+        // Seeds: each face's box (the first face claims any overlap).
+        for (k, b) in boxes.iter().enumerate() {
+            let x0 = ((b[0] * ow as f32).floor().max(0.0) as usize).min(ow - 1);
+            let y0 = ((b[1] * oh as f32).floor().max(0.0) as usize).min(oh - 1);
+            let x1 = (((b[0] + b[2]) * ow as f32).ceil() as usize).clamp(x0 + 1, ow);
+            let y1 = (((b[1] + b[3]) * oh as f32).ceil() as usize).clamp(y0 + 1, oh);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * ow + x;
+                    if dist[i] == u64::MAX {
+                        dist[i] = 0;
+                        labels[i] = k as u8 + 1;
+                        heap.push(Reverse((0u64, i)));
+                    }
+                }
+            }
+        }
+        // (dx, dy, cost): sideways costs double.
+        const STEPS: [(isize, isize, u64); 8] = [
+            (-1, 0, 256),
+            (1, 0, 256),
+            (0, -1, 128),
+            (0, 1, 128),
+            (-1, -1, 286),
+            (1, -1, 286),
+            (-1, 1, 286),
+            (1, 1, 286),
+        ];
+        while let Some(Reverse((d, i))) = heap.pop() {
+            if d > dist[i] {
+                continue;
+            }
+            let (x, y) = ((i % ow) as isize, (i / ow) as isize);
+            let k = labels[i];
+            for (dx, dy, cost) in STEPS {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= ow as isize || ny >= oh as isize {
+                    continue;
+                }
+                let j = ny as usize * ow + nx as usize;
+                // Background is costly to cross: people with a gap between stay apart.
+                let step = if inside[j] { cost } else { cost * 8 };
+                if d + step < dist[j] {
+                    dist[j] = d + step;
+                    labels[j] = k;
+                    heap.push(Reverse((d + step, j)));
+                }
+            }
+        }
+        Owners {
+            width: ow,
+            height: oh,
+            labels,
+            faces: boxes,
+        }
+    }
+
+    /// Who's at `point` (fractions of the image): a label, or `None` with no faces.
+    pub fn at(&self, point: [f32; 2]) -> Option<u8> {
+        let x = ((point[0].max(0.0) * self.width as f32) as usize).min(self.width - 1);
+        let y = ((point[1].max(0.0) * self.height as f32) as usize).min(self.height - 1);
+        Some(self.labels[y * self.width + x]).filter(|&l| l > 0)
+    }
+
+    /// How much each pixel belongs to `label` (0–1, soft at the seams between
+    /// people), at `width × height`.
+    pub fn weight(&self, label: u8, width: usize, height: usize) -> Alpha {
+        let (w, h) = (self.width, self.height);
+        let mut a: Vec<f32> = self
+            .labels
+            .iter()
+            .map(|&l| if l == label { 1.0 } else { 0.0 })
+            .collect();
+        // Two box passes (radius 2 cells, about a tent): a soft seam.
+        for _ in 0..2 {
+            a = safelight_pipeline::local::box_filter(&a, w, h, 2);
+        }
+        Alpha {
+            width: w,
+            height: h,
+            data: a,
+        }
+        .resample(width, height)
+    }
+
+    /// Serialized: `"OWN1"`, width, height, face count (u32 LE), the face boxes (f32
+    /// LE), then one label byte per cell.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = b"OWN1".to_vec();
+        for v in [self.width, self.height, self.faces.len()] {
+            out.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        for v in self.faces.iter().flatten() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&self.labels);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Owners> {
+        if bytes.get(0..4)? != b"OWN1" {
+            return None;
+        }
+        let word = |at: usize| -> Option<[u8; 4]> { bytes.get(at..at + 4)?.try_into().ok() };
+        let (width, height, count) = (
+            u32::from_le_bytes(word(4)?) as usize,
+            u32::from_le_bytes(word(8)?) as usize,
+            u32::from_le_bytes(word(12)?) as usize,
+        );
+        if count > Self::MAX_PEOPLE {
+            return None;
+        }
+        let mut faces = Vec::with_capacity(count);
+        for k in 0..count {
+            let at = 16 + k * 16;
+            faces.push([0, 1, 2, 3].map(|c| word(at + c * 4).map(f32::from_le_bytes)));
+        }
+        let faces: Vec<[f32; 4]> = faces
+            .into_iter()
+            .map(|f| Some([f[0]?, f[1]?, f[2]?, f[3]?]))
+            .collect::<Option<_>>()?;
+        let labels = bytes.get(16 + count * 16..)?.to_vec();
+        (width > 0 && labels.len() == width * height).then_some(Owners {
+            width,
+            height,
+            labels,
+            faces,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(x: f32, y: f32, size: f32) -> Face {
+        Face {
+            rect: [x, y, size, size],
+            score: 1.0,
+        }
+    }
+
+    /// Two people side by side, touching at the shoulders.
+    fn two_people(w: usize, h: usize) -> Vec<f32> {
+        let mut person = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Heads (circles) and bodies (rectangles below), meeting at x = 200.
+                let head =
+                    |cx: f32| ((x as f32 - cx).powi(2) + (y as f32 - 60.0).powi(2)).sqrt() < 30.0;
+                let body = y > 85 && (100..300).contains(&x);
+                if head(130.0) || head(270.0) || body {
+                    person[y * w + x] = 1.0;
+                }
+            }
+        }
+        person
+    }
+
+    #[test]
+    fn owners_split_touching_people_and_round_trip() {
+        let (w, h) = (400, 300);
+        let person = two_people(w, h);
+        let faces = [face(105.0, 35.0, 50.0), face(245.0, 35.0, 50.0)];
+        let o = Owners::new(&person, w, h, &faces);
+        assert_eq!(
+            (o.width, o.height),
+            (400, 300),
+            "small images aren't enlarged"
+        );
+        // Each body goes with its head; the seam is near the middle.
+        assert_eq!(o.at([130.0 / 400.0, 250.0 / 300.0]), Some(1));
+        assert_eq!(o.at([270.0 / 400.0, 250.0 / 300.0]), Some(2));
+        let seam = (100..300)
+            .find(|&x| o.labels[200 * w + x] == 2)
+            .expect("a seam");
+        assert!((190..=210).contains(&seam), "seam at {seam}");
+        // Background is someone's too (the nearest).
+        assert_eq!(o.at([0.01, 0.01]), Some(1));
+        assert_eq!(o.at([0.99, 0.01]), Some(2));
+        // Weights: 1 inside, soft at the seam, and the people's add up to 1.
+        let (a, b) = (o.weight(1, w, h), o.weight(2, w, h));
+        assert!(a.data[250 * w + 130] > 0.99 && b.data[250 * w + 130] < 0.01);
+        let at_seam = a.data[200 * w + seam];
+        assert!((0.2..0.8).contains(&at_seam), "{at_seam}");
+        assert!(
+            a.data
+                .iter()
+                .zip(&b.data)
+                .all(|(x, y)| (x + y - 1.0).abs() < 1e-4)
+        );
+        // Saved and read back.
+        assert_eq!(Owners::from_bytes(&o.to_bytes()), Some(o.clone()));
+        assert_eq!(Owners::from_bytes(&o.to_bytes()[..30]), None);
+        // No faces: nobody.
+        let none = Owners::new(&person, w, h, &[]);
+        assert_eq!(none.at([0.5, 0.5]), None);
+    }
+
+    #[test]
+    fn a_body_stays_with_its_face_beside_someone_bigger() {
+        // A big person in front (left) and a small one behind (right), touching: the
+        // small one's body is the column under their face.
+        let (w, h) = (400, 300);
+        let mut person = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let big =
+                    (y >= 40 && (60..180).contains(&x)) || (y >= 160 && (20..290).contains(&x));
+                let small = y >= 60 && (290..340).contains(&x);
+                if big || small {
+                    person[y * w + x] = 1.0;
+                }
+            }
+        }
+        let faces = [face(60.0, 40.0, 120.0), face(300.0, 60.0, 30.0)];
+        let o = Owners::new(&person, w, h, &faces);
+        for y in [120, 200, 290] {
+            assert_eq!(o.labels[y * w + 315], 2, "small body at row {y}");
+            assert_eq!(o.labels[y * w + 120], 1, "big body at row {y}");
+        }
+        assert_eq!(o.labels[250 * w + 250], 1, "big shoulder");
     }
 }

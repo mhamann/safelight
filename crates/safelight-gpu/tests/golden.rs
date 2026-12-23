@@ -478,6 +478,7 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                             feather: 0.5,
                             erase: false,
                         }],
+                        person: None,
                         detection: Attached(Some(std::sync::Arc::new(blob))),
                     },
                     invert: true,

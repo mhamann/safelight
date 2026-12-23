@@ -215,6 +215,12 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .signout:hover { color: var(--text); }
 
 .export-row { display: flex; gap: 6px; padding: 0 16px; flex-wrap: wrap; }
+.person-pick { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 16px 2px; }
+.face-chip { width: 36px; height: 36px; border-radius: 50%; border: 2px solid transparent;
+  padding: 0; background-color: var(--panel-2, #2a2a2e); background-repeat: no-repeat;
+  outline: 1px solid rgba(255,255,255,0.15); cursor: pointer; color: var(--text); font-size: 11px; }
+.face-chip:hover { outline-color: rgba(255,255,255,0.5); }
+.face-chip.on { border-color: var(--accent); outline-color: var(--accent); }
 .work-status { padding: 8px 16px 0; font-size: 12px; }
 .work-label { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work-row { display: flex; gap: 8px; align-items: center; margin: 4px 0; }

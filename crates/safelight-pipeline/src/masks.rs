@@ -44,6 +44,10 @@ pub enum MaskShape {
         target: Target,
         #[serde(default)]
         strokes: Vec<Stroke>,
+        /// People parts: whose, as a point on that person (display fractions, like
+        /// Lightroom's reference point); `None` is everyone. Ignored for others.
+        #[serde(default)]
+        person: Option<[f32; 2]>,
         #[serde(skip)]
         detection: Attached,
     },
@@ -55,7 +59,19 @@ impl MaskShape {
         MaskShape::Detected {
             target,
             strokes: Vec::new(),
+            person: None,
             detection: Attached::default(),
+        }
+    }
+
+    /// The detection a detected mask renders through (`None` for other shapes).
+    pub fn detect(&self) -> Option<Detect> {
+        match self {
+            MaskShape::Detected { target, person, .. } => Some(Detect {
+                target: *target,
+                person: person.filter(|_| target.is_people()),
+            }),
+            _ => None,
         }
     }
 
@@ -182,6 +198,37 @@ impl Target {
 
     pub fn from_name(s: &str) -> Option<Target> {
         Target::ALL.into_iter().find(|t| t.name() == s)
+    }
+}
+
+/// What a detected mask needs attached: a target's detection, for everyone or (people
+/// parts) one person.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Detect {
+    pub target: Target,
+    /// A point on the person (display fractions).
+    pub person: Option<[f32; 2]>,
+}
+
+impl Detect {
+    pub fn all(target: Target) -> Detect {
+        Detect {
+            target,
+            person: None,
+        }
+    }
+
+    /// The person's point as text (`"0.6516,0.5269"`), for keys and URLs: four places
+    /// is well within a pixel of the owner grid, and keeps equal points equal.
+    pub fn person_key(&self) -> Option<String> {
+        self.person.map(|[x, y]| format!("{x:.4},{y:.4}"))
+    }
+
+    /// Parse [`Self::person_key`].
+    pub fn parse_person(s: &str) -> Option<[f32; 2]> {
+        let (x, y) = s.split_once(',')?;
+        let p = [x.trim().parse().ok()?, y.trim().parse().ok()?];
+        p.iter().all(|v: &f32| (0.0..=1.0).contains(v)).then_some(p)
     }
 }
 
@@ -909,6 +956,41 @@ mod tests {
         let json = serde_json::to_string(&with).unwrap();
         assert!(!json.contains("detection"), "{json}");
         assert_eq!(serde_json::from_str::<MaskShape>(&json).unwrap(), bare);
+    }
+
+    #[test]
+    fn detected_masks_say_whose() {
+        // Saved before people could be picked: everyone.
+        let old: MaskShape =
+            serde_json::from_str(r#"{"Detected":{"target":"Teeth","strokes":[]}}"#).unwrap();
+        assert_eq!(old.detect(), Some(Detect::all(Target::Teeth)));
+        let one = MaskShape::Detected {
+            target: Target::Teeth,
+            strokes: Vec::new(),
+            person: Some([0.65164, 0.5269]),
+            detection: Attached::default(),
+        };
+        let d = one.detect().unwrap();
+        assert_eq!(d.person_key().as_deref(), Some("0.6516,0.5269"));
+        assert_eq!(
+            Detect::parse_person("0.6516,0.5269"),
+            Some([0.6516, 0.5269])
+        );
+        assert_eq!(Detect::parse_person("2,0.5"), None);
+        let back: MaskShape = serde_json::from_str(&serde_json::to_string(&one).unwrap()).unwrap();
+        assert_eq!(back, one);
+        // Only people parts are per person.
+        let sky = MaskShape::Detected {
+            target: Target::Sky,
+            strokes: Vec::new(),
+            person: Some([0.5, 0.5]),
+            detection: Attached::default(),
+        };
+        assert_eq!(sky.detect(), Some(Detect::all(Target::Sky)));
+        assert_eq!(
+            MaskShape::detected(Target::Sky).detect().unwrap().person,
+            None
+        );
     }
 
     #[test]

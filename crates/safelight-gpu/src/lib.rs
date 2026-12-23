@@ -784,14 +784,16 @@ impl Renderer {
                     MaskShape::Detected {
                         target: ta,
                         strokes: sa,
+                        person: pa,
                         detection: da,
                     },
                     MaskShape::Detected {
                         target: tb,
                         strokes: sb,
+                        person: pb,
                         detection: db,
                     },
-                ) => ta == tb && sa == sb && da.same(db),
+                ) => ta == tb && sa == sb && pa == pb && da.same(db),
                 _ => false,
             };
             if painted[i].as_ref().is_some_and(same) {

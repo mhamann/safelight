@@ -34,7 +34,6 @@ use crate::state::DevelopCommand;
 use crate::zoom_view::ZoomView;
 use safelight_pipeline::Crop;
 use safelight_pipeline::histogram::Histogram;
-use safelight_pipeline::masks::MaskShape;
 use safelight_pipeline::{CURRENT_PROCESS, ProfileChoice};
 use safelight_protocol::{PresetInfo, SettingGroups};
 
@@ -905,14 +904,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         {move || {
                             // What the selected detected mask found, tinted.
                             let i = mask_ui.selected.get()?;
-                            let target = settings.with(|s| match s.masks.get(i).map(|m| &m.shape) {
-                                Some(MaskShape::Detected { target, .. }) => Some(*target),
-                                _ => None,
-                            })?;
+                            let what = settings.with(|s| s.masks.get(i).and_then(|m| m.shape.detect()))?;
                             if !mask_ui.show_detection.get() || app.crop_mode.get() {
                                 return None;
                             }
-                            let url = crate::detect::url(photo.get()?, target, lens_on.get(), true);
+                            let url = crate::detect::url(photo.get()?, what, lens_on.get(), true);
                             let style = format!("mask-image:url({url});-webkit-mask-image:url({url})");
                             Some(view! { <div class="mask-tint" style=style></div> })
                         }}

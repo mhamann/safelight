@@ -689,7 +689,8 @@ pub async fn get_profile(
     }
 }
 
-/// `GET /detect/{id}/{target}?lens=1`: what a detected mask selects (`subject`, `sky`),
+/// `GET /detect/{id}/{target}?lens=1&person=x,y`: what a detected mask selects
+/// (`subject`, `sky`, a people part; `person`: just the person at that point),
 /// as an 8-bit alpha map on the displayed photo ([`Alpha::to_bytes`]), or with `png=1`
 /// as a PNG with it as alpha (for showing it, as a CSS mask). Made on first request (~0.5–2 s), then cached.
 /// 409 when there's no subject model installed.
@@ -706,12 +707,20 @@ pub async fn get_detection(
     };
     let lens = query.get("lens").is_some_and(|v| v == "1");
     let png = query.get("png").is_some_and(|v| v == "1");
+    let person = match query.get("person") {
+        None => None,
+        Some(p) => match safelight_pipeline::masks::Detect::parse_person(p) {
+            Some(p) => Some(p),
+            None => return (StatusCode::BAD_REQUEST, "bad person").into_response(),
+        },
+    };
     let source = match state.read(move |c| c.detect_source(id)).await {
         Ok(s) => s,
         Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
     };
     let made = tokio::task::spawn_blocking(move || {
-        let alpha = safelight_catalog::detect::detection(&source, target, lens, None)?;
+        let what = safelight_pipeline::masks::Detect { target, person };
+        let alpha = safelight_catalog::detect::detection(&source, what, lens, None)?;
         if !png {
             return Ok((alpha.to_bytes(), "application/octet-stream"));
         }

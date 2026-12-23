@@ -606,6 +606,15 @@ async fn handle(state: &Arc<AppState>, request: Request) -> Result<Response, Str
             })
         }
         Request::Denoise { ids, amount } => state.denoise(ids, amount).await,
+        Request::Faces { id, lens } => {
+            let source = state.read(move |c| c.detect_source(id)).await?;
+            let (faces, aspect) = tokio::task::spawn_blocking(move || {
+                safelight_catalog::detect::faces(&source, lens)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(Response::Faces { id, faces, aspect })
+        }
         Request::CancelWork => {
             state.cancel.store(true, Ordering::Relaxed);
             Ok(Response::Changed { count: 0 })

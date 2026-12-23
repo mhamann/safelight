@@ -1,4 +1,5 @@
-//! People parts on an image, as a contact sheet: `people_probe IMAGE OUT.png [EDGE]`.
+//! People parts on an image, as a contact sheet: `people_probe IMAGE OUT.png [EDGE]`;
+//! who owns each pixel goes to `OUT-owners.png`.
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let edge: u32 = a.get(2).map_or(2048, |v| v.parse().unwrap());
@@ -8,7 +9,8 @@ fn main() {
         .to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     let t = std::time::Instant::now();
-    let (maps, faces) = safelight_segment::people::people(img.as_raw(), w, h).unwrap();
+    let found = safelight_segment::people::people(img.as_raw(), w, h).unwrap();
+    let (maps, faces) = (&found.parts, &found.faces);
     println!(
         "{} faces in {:?}: {:?}",
         faces.len(),
@@ -41,4 +43,26 @@ fn main() {
         }
     }
     out.save(&a[1]).unwrap();
+
+    // Owners: each person a hue, over the person mask; face boxes numbered by order.
+    let o = &found.owners;
+    let person = &maps[0].1;
+    let mut own = img.clone();
+    for (i, p) in own.pixels_mut().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let l = o.labels
+            [(y * o.height / h).min(o.height - 1) * o.width + (x * o.width / w).min(o.width - 1)];
+        let hue = l as f32 * 0.618_034 % 1.0 * 6.0;
+        let c = [
+            (hue - 3.0).abs() - 1.0,
+            2.0 - (hue - 2.0).abs(),
+            2.0 - (hue - 4.0).abs(),
+        ]
+        .map(|v| v.clamp(0.0, 1.0) * 255.0);
+        let a = 0.25 + 0.45 * person.data[i];
+        for k in 0..3 {
+            p[k] = (p[k] as f32 * (1.0 - a) + c[k] * a) as u8;
+        }
+    }
+    own.save(a[1].replace(".png", "-owners.png")).unwrap();
 }

@@ -946,8 +946,8 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       - The only Lightroom edits left behind in the whole catalog are 3 third-party
         camera profiles.
 - Protocol v26.
-- Not yet: per-person selection (Lightroom can pick one person), facial hair, other
-  landscape categories (water, vegetation...).
+- Not yet: facial hair, other landscape categories (water, vegetation...). Per-person
+  selection came in Slice T.
 
 ### Slice S: Work progress ✅
 
@@ -971,6 +971,42 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
         seconds of each photo starting and tracks to the end. Cancelling during the
         second photo kept the first.
 - Protocol v27.
+
+### Slice T: One person's People masks ✅
+
+- [x] **Owners** (`segment::people::Owners`): who each pixel belongs to, on a grid
+      of up to 512 px, made in the same pass as the parts.
+      - Faces are numbered left to right (at most 250).
+      - Each pixel goes to the nearest face, measured along the people's silhouettes.
+        Crossing background costs 8×, so people with a gap between stay apart.
+      - Sideways steps cost double, since bodies hang below faces. A smaller person
+        beside a bigger, nearer one keeps their own body. (Scaling distance by face
+        size was tried first; the test showed it let a big face swallow its
+        neighbor.)
+      - Weights are soft (a tent of 2 cells) at the seams between people.
+      - On the 12-person group photo every body follows its face, and seams fall
+        between people.
+- [x] **Masks:** `MaskShape::Detected` gains `person: Option<[f32; 2]>`: a point on
+      the person, in display fractions, like Lightroom's reference point. `None` is
+      everyone; masks saved before this read as everyone.
+      - `MaskShape::detect()` and `Detect { target, person }` key the detections
+        (`DevelopSettings::detections_needed` / `attach_detections`).
+      - One person's map is everyone's times that person's weight. It's remembered
+        in memory, and `owners` is cached beside the part maps.
+      - A cached detection no longer needs the models installed; only detecting
+        does.
+- [x] **Server:** `/detect/{id}/{target}?person=x,y` and
+      `Request::Faces { id, lens }` → `Response::Faces { faces, aspect }`.
+- [x] **Develop:** a selected People mask shows round face chips (cropped from the
+      unedited photo) under the mask list: All, or one person. The mask list says
+      "(one person)".
+      - Verified in headless Chrome on the group photo. Teeth for everyone finds 13
+        blobs; picking the grandfather leaves only his teeth, and his face skin
+        only his face.
+- [x] **Lightroom:** People masks import their `ReferencePoint`, converted to the
+      displayed photo. Your 3 teeth-whitening photos (portraits) import with a point
+      that lands on the teeth Lightroom whitened.
+- Protocol v28.
 
 ## Later
 

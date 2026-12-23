@@ -15,7 +15,7 @@ pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBa
 use serde::{Deserialize, Serialize};
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -173,6 +173,12 @@ pub enum Request {
         ids: Vec<PhotoId>,
         amount: f32,
     },
+    /// The faces found in a photo, for picking one person's People masks (detects
+    /// people if not done yet: a few seconds). Answered with `Faces`.
+    Faces {
+        id: PhotoId,
+        lens: bool,
+    },
     /// Stop the long-running work in progress (a denoise), if any: its request then
     /// fails with "cancelled". Answered with `Changed { count: 0 }`.
     CancelWork,
@@ -235,6 +241,13 @@ pub enum Response {
     Denoised {
         ids: Vec<PhotoId>,
         names: Vec<String>,
+    },
+    /// Answer to `Faces`: face boxes `[x, y, w, h]` as fractions of the displayed
+    /// photo, left to right, and its aspect ratio (width / height).
+    Faces {
+        id: PhotoId,
+        faces: Vec<[f32; 4]>,
+        aspect: f32,
     },
     /// Answer to `Auto`.
     AutoSettings {
