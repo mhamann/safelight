@@ -81,10 +81,10 @@ Remaining for Stage 2:
       the server's own machine (not via a proxy) or with `safelight user add`; logout
       and password changes revoke open WebSockets; `Secure` cookies behind HTTPS proxies.
 - [ ] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor).
-- [ ] Embed the built web app in the server binary (single-file deploy).
+- [x] Embed the built web app in the server binary (single-file deploy). *(Stage 7 Slice AD.)*
 - [x] Filmstrip (Stage 4, Slice D). Compare/survey views (side-by-side culling) build on it.
 - [ ] Page grid results for very large libraries (>100k) instead of one response.
-- [ ] Phone layout (the panels currently just hide under 900 px).
+- [x] Phone layout. *(Stage 7 Slice AB.)*
 - [ ] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`).
 
 ## Stage 3: Raw pipeline ✅ (core done)
@@ -141,8 +141,8 @@ Remaining for Stage 3:
 - [x] sRGB ICC v2 profile (generated in code, ~2.6 KB) embedded in JPEG exports; a
       ColorSync conversion to Apple's sRGB changes 0 pixels.
 - [x] EXIF and ICC in 16-bit TIFF exports (read correctly by macOS ImageIO and Pillow).
-- [ ] Previews still reflect "as shot": Lightroom crops/edits arrive with develop-settings
-      import (Stage 5).
+- [x] Previews reflect Lightroom crops/edits since the develop-settings import (Stage 5
+      Slice D).
 
 ## Stage 4: Develop v1
 
@@ -288,8 +288,9 @@ Remaining for Stage 3:
       in the two transports at 1:1.
 
 ### Then
-- [ ] Halo control for extreme local settings against busy edges (foliage on sky):
-      multi-scale base or a per-edge blend toward the global response.
+- [x] ~~Halo control for extreme local settings against busy edges (foliage on sky):
+      multi-scale base or a per-edge blend toward the global response.~~ Not needed:
+      Highlights −100 / Shadows +100 on the sample raws show no real halos.
 
 ## Stage 5: Develop v2 ✅
 
@@ -1270,6 +1271,25 @@ Lightroom edits that use them carry over):
       in and connects.
 - Not yet: code signing and notarization (macOS warns on first open), auto-update,
       Windows/Linux builds (configured, not tried).
+
+### Slice AD: a permanent install ✅
+
+- [x] **The web app is built into the server** (`build.rs` sets `cfg(embedded_web)`
+      when `crates/safelight-web/dist` exists; `include_dir`). Files are served with
+      their types; Trunk's hashed files as immutable, the rest `no-cache`; any other
+      path gets the page. `--web-dir` still wins. So `cargo install --path
+      crates/safelight-cli` gives one self-contained `safelight`.
+- [x] **`safelight service install | uninstall | status`:** a launchd agent on macOS
+      (`~/Library/LaunchAgents/app.safelight.server.plist`, started at login and
+      kept alive, log in `~/Library/Logs/Safelight/server.log`), a systemd user
+      service on Linux. It serves the catalog given (or the default) on `--addr`.
+- [x] Set up here: `safelight` installed in `~/.cargo/bin`; the library (catalog,
+      previews, proxies) and models moved from `/tmp` to
+      `~/Library/Application Support/Safelight`; the service installed on
+      127.0.0.1:7420 (behind `tailscale serve` on :8443); the MCP server registered
+      as `safelight mcp` on the default library.
+- [x] Tests: the launchd agent and systemd unit (arguments, escaping, keep-alive);
+      the built-in web app served (page, app routes, manifest type, caching).
 
 ## Findings log
 

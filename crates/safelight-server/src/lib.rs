@@ -9,6 +9,12 @@
 
 pub mod auth;
 mod develop;
+mod embedded;
+
+/// Whether this build carries the web app (see `build.rs`).
+pub fn embedded_web() -> bool {
+    embedded::available()
+}
 mod import;
 mod proxy;
 
@@ -866,6 +872,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
     let app = match web_dir.filter(|d| d.join("index.html").is_file()) {
         Some(dir) => api
             .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")))),
+        None if embedded::available() => api.fallback(embedded::serve),
         None => api.fallback(|| async { Html(NO_WEB_UI) }),
     };
     // Proxies are already compressed (JPEG + zstd); gzipping 8 MB again only burns CPU.
@@ -913,6 +920,7 @@ pub async fn serve_on(
         .web_dir
         .as_deref()
         .is_none_or(|d| !d.join("index.html").is_file())
+        && !embedded::available()
     {
         tracing::warn!("web app not found; serving the API only");
     }

@@ -13,6 +13,8 @@ blake3 = "1.8.9"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+include_dir = "0.7.4"
+mime_guess = "2.0.5"
 safelight-catalog = { version = "0.1.0", path = "../safelight-catalog" }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
 safelight-decode = { version = "0.1.0", path = "../safelight-decode" }

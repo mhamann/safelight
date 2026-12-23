@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 mod mcp;
+mod service;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -221,7 +222,8 @@ enum Command {
         /// required). For access from outside your network, put it behind HTTPS.
         #[arg(long, default_value = "127.0.0.1:7420")]
         addr: std::net::SocketAddr,
-        /// Built web app directory (defaults to the in-tree `safelight-web/dist`).
+        /// Built web app directory (defaults to the one built into this binary, else
+        /// the in-tree `safelight-web/dist`).
         #[arg(long, env = "SAFELIGHT_WEB_DIR")]
         web_dir: Option<PathBuf>,
         /// Rescan all roots at startup.
@@ -239,6 +241,24 @@ enum Command {
     /// Manage accounts that can sign in to the web app.
     #[command(subcommand)]
     User(UserCmd),
+    /// Run the server in the background whenever you're logged in (restarted if it
+    /// stops): a launchd agent on macOS, a systemd user service on Linux.
+    #[command(subcommand)]
+    Service(ServiceCmd),
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install (or update) and start it, serving this catalog.
+    Install {
+        /// Listen address (see `serve`).
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        addr: std::net::SocketAddr,
+    },
+    /// Stop it and remove it.
+    Uninstall,
+    /// Whether it's installed and running.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -564,7 +584,7 @@ fn run(cli: Cli) -> Result<()> {
     {
         let web_dir = web_dir.or_else(|| {
             let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../safelight-web/dist");
-            dev.join("index.html").is_file().then_some(dev)
+            (!safelight_server::embedded_web() && dev.join("index.html").is_file()).then_some(dev)
         });
         let config = safelight_server::ServerConfig {
             catalog: catalog_path,
@@ -577,6 +597,19 @@ fn run(cli: Cli) -> Result<()> {
             local_token: None,
         };
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
+    }
+    if let Command::Service(action) = &cli.command {
+        let message = match action {
+            ServiceCmd::Install { addr } => service::install(&service::Spec {
+                exe: std::env::current_exe()?.canonicalize()?,
+                catalog: std::path::absolute(&catalog_path)?,
+                addr: *addr,
+            })?,
+            ServiceCmd::Uninstall => service::uninstall()?,
+            ServiceCmd::Status => service::status()?,
+        };
+        println!("{message}");
+        return Ok(());
     }
     if let Command::Mcp = cli.command {
         return mcp::serve(&catalog_path);
@@ -1102,7 +1135,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Maintain => println!("integrity: {}", cat.maintain()?),
-        Command::Mcp => unreachable!("handled above"),
+        Command::Mcp | Command::Service(_) => unreachable!("handled above"),
         Command::Serve { .. } | Command::Models { .. } => unreachable!("handled above"),
         Command::User(cmd) => match cmd {
             UserCmd::Add {

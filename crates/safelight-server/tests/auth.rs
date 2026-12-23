@@ -349,3 +349,29 @@ async fn desktop_sign_in_needs_the_secret_and_this_machine() {
         403
     );
 }
+
+/// A server built with the web app serves it from the binary: its files with their
+/// types, and the page for any app route.
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_web_app_is_served() {
+    if !safelight_server::embedded_web() {
+        eprintln!("web app not built into this server: skipping");
+        return;
+    }
+    let (_tmp, catalog) = fresh_catalog();
+    let addr = start(&catalog).await;
+    let page = http(addr, "GET", "/", &[], "").await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("<title>Safelight</title>"));
+    let deep = http(addr, "GET", "/some/app/route", &[], "").await;
+    assert!(deep.body.contains("<title>Safelight</title>"));
+    let manifest = http(addr, "GET", "/manifest.webmanifest", &[], "").await;
+    assert_eq!(
+        manifest.header("content-type").as_deref(),
+        Some("application/manifest+json")
+    );
+    assert_eq!(
+        manifest.header("cache-control").as_deref(),
+        Some("no-cache")
+    );
+}
