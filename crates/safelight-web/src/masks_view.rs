@@ -582,6 +582,8 @@ pub fn MasksPanel(
             <Show when=move || selected_mask().is_some()>
                 {slider("Exposure", -4.0, 4.0, 0.05, |m| m.adjust.exposure, |m, v| m.adjust.exposure = v)}
                 {slider("Contrast", -100.0, 100.0, 1.0, |m| m.adjust.contrast, |m, v| m.adjust.contrast = v)}
+                {slider("Highlights", -100.0, 100.0, 1.0, |m| m.adjust.highlights, |m, v| m.adjust.highlights = v)}
+                {slider("Shadows", -100.0, 100.0, 1.0, |m| m.adjust.shadows, |m, v| m.adjust.shadows = v)}
                 {slider("Temperature", -100.0, 100.0, 1.0, |m| m.adjust.temperature, |m, v| m.adjust.temperature = v)}
                 {slider("Tint", -100.0, 100.0, 1.0, |m| m.adjust.tint, |m, v| m.adjust.tint = v)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |m| m.adjust.saturation, |m, v| m.adjust.saturation = v)}

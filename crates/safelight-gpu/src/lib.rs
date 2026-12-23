@@ -60,13 +60,12 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
         },
         0.0,
     ]);
+    // The guide luminance is also what mask highlights/shadows key on.
+    v.extend_from_slice(&plan.guide_luma);
+    v.push(plan.log_gain);
     match &plan.local {
-        Some(lt) => {
-            v.extend_from_slice(&lt.luma);
-            v.push(lt.log_gain);
-            v.extend_from_slice(&[lt.shadows, lt.highlights, 1.0, lt.clarity]);
-        }
-        None => v.extend_from_slice(&[0.0; 8]),
+        Some(lt) => v.extend_from_slice(&[lt.shadows, lt.highlights, 1.0, lt.clarity]),
+        None => v.extend_from_slice(&[0.0; 4]),
     }
     v.extend_from_slice(&map.scale);
     v.extend_from_slice(&map.offset);
@@ -112,11 +111,12 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
     v.push(frame.size[1]);
     let masks = plan.masks.as_ref().map_or(&[][..], |m| &m.masks[..]);
     let alpha_size = frame_alpha_size(frame);
+    let tone = plan.masks.as_ref().is_some_and(|m| m.tone);
     v.extend_from_slice(&[
         masks.len() as f32,
         alpha_size.0 as f32,
         alpha_size.1 as f32,
-        0.0,
+        if tone { 1.0 } else { 0.0 },
     ]);
     for i in 0..safelight_pipeline::masks::MAX_MASKS {
         match masks.get(i) {
@@ -144,7 +144,7 @@ pub fn uniform_bytes(plan: &RenderPlan, map: &GuideMap, frame: &MaskFrame) -> Ve
                 v.extend_from_slice(&[kind, if mask.invert { 1.0 } else { 0.0 }, feather, angle]);
                 v.extend_from_slice(&geo);
                 v.extend_from_slice(&adj[..4]);
-                v.extend_from_slice(&[adj[4], 0.0, 0.0, 0.0]);
+                v.extend_from_slice(&[adj[4], adj[5], adj[6], 0.0]);
             }
             None => v.extend_from_slice(&[0.0; 16]),
         }

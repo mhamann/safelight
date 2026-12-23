@@ -628,6 +628,10 @@ pub struct RenderPlan {
     /// Local highlights/shadows (process version 2 with either slider moved). Needs the
     /// image's [`ToneGuide`].
     pub local: Option<LocalTone>,
+    /// Camera RGB → guide luminance, and log₂ of the exposure gain: for finding a
+    /// pixel's neighborhood brightness ([`RenderPlan::base_tone`]).
+    pub guide_luma: [f32; 3],
+    pub log_gain: f32,
     /// Dehaze (needs the guide too): camera RGB → guide luminance weights and the
     /// amount (−1…1).
     pub dehaze: Option<([f32; 3], f32)>,
@@ -639,9 +643,9 @@ pub struct RenderPlan {
 }
 
 /// Shadows at +100 brighten the darkest neighborhoods by this many EV.
-const SHADOWS_EV: f32 = 2.0;
+pub(crate) const SHADOWS_EV: f32 = 2.0;
 /// Highlights at −100 darken the brightest neighborhoods by this many EV.
-const HIGHLIGHTS_EV: f32 = 1.5;
+pub(crate) const HIGHLIGHTS_EV: f32 = 1.5;
 
 /// The per-render constants of local tone mapping.
 #[derive(Debug, Clone, PartialEq)]
@@ -742,6 +746,8 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         lut: crate::adjust::apply_curves(&tone_lut(s, color.display_referred), &s.curves),
         hsl: s.hsl.plan(),
         masks: crate::masks::MaskPlan::new(&s.masks),
+        guide_luma: local::guide_luma(color),
+        log_gain: s.exposure + color.baseline_exposure,
         luma: color::REC2020_TO_XYZ[1],
         profile,
         prophoto_to_working,
@@ -838,7 +844,7 @@ impl RenderPlan {
     /// see [`RenderPlan::pixel_local`]).
     #[inline]
     pub fn pixel(&self, cam: [f32; 3]) -> [f32; 3] {
-        self.pixel_gain(cam, 1.0, None)
+        self.pixel_gain(cam, 1.0, None, 0.0)
     }
 
     /// One pixel with local highlights/shadows: `coeffs` is the [`ToneGuide`] sampled
@@ -857,23 +863,45 @@ impl RenderPlan {
         guide: Option<([f32; 4], [f32; 3])>,
         at: Option<crate::masks::MaskAt>,
     ) -> [f32; 3] {
+        let mask_tone = self.masks.as_ref().is_some_and(|m| m.tone) && at.is_some();
         let Some((coeffs, atmosphere)) = guide else {
-            return self.pixel_gain(cam, 1.0, at);
+            // No guide: the pixel is its own neighborhood.
+            let base = if mask_tone {
+                self.base_tone(cam, [1.0, 0.0])
+            } else {
+                0.0
+            };
+            return self.pixel_gain(cam, 1.0, at, base);
         };
         let gain = match &self.local {
             Some(lt) => self.local_gain(lt, cam, [coeffs[0], coeffs[1]]),
             None => 1.0,
         };
+        let base = if mask_tone {
+            self.base_tone(cam, [coeffs[0], coeffs[1]])
+        } else {
+            0.0
+        };
         let cam = match self.dehaze {
             Some((luma, amount)) => dehaze(cam, luma, amount, [coeffs[2], coeffs[3]], atmosphere),
             None => cam,
         };
-        self.pixel_gain(cam, gain, at)
+        self.pixel_gain(cam, gain, at, base)
     }
 
     /// Whether rendering needs the image's [`ToneGuide`].
     pub fn needs_guide(&self) -> bool {
-        self.local.is_some() || self.dehaze.is_some()
+        self.local.is_some() || self.dehaze.is_some() || self.masks.as_ref().is_some_and(|m| m.tone)
+    }
+
+    /// How bright a pixel's neighborhood is (display-encoded 0–1, after exposure and
+    /// the highlight shoulder): what highlights and shadows key on. `coeffs` is the
+    /// tone guide's at the pixel.
+    #[inline]
+    pub fn base_tone(&self, cam: [f32; 3], coeffs: [f32; 2]) -> f32 {
+        let own = local::log_luma(self.guide_luma, cam);
+        let base = coeffs[0] * own + coeffs[1] + self.log_gain;
+        color::srgb_encode(shoulder(base.exp2(), self.white)).clamp(0.0, 1.0)
     }
 
     /// The local gain for one pixel: from its neighborhood's brightness (the base
@@ -909,7 +937,13 @@ impl RenderPlan {
     }
 
     #[inline]
-    fn pixel_gain(&self, cam: [f32; 3], gain: f32, at: Option<crate::masks::MaskAt>) -> [f32; 3] {
+    fn pixel_gain(
+        &self,
+        cam: [f32; 3],
+        gain: f32,
+        at: Option<crate::masks::MaskAt>,
+        base: f32,
+    ) -> [f32; 3] {
         let unclipped = [
             cam[0] * self.wb[0],
             cam[1] * self.wb[1],
@@ -931,7 +965,7 @@ impl RenderPlan {
             working = crate::adjust::apply_hsl(hsl, working);
         }
         if let (Some(masks), Some((pos, size, alphas))) = (&self.masks, at) {
-            working = masks.apply(working, pos, size, self.luma, alphas);
+            working = masks.apply(working, pos, size, self.luma, alphas, base);
         }
         let out = color::apply(&self.working_to_out, working);
         [0, 1, 2].map(|c| lut_lookup3(&self.lut, c, shoulder(out[c], self.white)))

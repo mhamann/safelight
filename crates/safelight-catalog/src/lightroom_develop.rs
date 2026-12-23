@@ -414,7 +414,7 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
         ("crop", matches!(lua.get("HasCrop"), Some(Lua::Bool(true)))),
         ("masks", masks.skipped),
         (
-            "mask adjustments other than exposure, contrast, white balance, saturation",
+            "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation",
             masks.partial,
         ),
         (
@@ -484,13 +484,13 @@ fn map_masks(lua: &Lua, frame: LrFrame) -> MappedMasks {
         let adjust = LocalAdjust {
             exposure: local("LocalExposure2012") * 4.0,
             contrast: local("LocalContrast2012") * 100.0,
+            highlights: local("LocalHighlights2012") * 100.0,
+            shadows: local("LocalShadows2012") * 100.0,
             temperature: local("LocalTemperature") * 100.0,
             tint: local("LocalTint") * 100.0,
             saturation: local("LocalSaturation") * 100.0,
         };
         let other = [
-            "LocalHighlights2012",
-            "LocalShadows2012",
             "LocalWhites2012",
             "LocalBlacks2012",
             "LocalClarity2012",
@@ -906,7 +906,8 @@ Whites2012 = 6 }
                   LocalExposure2012 = 0.25, LocalSaturation = -0.2, What = "Correction" },
                 { CorrectionActive = true, CorrectionAmount = 0.5,
                   CorrectionMasks = { { MaskInverted = true, MaskSubType = 2, What = "Mask/Image" } },
-                  LocalTemperature = -0.4, LocalHighlights2012 = 0.3, What = "Correction" },
+                  LocalTemperature = -0.4, LocalClarity2012 = 0.3, LocalShadows2012 = 0.5,
+                  What = "Correction" },
                 { CorrectionActive = true, CorrectionAmount = 1,
                   CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 12,
                     What = "Mask/Image" } },
@@ -942,7 +943,7 @@ Whites2012 = 6 }
             m.unsupported,
             vec![
                 "masks",
-                "mask adjustments other than exposure, contrast, white balance, saturation"
+                "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation"
             ]
         );
     }

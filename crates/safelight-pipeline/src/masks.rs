@@ -8,7 +8,10 @@
 //! tiles, server regions).
 //!
 //! Each mask carries its own adjustments, weighted by the mask (0–1) and summed over
-//! masks: exposure (EV), contrast, temperature, tint and saturation.
+//! masks: exposure (EV), contrast, highlights, shadows, temperature, tint and
+//! saturation. Highlights and shadows work like the global ones (process version 2):
+//! by the brightness of the pixel's neighborhood (the tone guide's base layer), so
+//! local contrast survives.
 
 use std::sync::Arc;
 
@@ -318,6 +321,9 @@ pub struct LocalAdjust {
     pub exposure: f32,
     /// −100…100.
     pub contrast: f32,
+    /// −100…100, like the global sliders.
+    pub highlights: f32,
+    pub shadows: f32,
     pub temperature: f32,
     pub tint: f32,
     pub saturation: f32,
@@ -457,10 +463,14 @@ impl Mask {
 }
 
 /// Masks resolved for a render: per mask, what to evaluate and the adjustment in
-/// render-ready units.
+/// render-ready units: exposure (EV), contrast (power), temperature, tint (log₂
+/// gains), saturation, shadows and highlights (EV at full weight).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskPlan {
-    pub masks: Vec<(Mask, [f32; 5])>,
+    pub masks: Vec<(Mask, [f32; 7])>,
+    /// Some mask has highlights or shadows: rendering needs each pixel's
+    /// neighborhood brightness (the tone guide).
+    pub tone: bool,
 }
 
 /// Temperature/tint ±100 move the working channels by this much (log₂).
@@ -479,7 +489,7 @@ impl MaskPlan {
     }
 
     pub fn new(masks: &[Mask]) -> Option<MaskPlan> {
-        let masks: Vec<(Mask, [f32; 5])> = masks
+        let masks: Vec<(Mask, [f32; 7])> = masks
             .iter()
             .take(MAX_MASKS)
             .filter(|m| m.adjust != LocalAdjust::default())
@@ -493,15 +503,21 @@ impl MaskPlan {
                         a.temperature / 100.0 * WB_RANGE,
                         a.tint / 100.0 * WB_RANGE,
                         a.saturation / 100.0,
+                        a.shadows / 100.0 * crate::develop::SHADOWS_EV,
+                        a.highlights / 100.0 * crate::develop::HIGHLIGHTS_EV,
                     ],
                 )
             })
             .collect();
-        (!masks.is_empty()).then_some(MaskPlan { masks })
+        let tone = masks.iter().any(|(_, a)| a[5] != 0.0 || a[6] != 0.0);
+        (!masks.is_empty()).then_some(MaskPlan { masks, tone })
     }
 
-    /// Apply to a linear working color (Rec.2020) at display position `p`.
+    /// Apply to a linear working color (Rec.2020) at display position `p`, whose
+    /// neighborhood's brightness (display-encoded, 0–1) is `base` (used by highlights
+    /// and shadows).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         working: [f32; 3],
@@ -509,12 +525,13 @@ impl MaskPlan {
         size: [f32; 2],
         luma: [f32; 3],
         alphas: &[Option<Alpha>],
+        base: f32,
     ) -> [f32; 3] {
-        let mut acc = [0.0f32; 5];
+        let mut acc = [0.0f32; 7];
         for (i, (mask, adj)) in self.masks.iter().enumerate() {
             let w = mask.weight_with(p, size, alphas.get(i).and_then(Option::as_ref));
             if w > 0.0 {
-                for k in 0..5 {
+                for k in 0..7 {
                     acc[k] += w * adj[k];
                 }
             }
@@ -522,12 +539,24 @@ impl MaskPlan {
         if acc.iter().all(|v| *v == 0.0) {
             return working;
         }
-        let [exposure, contrast, temperature, tint, saturation] = acc;
-        // Exposure and white balance: per-channel gains.
+        let [
+            exposure,
+            contrast,
+            temperature,
+            tint,
+            saturation,
+            shadows,
+            highlights,
+        ] = acc;
+        // Exposure, highlights/shadows (by the neighborhood) and white balance:
+        // per-channel gains.
+        let ev = exposure
+            + shadows * crate::local::shadow_weight(base)
+            + highlights * crate::local::highlight_weight(base);
         let gain = [
-            (exposure + temperature).exp2(),
-            (exposure - tint).exp2(),
-            (exposure - temperature).exp2(),
+            (ev + temperature).exp2(),
+            (ev - tint).exp2(),
+            (ev - temperature).exp2(),
         ];
         let mut c = [
             working[0] * gain[0],
@@ -640,9 +669,9 @@ mod tests {
         };
         let plan = MaskPlan::new(std::slice::from_ref(&mask)).unwrap();
         let c = [0.3, 0.2, 0.1];
-        let left = plan.apply(c, [0.0, 0.5], [1.0, 1.0], luma, &[]);
+        let left = plan.apply(c, [0.0, 0.5], [1.0, 1.0], luma, &[], 0.5);
         assert!((left[0] - left[2]).abs() < 1e-5, "desaturated: {left:?}");
-        let right = plan.apply(c, [1.0, 0.5], [1.0, 1.0], luma, &[]);
+        let right = plan.apply(c, [1.0, 0.5], [1.0, 1.0], luma, &[], 0.5);
         assert_eq!(right, c, "no effect past the end");
         assert!(
             MaskPlan::new(&[Mask {
@@ -757,5 +786,35 @@ mod tests {
         assert_eq!(r.data.len(), 24);
         assert_eq!(r.data[0], 0.0);
         assert_eq!(r.data[5], 1.0);
+    }
+
+    #[test]
+    fn mask_highlights_and_shadows_key_on_the_neighborhood() {
+        let luma = crate::color::REC2020_TO_XYZ[1];
+        let mask = Mask {
+            shape: MaskShape::Linear {
+                start: [0.0, 0.0],
+                end: [1.0, 0.0],
+            },
+            invert: false,
+            adjust: LocalAdjust {
+                highlights: -100.0,
+                shadows: 100.0,
+                ..Default::default()
+            },
+        };
+        let plan = MaskPlan::new(std::slice::from_ref(&mask)).unwrap();
+        assert!(plan.tone);
+        let c = [0.2, 0.2, 0.2];
+        let at = |base: f32, x: f32| plan.apply(c, [x, 0.5], [1.0, 1.0], luma, &[], base)[1];
+        // Bright neighborhood: darker; dark one: brighter; mid-gray in between: little.
+        assert!(at(0.97, 0.0) < 0.2 * 0.4, "{}", at(0.97, 0.0));
+        assert!(at(0.02, 0.0) > 0.2 * 3.5, "{}", at(0.02, 0.0));
+        assert!((at(0.5, 0.0) / 0.2 - 1.0).abs() < 0.6);
+        // Weighted by the mask: none past its end.
+        assert_eq!(at(0.97, 1.0), 0.2);
+        // Every pixel of a neighborhood gets the same gain, so detail is kept.
+        let bright = plan.apply([0.4; 3], [0.0, 0.5], [1.0, 1.0], luma, &[], 0.97)[1];
+        assert!((bright / at(0.97, 0.0) - 2.0).abs() < 1e-4);
     }
 }

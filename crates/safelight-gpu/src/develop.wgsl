@@ -197,6 +197,18 @@ fn smoothstep_(e0: f32, e1: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// `RenderPlan::base_tone`: how bright the pixel's neighborhood is (display-encoded).
+fn base_tone(cam: vec3f, pixel: vec2u) -> f32 {
+    let ab = guide_sample(pixel).xy;
+    let y = dot(plan.local_luma.xyz, cam);
+    var l = -20.0;
+    if (y > 0.0) {
+        l = max(log2(y), -20.0);
+    }
+    let base = ab.x * l + ab.y + plan.local_luma.w;
+    return clamp(srgb_encode(shoulder(exp2(base), plan.wb_white.w)), 0.0, 1.0);
+}
+
 // `RenderPlan::local_gain`: scale by the neighborhood's brightness.
 fn local_gain(cam: vec3f, pixel: vec2u) -> f32 {
     if (plan.local_amount.z < 0.5) {
@@ -373,28 +385,31 @@ fn mask_weight(i: u32, p: vec2f, size: vec2f) -> f32 {
     return w;
 }
 
-// `masks::MaskPlan::apply`.
-fn apply_masks(working: vec3f, pixel: vec2u) -> vec3f {
+// `masks::MaskPlan::apply`; `base` is the neighborhood's brightness.
+fn apply_masks(working: vec3f, pixel: vec2u, base: f32) -> vec3f {
     let q = vec3f(vec2f(pixel) + 0.5, 1.0);
     let p = vec2f(dot(plan.frame0.xyz, q), dot(plan.frame1.xyz, q));
     let size = vec2f(plan.frame0.w, plan.frame1.w);
     var acc0 = vec4f(0.0);
-    var sat = 0.0;
+    var acc1 = vec4f(0.0);
     let n = u32(plan.mask_count.x);
     for (var i = 0u; i < n; i++) {
         let w = mask_weight(i, p, size);
         if (w > 0.0) {
             acc0 += w * plan.masks[i * 4u + 2u];
-            sat += w * plan.masks[i * 4u + 3u].x;
+            acc1 += w * plan.masks[i * 4u + 3u];
         }
     }
-    if (all(acc0 == vec4f(0.0)) && sat == 0.0) {
+    let sat = acc1.x;
+    if (all(acc0 == vec4f(0.0)) && all(acc1 == vec4f(0.0))) {
         return working;
     }
-    let exposure = acc0.x;
+    // Exposure plus highlights (acc1.z) and shadows (acc1.y) by the neighborhood.
+    let ev = acc0.x + acc1.y * (1.0 - smoothstep_(0.05, 0.6, base))
+        + acc1.z * smoothstep_(0.4, 0.95, base);
     let temperature = acc0.z;
     let tint = acc0.w;
-    let gain = exp2(vec3f(exposure + temperature, exposure - tint, exposure - temperature));
+    let gain = exp2(vec3f(ev + temperature, ev - tint, ev - temperature));
     var c = working * gain;
     let y = max(dot(plan.luma_vibrance.xyz, c), 1e-6);
     if (acc0.y != 0.0) {
@@ -445,7 +460,11 @@ fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
         working = apply_hsl(working);
     }
     if (plan.mask_count.x > 0.5) {
-        working = apply_masks(working, pixel);
+        var base = 0.0;
+        if (plan.mask_count.w > 0.5) {
+            base = base_tone(cam, pixel);
+        }
+        working = apply_masks(working, pixel, base);
     }
     let out = rows(plan.out0, plan.out1, plan.out2, working);
     let white = plan.wb_white.w;

@@ -607,9 +607,28 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       correction (5 strokes, a portrait shown `DA`) lands on the forehead and face, as
       painted. It only lowers highlights, which masks don't do yet, so it is reported
       under "mask adjustments other than…".
-- Next: highlights/shadows (and clarity, dehaze) as local adjustments (the real
-      catalog's masks use them); spot removal / heal (2 photos); HDR/panorama; AI
-      denoise.
+
+### Slice H: highlights & shadows in masks ✅
+
+- [x] `LocalAdjust { highlights, shadows }` (−100…100). They work like the global
+      process-v2 sliders, keyed on the brightness of the pixel's neighborhood (the
+      tone guide's base layer, after exposure and the shoulder), not on the pixel
+      itself. So a masked face's shine comes down without flattening skin texture.
+      They are weighted by the mask and summed across masks, then added to the mask's
+      exposure.
+      - `RenderPlan::base_tone` is the same base the global local tone uses. The plan
+        now always carries the guide luminance and exposure.
+      - A mask with highlights or shadows makes rendering compute the guide, even
+        with no global local tone.
+- [x] GPU: the same math (mask uniforms carry shadows/highlights, plus a flag for the
+      base lookup). Golden within 1 level on all sample raws. Protocol v18.
+- [x] Develop: Highlights and Shadows sliders in the mask panel.
+- [x] Lightroom: `LocalHighlights2012` / `LocalShadows2012` import (±1 → ±100). The real
+      catalog's face brush (`IMG_7114`, highlights −39) now carries over: it changes
+      only the brushed forehead, nose and cheeks. Its sky mask (`IMG_7086`) uses local
+      color toning, which Safelight masks don't have yet.
+- Next: spot removal / heal (2 photos in the real catalog); local clarity, dehaze and
+      color toning in masks; HDR/panorama; AI denoise.
 
 
 ## Later
