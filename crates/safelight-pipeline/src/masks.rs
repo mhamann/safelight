@@ -327,6 +327,13 @@ pub struct LocalAdjust {
     pub temperature: f32,
     pub tint: f32,
     pub saturation: f32,
+    /// −100…100: mid-tone local contrast, like the global slider.
+    pub clarity: f32,
+    /// −100…100: like the global slider (camera RGB, before white balance).
+    pub dehaze: f32,
+    /// A color cast: hue (degrees) at a strength of 0…100 (luminance kept).
+    pub color_hue: f32,
+    pub color_saturation: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -463,20 +470,58 @@ impl Mask {
 }
 
 /// Masks resolved for a render: per mask, what to evaluate and the adjustment in
-/// render-ready units: exposure (EV), contrast (power), temperature, tint (log₂
-/// gains), saturation, shadows and highlights (EV at full weight).
+/// render-ready units (see [`Adjust`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskPlan {
-    pub masks: Vec<(Mask, [f32; 7])>,
-    /// Some mask has highlights or shadows: rendering needs each pixel's
-    /// neighborhood brightness (the tone guide).
+    pub masks: Vec<(Mask, Adjust)>,
+    /// Some mask has highlights, shadows or clarity: rendering needs each pixel's
+    /// neighborhood (the tone guide).
     pub tone: bool,
+    /// Some mask dehazes (rendering needs the guide's haze map too).
+    pub dehaze: bool,
+}
+
+/// Number of render-ready adjustment values per mask.
+pub const ADJUST: usize = 11;
+
+/// A mask's adjustments in render-ready units, summed over masks per pixel (weighted):
+/// exposure (EV), contrast (power), temperature, tint (log₂ gains), saturation,
+/// shadows and highlights (EV at full weight), clarity (EV per EV of detail), dehaze
+/// (amount), and the color cast as a chroma vector (strength · cos/sin hue).
+pub type Adjust = [f32; ADJUST];
+
+/// What masks need to know about a pixel's neighborhood: its brightness
+/// (display-encoded 0–1) and the pixel's local detail (EV above the neighborhood).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Neighborhood {
+    pub tone: f32,
+    pub detail: f32,
 }
 
 /// Temperature/tint ±100 move the working channels by this much (log₂).
 const WB_RANGE: f32 = 0.4;
 /// Contrast ±100: power around mid-gray of ±this.
 const CONTRAST_RANGE: f32 = 0.35;
+
+/// Linear sRGB → linear Rec.2020 (the working space). Rounded to 6 places; the GPU
+/// shader uses the same numbers.
+pub const SRGB_TO_WORKING: [[f32; 3]; 3] = [
+    [0.627_504, 0.329_275, 0.043_303],
+    [0.069_108, 0.919_519, 0.011_36],
+    [0.016_394, 0.088_011, 0.895_38],
+];
+
+/// What a full-strength color cast multiplies by: the hue (degrees, as on an sRGB
+/// color wheel) as a pastel (halfway to white, so at most about a stop on any
+/// channel), in working RGB, scaled to luminance 1 so brightness is kept.
+pub fn cast_color(hue: f32, luma: [f32; 3]) -> [f32; 3] {
+    let pure = crate::dcp::hsv_to_rgb([hue.rem_euclid(360.0) / 60.0, 1.0, 1.0]);
+    let pastel = pure.map(|v| 0.5 + 0.5 * v);
+    let m = SRGB_TO_WORKING;
+    let rgb = [0, 1, 2].map(|r| m[r][0] * pastel[0] + m[r][1] * pastel[1] + m[r][2] * pastel[2]);
+    let y = (luma[0] * rgb[0] + luma[1] * rgb[1] + luma[2] * rgb[2]).max(1e-6);
+    rgb.map(|v| v / y)
+}
 
 impl MaskPlan {
     /// Brush and detected masks rasterized for a display of `size` (`None` for
@@ -489,12 +534,14 @@ impl MaskPlan {
     }
 
     pub fn new(masks: &[Mask]) -> Option<MaskPlan> {
-        let masks: Vec<(Mask, [f32; 7])> = masks
+        let masks: Vec<(Mask, Adjust)> = masks
             .iter()
             .take(MAX_MASKS)
             .filter(|m| m.adjust != LocalAdjust::default())
             .map(|m| {
                 let a = m.adjust;
+                let strength = (a.color_saturation / 100.0).clamp(0.0, 1.0);
+                let (sin, cos) = a.color_hue.to_radians().sin_cos();
                 (
                     m.clone(),
                     [
@@ -505,40 +552,51 @@ impl MaskPlan {
                         a.saturation / 100.0,
                         a.shadows / 100.0 * crate::develop::SHADOWS_EV,
                         a.highlights / 100.0 * crate::develop::HIGHLIGHTS_EV,
+                        a.clarity.clamp(-100.0, 100.0) / 100.0 * crate::develop::CLARITY_SCALE,
+                        a.dehaze.clamp(-100.0, 100.0) / 100.0,
+                        strength * cos,
+                        strength * sin,
                     ],
                 )
             })
             .collect();
-        let tone = masks.iter().any(|(_, a)| a[5] != 0.0 || a[6] != 0.0);
-        (!masks.is_empty()).then_some(MaskPlan { masks, tone })
+        let tone = masks
+            .iter()
+            .any(|(_, a)| a[5] != 0.0 || a[6] != 0.0 || a[7] != 0.0);
+        let dehaze = masks.iter().any(|(_, a)| a[8] != 0.0);
+        (!masks.is_empty()).then_some(MaskPlan {
+            masks,
+            tone,
+            dehaze,
+        })
     }
 
-    /// Apply to a linear working color (Rec.2020) at display position `p`, whose
-    /// neighborhood's brightness (display-encoded, 0–1) is `base` (used by highlights
-    /// and shadows).
+    /// The masks' adjustments at display position `p`, weighted and summed (`None`
+    /// where no mask reaches).
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply(
-        &self,
-        working: [f32; 3],
-        p: [f32; 2],
-        size: [f32; 2],
-        luma: [f32; 3],
-        alphas: &[Option<Alpha>],
-        base: f32,
-    ) -> [f32; 3] {
-        let mut acc = [0.0f32; 7];
+    pub fn sum(&self, p: [f32; 2], size: [f32; 2], alphas: &[Option<Alpha>]) -> Option<Adjust> {
+        let mut acc = [0.0f32; ADJUST];
         for (i, (mask, adj)) in self.masks.iter().enumerate() {
             let w = mask.weight_with(p, size, alphas.get(i).and_then(Option::as_ref));
             if w > 0.0 {
-                for k in 0..7 {
+                for k in 0..ADJUST {
                     acc[k] += w * adj[k];
                 }
             }
         }
-        if acc.iter().all(|v| *v == 0.0) {
-            return working;
-        }
+        acc.iter().any(|v| *v != 0.0).then_some(acc)
+    }
+
+    /// Apply summed adjustments (from [`MaskPlan::sum`]; dehaze is applied earlier,
+    /// in camera RGB) to a linear working color (Rec.2020).
+    #[inline]
+    pub fn apply(
+        &self,
+        working: [f32; 3],
+        acc: &Adjust,
+        luma: [f32; 3],
+        hood: Neighborhood,
+    ) -> [f32; 3] {
         let [
             exposure,
             contrast,
@@ -547,12 +605,19 @@ impl MaskPlan {
             saturation,
             shadows,
             highlights,
-        ] = acc;
-        // Exposure, highlights/shadows (by the neighborhood) and white balance:
-        // per-channel gains.
+            clarity,
+            _dehaze,
+            cast_a,
+            cast_b,
+        ] = *acc;
+        // Exposure, highlights/shadows (by the neighborhood), clarity (local detail
+        // at mid-tones) and white balance: per-channel gains.
+        let t = hood.tone;
+        let mid = 1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0);
         let ev = exposure
-            + shadows * crate::local::shadow_weight(base)
-            + highlights * crate::local::highlight_weight(base);
+            + shadows * crate::local::shadow_weight(t)
+            + highlights * crate::local::highlight_weight(t)
+            + clarity * hood.detail * mid;
         let gain = [
             (ev + temperature).exp2(),
             (ev - tint).exp2(),
@@ -573,6 +638,12 @@ impl MaskPlan {
             let y = luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2];
             let k = (1.0 + saturation).max(0.0);
             c = c.map(|v| y + k * (v - y));
+        }
+        // Color cast: toward the hue's color at the same luminance.
+        let strength = (cast_a * cast_a + cast_b * cast_b).sqrt().min(1.0);
+        if strength > 0.0 {
+            let tint = cast_color(cast_b.atan2(cast_a).to_degrees(), luma);
+            c = [0, 1, 2].map(|k| c[k] * (1.0 + strength * (tint[k] - 1.0)));
         }
         c
     }
@@ -669,9 +740,13 @@ mod tests {
         };
         let plan = MaskPlan::new(std::slice::from_ref(&mask)).unwrap();
         let c = [0.3, 0.2, 0.1];
-        let left = plan.apply(c, [0.0, 0.5], [1.0, 1.0], luma, &[], 0.5);
+        let at = |x: f32| {
+            plan.sum([x, 0.5], [1.0, 1.0], &[])
+                .map_or(c, |acc| plan.apply(c, &acc, luma, Neighborhood::default()))
+        };
+        let left = at(0.0);
         assert!((left[0] - left[2]).abs() < 1e-5, "desaturated: {left:?}");
-        let right = plan.apply(c, [1.0, 0.5], [1.0, 1.0], luma, &[], 0.5);
+        let right = at(1.0);
         assert_eq!(right, c, "no effect past the end");
         assert!(
             MaskPlan::new(&[Mask {
@@ -806,7 +881,14 @@ mod tests {
         let plan = MaskPlan::new(std::slice::from_ref(&mask)).unwrap();
         assert!(plan.tone);
         let c = [0.2, 0.2, 0.2];
-        let at = |base: f32, x: f32| plan.apply(c, [x, 0.5], [1.0, 1.0], luma, &[], base)[1];
+        let at = |base: f32, x: f32| {
+            let hood = Neighborhood {
+                tone: base,
+                detail: 0.0,
+            };
+            plan.sum([x, 0.5], [1.0, 1.0], &[])
+                .map_or(c, |acc| plan.apply(c, &acc, luma, hood))[1]
+        };
         // Bright neighborhood: darker; dark one: brighter; mid-gray in between: little.
         assert!(at(0.97, 0.0) < 0.2 * 0.4, "{}", at(0.97, 0.0));
         assert!(at(0.02, 0.0) > 0.2 * 3.5, "{}", at(0.02, 0.0));
@@ -814,7 +896,62 @@ mod tests {
         // Weighted by the mask: none past its end.
         assert_eq!(at(0.97, 1.0), 0.2);
         // Every pixel of a neighborhood gets the same gain, so detail is kept.
-        let bright = plan.apply([0.4; 3], [0.0, 0.5], [1.0, 1.0], luma, &[], 0.97)[1];
+        let acc = plan.sum([0.0, 0.5], [1.0, 1.0], &[]).unwrap();
+        let hood = Neighborhood {
+            tone: 0.97,
+            detail: 0.0,
+        };
+        let bright = plan.apply([0.4; 3], &acc, luma, hood)[1];
         assert!((bright / at(0.97, 0.0) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn color_cast_keeps_luminance_and_dehaze_stays_in_the_mask() {
+        let luma = crate::color::REC2020_TO_XYZ[1];
+        let cast = Mask {
+            shape: MaskShape::Linear {
+                start: [0.0, 0.0],
+                end: [1.0, 0.0],
+            },
+            invert: false,
+            adjust: LocalAdjust {
+                color_hue: 240.0,
+                color_saturation: 50.0,
+                ..Default::default()
+            },
+        };
+        let plan = MaskPlan::new(std::slice::from_ref(&cast)).unwrap();
+        let gray = [0.2, 0.2, 0.2];
+        let acc = plan.sum([0.0, 0.5], [1.0, 1.0], &[]).unwrap();
+        let c = plan.apply(gray, &acc, luma, Neighborhood::default());
+        let y = |c: [f32; 3]| luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2];
+        assert!((y(c) - y(gray)).abs() < 1e-4, "luminance kept");
+        assert!(c[2] > c[1] && c[2] > c[0], "blue: {c:?}");
+
+        // Dehaze in a mask: the render changes only where the mask reaches.
+        // Stripes: dark ones for dehaze to work on, against hazy bright ones.
+        let stripes: Vec<u8> = (0..64 * 8)
+            .flat_map(|i| if i % 8 < 4 { [90u8; 3] } else { [200u8; 3] })
+            .collect();
+        let scene = crate::SceneImage::from_srgb8(64, 8, &stripes, 1);
+        let mut haze = crate::DevelopSettings {
+            masks: vec![Mask {
+                adjust: LocalAdjust {
+                    dehaze: 80.0,
+                    ..Default::default()
+                },
+                ..cast
+            }],
+            ..Default::default()
+        };
+        haze.masks[0].shape = MaskShape::Linear {
+            start: [0.3, 0.0],
+            end: [0.4, 0.0],
+        };
+        let plain = crate::render_srgb8(&scene, &Default::default());
+        let hazed = crate::render_srgb8(&scene, &haze);
+        // Bright stripes (x % 8 ≥ 4) move away from the haze color.
+        assert_ne!(hazed.get_pixel(6, 4), plain.get_pixel(6, 4), "masked");
+        assert_eq!(hazed.get_pixel(62, 4), plain.get_pixel(62, 4), "unmasked");
     }
 }

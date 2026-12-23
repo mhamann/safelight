@@ -3639,6 +3639,7 @@ dependencies = [
 name = "safelight-gpu"
 version = "0.1.0"
 dependencies = [
+ "naga",
  "pollster",
  "safelight-pipeline",
  "wgpu",

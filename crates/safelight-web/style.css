@@ -477,3 +477,13 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .spot.current circle { stroke: #fff; stroke-width: 2; }
 .spot.current .spot-src { stroke-opacity: 0.9; }
 .spot:not(.current) .spot-src, .spot:not(.current) .spot-link { display: none; }
+
+/* Mask color cast: the hue slider with a swatch of the color. */
+.mask-color { display: flex; align-items: center; gap: 8px; }
+.mask-color .dev-slider { flex: 1; }
+.mask-color input[type=range] {
+  background: linear-gradient(to right, hsl(0 80% 50%), hsl(60 80% 50%), hsl(120 80% 50%),
+    hsl(180 80% 50%), hsl(240 80% 50%), hsl(300 80% 50%), hsl(360 80% 50%));
+  border-radius: 3px; height: 4px;
+}
+.hue-swatch { width: 18px; height: 18px; border-radius: 4px; border: 1px solid rgba(255, 255, 255, 0.25); flex: none; }

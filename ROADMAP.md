@@ -667,7 +667,37 @@ two close the most common gaps in Lightroom edits (counted on the real catalog).
       Real catalog: all 12 spots on its 2 photos carry over, each sitting on a skin
       blemish and blending in. Generative ("firefly" patch-match) and brushed heals
       can't be redone and are reported.
-- Next: local clarity, dehaze and color toning in masks; HDR/panorama; AI denoise.
+
+### Slice J: clarity, dehaze & color in masks ✅
+
+- [x] `LocalAdjust { clarity, dehaze, color_hue, color_saturation }`.
+      - Clarity works like the global one (local detail against the tone guide's base,
+        weighted to mid-tones).
+      - Dehaze adds to the global amount where the mask reaches. It acts in camera RGB
+        before white balance, so mask weights are now summed once per pixel, up front
+        (`MaskPlan::sum` → `Adjust`, 11 values), and steer dehaze, tone, clarity and
+        color.
+      - **Color cast:** a hue and an amount. It multiplies toward a pastel of the hue
+        (sRGB color-wheel hue, halfway to white, converted to working RGB with
+        `SRGB_TO_WORKING`), scaled to luminance 1 so brightness is kept. At 100% that's
+        about a stop on one channel. Several masks' casts add as chroma vectors.
+- [x] GPU: masks are 5 vec4s each (uniform block 74 vec4s); the shader sums them up
+      front. Golden within 1 level on all sample raws.
+- [x] New `tests/shaders.rs` validates the WGSL with naga, so a broken shader reports
+      naga's message instead of wgpu's bare "parsing error". (This slice's was the
+      reserved word `cast`.)
+- [x] Develop: Clarity, Dehaze, Color (hue slider with a swatch) and Color amount
+      sliders per mask.
+- [x] Lightroom: `LocalClarity2012`, `LocalDehaze`, `LocalToningHue` /
+      `LocalToningSaturation` import.
+      - Every Lightroom mask adjustment in the real catalog now carries over: its sky
+        mask gives `IMG_7086`'s overcast sky a gentle blue tone.
+      - A first cut reproduced the hue at full saturation and turned that sky magenta.
+        That led to the pastel, sRGB-hue definition.
+      - Still left out: combined masks (3 photos), color grading (1), parametric
+        curve (1), third-party camera profiles (3).
+- Protocol v20.
+- Next: HDR merge, panorama, AI denoise; Lightroom color grading and parametric curve.
 
 
 ## Later

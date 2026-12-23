@@ -383,6 +383,43 @@ fn cases() -> Vec<(&'static str, DevelopSettings)> {
                 ..d()
             },
         ),
+        (
+            "mask clarity, dehaze, color",
+            DevelopSettings {
+                masks: vec![
+                    safelight_pipeline::masks::Mask {
+                        shape: safelight_pipeline::masks::MaskShape::Linear {
+                            start: [0.5, 0.1],
+                            end: [0.5, 0.6],
+                        },
+                        invert: false,
+                        adjust: safelight_pipeline::masks::LocalAdjust {
+                            dehaze: 60.0,
+                            color_hue: 230.0,
+                            color_saturation: 40.0,
+                            ..Default::default()
+                        },
+                    },
+                    safelight_pipeline::masks::Mask {
+                        shape: safelight_pipeline::masks::MaskShape::Radial {
+                            center: [0.5, 0.55],
+                            radius: [0.3, 0.3],
+                            angle: 0.0,
+                            feather: 0.5,
+                        },
+                        invert: false,
+                        adjust: safelight_pipeline::masks::LocalAdjust {
+                            clarity: 70.0,
+                            dehaze: -40.0,
+                            color_hue: 30.0,
+                            color_saturation: 25.0,
+                            ..Default::default()
+                        },
+                    },
+                ],
+                ..d()
+            },
+        ),
         ("detected mask + strokes", {
             use safelight_pipeline::masks::{
                 Alpha, Attached, LocalAdjust, Mask, MaskShape, Stroke, Target,

@@ -52,7 +52,7 @@ struct Plan {
     mask_count: vec4f,
     // Per mask, 4 vec4s: [kind (0 linear, 1 radial), invert, feather, angle°],
     // [geometry], [exposure, contrast, temperature, tint], [saturation, …].
-    masks: array<vec4f, 32>,
+    masks: array<vec4f, 40>,
 }
 
 @group(0) @binding(0) var<uniform> plan: Plan;
@@ -197,18 +197,6 @@ fn smoothstep_(e0: f32, e1: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
-// `RenderPlan::base_tone`: how bright the pixel's neighborhood is (display-encoded).
-fn base_tone(cam: vec3f, pixel: vec2u) -> f32 {
-    let ab = guide_sample(pixel).xy;
-    let y = dot(plan.local_luma.xyz, cam);
-    var l = -20.0;
-    if (y > 0.0) {
-        l = max(log2(y), -20.0);
-    }
-    let base = ab.x * l + ab.y + plan.local_luma.w;
-    return clamp(srgb_encode(shoulder(exp2(base), plan.wb_white.w)), 0.0, 1.0);
-}
-
 // `RenderPlan::local_gain`: scale by the neighborhood's brightness.
 fn local_gain(cam: vec3f, pixel: vec2u) -> f32 {
     if (plan.local_amount.z < 0.5) {
@@ -342,8 +330,8 @@ fn to_working(balanced: vec3f) -> vec3f {
 
 // `masks::Mask::weight`.
 fn mask_weight(i: u32, p: vec2f, size: vec2f) -> f32 {
-    let a = plan.masks[i * 4u];
-    let g = plan.masks[i * 4u + 1u];
+    let a = plan.masks[i * 5u];
+    let g = plan.masks[i * 5u + 1u];
     var w = 0.0;
     if (a.x > 1.5) {
         // Brush: bilinear lookup in this mask's alpha map (`Alpha::sample`).
@@ -385,49 +373,91 @@ fn mask_weight(i: u32, p: vec2f, size: vec2f) -> f32 {
     return w;
 }
 
-// `masks::MaskPlan::apply`; `base` is the neighborhood's brightness.
-fn apply_masks(working: vec3f, pixel: vec2u, base: f32) -> vec3f {
+// `masks::MaskPlan::sum`: the masks' adjustments here, weighted and summed
+// (`masks::Adjust` as three vec4s).
+struct MaskSum {
+    a: vec4f, // exposure, contrast, temperature, tint
+    b: vec4f, // saturation, shadows, highlights, clarity
+    c: vec4f, // dehaze, color cast (2)
+}
+
+fn mask_sum(pixel: vec2u) -> MaskSum {
     let q = vec3f(vec2f(pixel) + 0.5, 1.0);
     let p = vec2f(dot(plan.frame0.xyz, q), dot(plan.frame1.xyz, q));
     let size = vec2f(plan.frame0.w, plan.frame1.w);
-    var acc0 = vec4f(0.0);
-    var acc1 = vec4f(0.0);
+    var sum = MaskSum(vec4f(0.0), vec4f(0.0), vec4f(0.0));
     let n = u32(plan.mask_count.x);
     for (var i = 0u; i < n; i++) {
         let w = mask_weight(i, p, size);
         if (w > 0.0) {
-            acc0 += w * plan.masks[i * 4u + 2u];
-            acc1 += w * plan.masks[i * 4u + 3u];
+            sum.a += w * plan.masks[i * 5u + 2u];
+            sum.b += w * plan.masks[i * 5u + 3u];
+            sum.c += w * plan.masks[i * 5u + 4u];
         }
     }
-    let sat = acc1.x;
-    if (all(acc0 == vec4f(0.0)) && all(acc1 == vec4f(0.0))) {
+    return sum;
+}
+
+// `RenderPlan::neighborhood`: brightness (display-encoded) and the pixel's detail.
+fn neighborhood(cam: vec3f, pixel: vec2u) -> vec2f {
+    let ab = guide_sample(pixel).xy;
+    let y = dot(plan.local_luma.xyz, cam);
+    var l = -20.0;
+    if (y > 0.0) {
+        l = max(log2(y), -20.0);
+    }
+    let base0 = ab.x * l + ab.y;
+    let t = clamp(srgb_encode(shoulder(exp2(base0 + plan.local_luma.w), plan.wb_white.w)), 0.0, 1.0);
+    return vec2f(t, clamp(l - base0, -2.0, 2.0));
+}
+
+// `masks::MaskPlan::apply`; `hood` is `neighborhood`'s.
+fn apply_masks(working: vec3f, m: MaskSum, hood: vec2f) -> vec3f {
+    if (all(m.a == vec4f(0.0)) && all(m.b == vec4f(0.0)) && all(m.c == vec4f(0.0))) {
         return working;
     }
-    // Exposure plus highlights (acc1.z) and shadows (acc1.y) by the neighborhood.
-    let ev = acc0.x + acc1.y * (1.0 - smoothstep_(0.05, 0.6, base))
-        + acc1.z * smoothstep_(0.4, 0.95, base);
-    let temperature = acc0.z;
-    let tint = acc0.w;
+    let t = hood.x;
+    let mid = 1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0);
+    // Exposure, highlights/shadows by the neighborhood, clarity at mid-tones.
+    let ev = m.a.x + m.b.y * (1.0 - smoothstep_(0.05, 0.6, t))
+        + m.b.z * smoothstep_(0.4, 0.95, t) + m.b.w * hood.y * mid;
+    let temperature = m.a.z;
+    let tint = m.a.w;
     let gain = exp2(vec3f(ev + temperature, ev - tint, ev - temperature));
     var c = working * gain;
-    let y = max(dot(plan.luma_vibrance.xyz, c), 1e-6);
-    if (acc0.y != 0.0) {
-        c *= pow(y / 0.18, acc0.y);
+    let luma = plan.luma_vibrance.xyz;
+    let y = max(dot(luma, c), 1e-6);
+    if (m.a.y != 0.0) {
+        c *= pow(y / 0.18, m.a.y);
     }
+    let sat = m.b.x;
     if (sat != 0.0) {
-        let y2 = dot(plan.luma_vibrance.xyz, c);
+        let y2 = dot(luma, c);
         let k = max(1.0 + sat, 0.0);
         c = vec3f(y2) + k * (c - vec3f(y2));
+    }
+    // Color cast (`masks::cast_color`).
+    let strength = min(length(m.c.yz), 1.0);
+    if (strength > 0.0) {
+        var hue = degrees(atan2(m.c.z, m.c.y));
+        hue = hue - floor(hue / 360.0) * 360.0;
+        let pastel = 0.5 + 0.5 * hsv_to_rgb(vec3f(hue / 60.0, 1.0, 1.0));
+        // `masks::SRGB_TO_WORKING`.
+        let rgb = vec3f(
+            dot(vec3f(0.627504, 0.329275, 0.043303), pastel),
+            dot(vec3f(0.069108, 0.919519, 0.01136), pastel),
+            dot(vec3f(0.016394, 0.088011, 0.89538), pastel),
+        );
+        let tone = rgb / max(dot(luma, rgb), 1e-6);
+        c *= vec3f(1.0) + strength * (tone - vec3f(1.0));
     }
     return c;
 }
 
 // The whole pipeline for one pixel: camera RGB → encoded output 0..1.
 // `develop::dehaze`.
-fn dehaze(cam: vec3f, pixel: vec2u) -> vec3f {
+fn dehaze(cam: vec3f, pixel: vec2u, amount: f32) -> vec3f {
     let a = plan.dehaze.xyz;
-    let amount = plan.dehaze.w;
     if (amount >= 0.0) {
         let haze = guide_sample(pixel).zw;
         let y = dot(plan.dehaze_luma.xyz, cam);
@@ -442,9 +472,17 @@ fn dehaze(cam: vec3f, pixel: vec2u) -> vec3f {
 fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
     // Local tone works from the original pixel; dehaze changes what's developed.
     let cam = cam_in;
+    // The masks here (they steer dehaze too).
+    var masked = MaskSum(vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    if (plan.mask_count.x > 0.5) {
+        masked = mask_sum(pixel);
+    }
     var hazeless = cam_in;
     if (plan.dehaze_luma.w > 0.5) {
-        hazeless = dehaze(cam_in, pixel);
+        let amount = clamp(plan.dehaze.w + masked.c.x, -1.0, 1.0);
+        if (amount != 0.0) {
+            hazeless = dehaze(cam_in, pixel, amount);
+        }
     }
     let unclipped = hazeless * plan.wb_white.xyz;
     let clipped = min(unclipped, vec3f(1.0));
@@ -460,11 +498,11 @@ fn develop(cam_in: vec3f, pixel: vec2u) -> vec3f {
         working = apply_hsl(working);
     }
     if (plan.mask_count.x > 0.5) {
-        var base = 0.0;
+        var hood = vec2f(0.0);
         if (plan.mask_count.w > 0.5) {
-            base = base_tone(cam, pixel);
+            hood = neighborhood(cam, pixel);
         }
-        working = apply_masks(working, pixel, base);
+        working = apply_masks(working, masked, hood);
     }
     let out = rows(plan.out0, plan.out1, plan.out2, working);
     let white = plan.wb_white.w;

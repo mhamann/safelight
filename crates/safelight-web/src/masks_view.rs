@@ -587,6 +587,15 @@ pub fn MasksPanel(
                 {slider("Temperature", -100.0, 100.0, 1.0, |m| m.adjust.temperature, |m, v| m.adjust.temperature = v)}
                 {slider("Tint", -100.0, 100.0, 1.0, |m| m.adjust.tint, |m, v| m.adjust.tint = v)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |m| m.adjust.saturation, |m, v| m.adjust.saturation = v)}
+                {slider("Clarity", -100.0, 100.0, 1.0, |m| m.adjust.clarity, |m, v| m.adjust.clarity = v)}
+                {slider("Dehaze", -100.0, 100.0, 1.0, |m| m.adjust.dehaze, |m, v| m.adjust.dehaze = v)}
+                <div class="mask-color">
+                    {slider("Color", 0.0, 359.0, 1.0, |m| m.adjust.color_hue, |m, v| m.adjust.color_hue = v)}
+                    <span class="hue-swatch" style=move || selected_mask().map(|(_, m)| format!(
+                        "background: hsl({}deg 80% 50% / {})", m.adjust.color_hue,
+                        0.15 + 0.85 * m.adjust.color_saturation / 100.0)).unwrap_or_default()></span>
+                </div>
+                {slider("Color amount", 0.0, 100.0, 1.0, |m| m.adjust.color_saturation, |m, v| m.adjust.color_saturation = v)}
                 <Show when=move || matches!(selected_mask(), Some((_, Mask { shape: MaskShape::Radial { .. }, .. })))>
                     {slider("Feather", 0.0, 100.0, 1.0,
                         |m| match m.shape { MaskShape::Radial { feather, .. } => feather * 100.0, _ => 0.0 },

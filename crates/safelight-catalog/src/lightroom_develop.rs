@@ -415,7 +415,7 @@ fn map_settings_in(lua: &Lua, frame: LrFrame) -> MappedDevelop {
         ("crop", matches!(lua.get("HasCrop"), Some(Lua::Bool(true)))),
         ("masks", masks.skipped),
         (
-            "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation",
+            "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation, clarity, dehaze, color",
             masks.partial,
         ),
         ("spot removal (generative or brushed)", spots.skipped),
@@ -485,6 +485,11 @@ fn map_masks(lua: &Lua, frame: LrFrame) -> MappedMasks {
             contrast: local("LocalContrast2012") * 100.0,
             highlights: local("LocalHighlights2012") * 100.0,
             shadows: local("LocalShadows2012") * 100.0,
+            clarity: local("LocalClarity2012") * 100.0,
+            dehaze: local("LocalDehaze") * 100.0,
+            // Hue is an angle: not scaled by the amount (the strength is).
+            color_hue: num(c, "LocalToningHue").unwrap_or(0.0),
+            color_saturation: local("LocalToningSaturation") * 100.0,
             temperature: local("LocalTemperature") * 100.0,
             tint: local("LocalTint") * 100.0,
             saturation: local("LocalSaturation") * 100.0,
@@ -492,15 +497,12 @@ fn map_masks(lua: &Lua, frame: LrFrame) -> MappedMasks {
         let other = [
             "LocalWhites2012",
             "LocalBlacks2012",
-            "LocalClarity2012",
             "LocalTexture",
-            "LocalDehaze",
             "LocalSharpness",
             "LocalLuminanceNoise",
             "LocalMoire",
             "LocalDefringe",
             "LocalHue",
-            "LocalToningSaturation",
             "LocalExposure",
             "LocalContrast",
             "LocalClarity",
@@ -990,7 +992,8 @@ Whites2012 = 6 }
                   LocalExposure2012 = 0.25, LocalSaturation = -0.2, What = "Correction" },
                 { CorrectionActive = true, CorrectionAmount = 0.5,
                   CorrectionMasks = { { MaskInverted = true, MaskSubType = 2, What = "Mask/Image" } },
-                  LocalTemperature = -0.4, LocalClarity2012 = 0.3, LocalShadows2012 = 0.5,
+                  LocalTemperature = -0.4, LocalTexture = 0.3, LocalShadows2012 = 0.5,
+                  LocalToningHue = 243.4, LocalToningSaturation = 0.9, LocalDehaze = 0.2,
                   What = "Correction" },
                 { CorrectionActive = true, CorrectionAmount = 1,
                   CorrectionMasks = { { MaskSubType = 3, MaskSubCategoryID = 12,
@@ -1027,7 +1030,7 @@ Whites2012 = 6 }
             m.unsupported,
             vec![
                 "masks",
-                "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation"
+                "mask adjustments other than exposure, contrast, highlights, shadows, white balance, saturation, clarity, dehaze, color"
             ]
         );
     }

@@ -16,6 +16,8 @@ wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl"
 # Native backends (Metal/Vulkan/DX12) for the golden tests against the CPU pipeline.
 wgpu = { version = "31.0.1" }
 pollster = "0.4.0"
+# Parsing the shaders directly, for readable errors (wgpu only says "parsing error").
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline", default-features = false, features = ["proxy-encode", "raw"] }
 
 [lints]
