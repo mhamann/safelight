@@ -119,7 +119,12 @@ fn main() {
                     ..settings.clone()
                 });
                 let m = compare(&lr, &t);
-                println!("    {} tone ×{k}: ΔE {:.2} (L {:+.1})", p.path.rsplit('/').next().unwrap_or(""), m.0, m.1);
+                println!(
+                    "    {} tone ×{k}: ΔE {:.2} (L {:+.1})",
+                    p.path.rsplit('/').next().unwrap_or(""),
+                    m.0,
+                    m.1
+                );
             }
         }
         let o = compare(&lr, &own);

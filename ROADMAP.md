@@ -1126,8 +1126,32 @@ The Stage 5 crop leftovers.
         blowing out.
 - [x] `lens::VERSION` is in the corrected-proxy cache key, so cached corrected proxies
       are remade.
-- Not yet: amount sliders, manual corrections, lensfun for lenses Adobe lacks (your
-  EF 24mm f/2.8, 260 photos, has no Adobe profile).
+- Not yet: amount sliders, manual corrections. *(lensfun: Slice X.)*
+
+### Slice X: lensfun for lenses Adobe lacks ✅
+
+- [x] **lensfun's database** (CC BY-SA 3.0; not shipped) is read when no Adobe
+      profile matches: `safelight models fetch lensfun` downloads it into the models
+      folder, or a system install (`/opt/homebrew`, `/usr`, lensfun's own updates
+      folder) or `SAFELIGHT_LENSFUN_DIR` is used.
+- [x] Lenses match by EXIF name with or without the maker (`EF24mm f/2.8` →
+      "Canon EF 24mm f/2.8"); among mount variants the fullest calibration wins.
+- [x] Calibrations convert to Adobe's model, so interpolation, sensor-size scaling
+      and the renderer are shared:
+      - Distortion (`ptlens`, `poly3`, `poly5`) and TCA (`linear`, `poly3`) are in
+        Hugin's units (r = 1 at half the short side). `ptlens` needs odd powers, so
+        `Radial` gained r and r³ terms.
+      - `pa` vignetting has r = 1 at the corner.
+      - lensfun models are centered and sized by the frame's diagonal
+        (`LensModel::centered`).
+      - Fisheye and other non-rectilinear lenses get vignetting and TCA only.
+- [x] Tests: the parse and EXIF-name match; vignetting lifts the corner by exactly
+      1 / (1 + k1 + k2 + k3) on the calibration frame and less on APS-C; a line bent
+      by an exaggerated `ptlens` comes out straight to within a pixel.
+- [x] Your EF 24mm f/2.8 (260 photos) is corrected from lensfun's 5D calibration:
+      about 2% barrel, and at f/2.8 a full-frame corner 2¼ stops dark (on the T5i
+      the corner is nearer the middle and lifted much less).
+- `lens::VERSION` is 3.
 
 ## Later
 

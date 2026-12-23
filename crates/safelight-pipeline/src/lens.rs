@@ -11,18 +11,23 @@
 //! `s·(1 + k1·r² + k2·r⁴ + k3·r⁶)`. Corrections apply to the scene-linear sensor
 //! image (unrotated, as profiled), before develop.
 //!
+//! Lenses Adobe hasn't profiled fall back to lensfun's database ([`lensfun`]).
+//!
 //! Profiles come in two XMP spellings, fields as attributes (`stCamera:FocalLength=
 //! "18"`) or as elements (`<stCamera:FocalLength>18</…>`); elements are rewritten as
 //! attributes before reading.
 
 /// Bump when corrections change, so cached corrected images are remade.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::develop::SceneImage;
+
+mod lensfun;
+pub use lensfun::{LENSFUN_DB_URL, default_lensfun_dirs, lensfun_database};
 
 /// One measured setting of a lens profile.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,7 +64,7 @@ impl Chromatic {
 }
 
 /// A radial model: center and focal length (fractions of the long edge) and three
-/// coefficients.
+/// coefficients of r², r⁴ and r⁶ (Adobe's), plus r and r³ (lensfun's `ptlens`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Radial {
     pub cx: f32,
@@ -67,6 +72,7 @@ pub struct Radial {
     pub fx: f32,
     pub fy: f32,
     pub k: [f32; 3],
+    pub odd: [f32; 2],
 }
 
 impl Radial {
@@ -78,12 +84,18 @@ impl Radial {
             fx: l(a.fx, b.fx),
             fy: l(a.fy, b.fy),
             k: [l(a.k[0], b.k[0]), l(a.k[1], b.k[1]), l(a.k[2], b.k[2])],
+            odd: [l(a.odd[0], b.odd[0]), l(a.odd[1], b.odd[1])],
         }
     }
 
     #[inline]
     fn poly(&self, r2: f32) -> f32 {
-        1.0 + r2 * (self.k[0] + r2 * (self.k[1] + r2 * self.k[2]))
+        let even = 1.0 + r2 * (self.k[0] + r2 * (self.k[1] + r2 * self.k[2]));
+        if self.odd == [0.0; 2] {
+            even
+        } else {
+            even + r2.sqrt() * (self.odd[0] + r2 * self.odd[1])
+        }
     }
 }
 
@@ -98,6 +110,9 @@ pub struct LensModel {
     /// Crop factor of the photo's camera, when known ([`LensModel::for_photo`]): a
     /// profile measured on another sensor size is scaled to it.
     pub photo_format: Option<f32>,
+    /// lensfun's convention: the models are centered on the frame and their focal
+    /// lengths are in units of the frame's diagonal (not the long edge).
+    pub centered: bool,
 }
 
 /// All of a lens profile's measurements.
@@ -105,6 +120,8 @@ pub struct LensModel {
 pub struct LensProfile {
     pub name: String,
     entries: Vec<Entry>,
+    /// See [`LensModel::centered`].
+    centered: bool,
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
@@ -183,6 +200,7 @@ fn radial(tag: &str, prefix: &str) -> Option<Radial> {
             attr_f(tag, &format!("{prefix}2")).unwrap_or(0.0),
             attr_f(tag, &format!("{prefix}3")).unwrap_or(0.0),
         ],
+        odd: [0.0; 2],
     })
 }
 
@@ -248,6 +266,7 @@ impl LensProfile {
                             attr_f(rest, "VignetteModelParam2").unwrap_or(0.0),
                             attr_f(rest, "VignetteModelParam3").unwrap_or(0.0),
                         ],
+                        odd: [0.0; 2],
                     }
                 }),
                 chromatic,
@@ -256,6 +275,7 @@ impl LensProfile {
         (!entries.is_empty()).then(|| LensProfile {
             name: name.unwrap_or_default(),
             entries,
+            centered: false,
         })
     }
 
@@ -333,6 +353,7 @@ impl LensProfile {
                 .find(|e| e.focal == below)
                 .map_or(0.0, |e| e.format),
             photo_format: None,
+            centered: self.centered,
         }
     }
 }
@@ -364,16 +385,42 @@ impl LensModel {
     /// sensor sees the photo as the middle of its frame: positions scale by the ratio
     /// of the crop factors about the center.
     fn on_photo(&self, w: f32, h: f32) -> LensModel {
-        let s = match self.photo_format {
-            Some(p) if self.profile_format > 0.0 => (self.profile_format / p).clamp(0.2, 5.0),
-            _ => return *self,
+        let long = w.max(h);
+        // lensfun's models: centered, focal lengths in diagonals (of the profile's
+        // frame, taken to have the photo's shape).
+        let base = if self.centered {
+            let diagonal = w.hypot(h) / long;
+            let (cx, cy) = (0.5 * w / long, 0.5 * h / long);
+            let fix = |r: Radial| Radial {
+                cx,
+                cy,
+                fx: r.fx * diagonal,
+                fy: r.fy * diagonal,
+                ..r
+            };
+            LensModel {
+                distortion: self.distortion.map(fix),
+                vignette: self.vignette.map(fix),
+                chromatic: self.chromatic.map(|c| Chromatic {
+                    red: fix(c.red),
+                    blue: fix(c.blue),
+                    ..c
+                }),
+                centered: false,
+                ..*self
+            }
+        } else {
+            *self
+        };
+        let s = match base.photo_format {
+            Some(p) if base.profile_format > 0.0 => (base.profile_format / p).clamp(0.2, 5.0),
+            _ => return base,
         };
         if (s - 1.0).abs() < 0.02 {
-            return *self;
+            return base;
         }
         // The profile's frame, in the photo's pixels: long edge, and where the
         // photo's corner sits in it.
-        let long = w.max(h);
         let frame = long / s;
         let (ox, oy) = ((w / s - w) / 2.0, (h / s - h) / 2.0);
         let map = |r: Radial| Radial {
@@ -381,18 +428,18 @@ impl LensModel {
             cy: (r.cy * frame - oy) / long,
             fx: r.fx * frame / long,
             fy: r.fy * frame / long,
-            k: r.k,
+            ..r
         };
         LensModel {
-            distortion: self.distortion.map(map),
-            vignette: self.vignette.map(map),
-            chromatic: self.chromatic.map(|c| Chromatic {
+            distortion: base.distortion.map(map),
+            vignette: base.vignette.map(map),
+            chromatic: base.chromatic.map(|c| Chromatic {
                 red: map(c.red),
                 blue: map(c.blue),
                 ..c
             }),
             photo_format: None,
-            ..*self
+            ..base
         }
     }
 
@@ -605,7 +652,7 @@ fn index(dirs: &[PathBuf]) -> HashMap<String, Vec<PathBuf>> {
 }
 
 /// The installed profile for an EXIF lens name (`EF50mm f/1.8 II`...). Raw profiles
-/// are preferred over JPEG ones; looked up once per lens.
+/// are preferred over JPEG ones, and Adobe's over lensfun's; looked up once per lens.
 pub fn find_lens(lens: &str) -> Option<Arc<LensProfile>> {
     static INDEX: OnceLock<HashMap<String, Vec<PathBuf>>> = OnceLock::new();
     static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<LensProfile>>>>> = OnceLock::new();
@@ -622,10 +669,13 @@ pub fn find_lens(lens: &str) -> Option<Arc<LensProfile>> {
     let mut candidates = index.get(&key).cloned().unwrap_or_default();
     // "- RAW" profiles first.
     candidates.sort_by_key(|p| !p.to_string_lossy().contains("RAW"));
-    let found = candidates.iter().find_map(|p| {
-        let xml = std::fs::read_to_string(p).ok()?;
-        LensProfile::parse(&xml).map(Arc::new)
-    });
+    let found = candidates
+        .iter()
+        .find_map(|p| {
+            let xml = std::fs::read_to_string(p).ok()?;
+            LensProfile::parse(&xml).map(Arc::new)
+        })
+        .or_else(|| lensfun::find(lens));
     cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -833,6 +883,7 @@ mod tests {
             chromatic: Some(c),
             profile_format: 0.0,
             photo_format: None,
+            centered: false,
         };
         let long = 600.0;
         // Where each channel's edge is: green radius R; red and blue as the model maps.

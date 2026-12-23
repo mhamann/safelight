@@ -25,6 +25,20 @@ fn main() {
         image::load_from_memory(&e.bytes).unwrap().to_rgb8()
     };
     let (off, on) = (render(false), render(true));
+    // FULL=1: the whole frames, downscaled, side by side.
+    if std::env::var_os("FULL").is_some() {
+        let small = |img: &image::RgbImage| {
+            let w = 900;
+            let h = img.height() * w / img.width();
+            image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle)
+        };
+        let (a2, b2) = (small(&off), small(&on));
+        let mut out = image::RgbImage::new(a2.width() * 2 + 10, a2.height());
+        image::imageops::replace(&mut out, &a2, 0, 0);
+        image::imageops::replace(&mut out, &b2, (a2.width() + 10) as i64, 0);
+        out.save(&a[2]).unwrap();
+        return;
+    }
     let (cw, ch) = (300, 220);
     let corner = |img: &image::RgbImage| {
         let c = image::imageops::crop_imm(img, 20, 20, cw, ch).to_image();

@@ -3650,6 +3650,7 @@ dependencies = [
 name = "safelight-pipeline"
 version = "0.1.0"
 dependencies = [
+ "directories",
  "half",
  "image",
  "rawler",

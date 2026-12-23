@@ -38,7 +38,8 @@ enum ModelsAction {
     List,
     /// Download a model (checksum-verified): `u2netp` (4.6 MB, the default) or `isnet`
     /// (179 MB, cleaner edges, slower) for Subject masks, `people` (32 MB) for People
-    /// masks, `scunet` (77 MB) for AI denoise.
+    /// masks, `scunet` (77 MB) for AI denoise, `lensfun` (lensfun's lens database, CC
+    /// BY-SA 3.0) for lenses Adobe hasn't profiled.
     Fetch {
         #[arg(default_value = "u2netp")]
         name: String,
@@ -385,6 +386,48 @@ fn default_catalog() -> Result<PathBuf> {
     Ok(dirs.data_dir().join("catalog.sqlite"))
 }
 
+/// Download lensfun's database into `dir/lensfun` (replacing an older one): a
+/// tar.bz2 of XML files, unpacked with the system's `tar`.
+fn fetch_lensfun(dir: &Path, url: &str) -> Result<PathBuf> {
+    let target = dir.join("lensfun");
+    let part = dir.join("lensfun.part");
+    let _ = std::fs::remove_dir_all(&part);
+    std::fs::create_dir_all(&part)?;
+    let archive = part.join("db.tar.bz2");
+    let ok = std::process::Command::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--output",
+        ])
+        .arg(&archive)
+        .arg(url)
+        .status()
+        .context("running curl")?
+        .success();
+    anyhow::ensure!(ok, "downloading {url} failed");
+    let ok = std::process::Command::new("tar")
+        .arg("-xjf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&part)
+        .status()
+        .context("running tar")?
+        .success();
+    anyhow::ensure!(ok, "unpacking {} failed", archive.display());
+    std::fs::remove_file(&archive)?;
+    let xml = std::fs::read_dir(&part)?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "xml"))
+        .count();
+    anyhow::ensure!(xml > 0, "{url} held no lens database");
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::rename(&part, &target)?;
+    Ok(target)
+}
+
 fn models(action: Option<ModelsAction>) -> Result<()> {
     let dir = safelight_segment::models_dir();
     match action.unwrap_or(ModelsAction::List) {
@@ -437,9 +480,24 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
                     "-"
                 },
             );
+            match safelight_pipeline::lens::lensfun_database() {
+                Some(d) => println!(
+                    "  lensfun             installed  lens corrections Adobe lacks ({})",
+                    d.display()
+                ),
+                None => println!(
+                    "  lensfun    ~0.5 MB  -          lens corrections Adobe lacks (lensfun's database)"
+                ),
+            }
             if used.is_none() {
                 println!("No subject model installed: run `safelight models fetch`.");
             }
+        }
+        ModelsAction::Fetch { name } if name == "lensfun" => {
+            let url = safelight_pipeline::lens::LENSFUN_DB_URL;
+            println!("Downloading lensfun's lens database (CC BY-SA 3.0) from {url}");
+            let path = fetch_lensfun(&dir, url)?;
+            println!("Installed {}", path.display());
         }
         ModelsAction::Fetch { name } if name == "scunet" || name == "people" => {
             let files: &[safelight_segment::ModelFile] = if name == "people" {
@@ -465,7 +523,7 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
                 .iter()
                 .find(|m| m.name == name)
                 .with_context(|| {
-                    format!("unknown model {name} (u2netp, isnet, scunet or people)")
+                    format!("unknown model {name} (u2netp, isnet, scunet, people or lensfun)")
                 })?;
             if !dir.join(spec.file).is_file() {
                 println!(
