@@ -7,7 +7,7 @@ use safelight_core::{Flag, GridItem};
 use safelight_protocol::{GRID_EDGE, preview_url};
 
 use crate::state::{App, View};
-use crate::util::{stars, visible_span};
+use crate::util::{self, stars, visible_span};
 
 /// Rows rendered above and below the viewport.
 const OVERSCAN_ROWS: usize = 3;
@@ -126,6 +126,9 @@ pub fn Grid(app: App) -> impl IntoView {
     }
 }
 
+/// How long a press selects instead of opening (ms).
+const LONG_PRESS_MS: i32 = 450;
+
 #[component]
 fn Thumb(app: App, cell: Cell) -> impl IntoView {
     let Cell {
@@ -139,6 +142,12 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
     let top = PADDING + (index / cols) as f64 * size as f64;
     let src = preview_url(id, GRID_EDGE, item.preview_rev);
     let rejected = item.flag == Flag::Reject;
+    // A touch in progress (its ticket; 0: none), where it started, whether the last
+    // pointer was a finger or pen, and whether it became a long press.
+    let pressing = StoredValue::new(0u32);
+    let start = StoredValue::new((0i32, 0i32));
+    let touch = StoredValue::new(false);
+    let long_pressed = StoredValue::new(false);
 
     view! {
         <div
@@ -150,10 +159,56 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
             style:top=format!("{top}px")
             style:width=format!("{size}px")
             style:height=format!("{size}px")
-            on:click=move |ev| app.click_photo(index, &ev)
+            // Touch: a tap opens the photo, a long press selects it (a mouse clicks to
+            // select and double-clicks to open).
+            on:pointerdown=move |ev: web_sys::PointerEvent| {
+                let by_touch = ev.pointer_type() != "mouse";
+                touch.set_value(by_touch);
+                long_pressed.set_value(false);
+                if !by_touch {
+                    return;
+                }
+                start.set_value((ev.client_x(), ev.client_y()));
+                let ticket = pressing.get_value().wrapping_add(1).max(1);
+                pressing.set_value(ticket);
+                util::set_timeout(LONG_PRESS_MS, move || {
+                    // (The cell may be gone by now: scrolled away.)
+                    if pressing.try_get_value() == Some(ticket) {
+                        pressing.set_value(0);
+                        long_pressed.set_value(true);
+                        app.toggle_select(index);
+                        if let Some(w) = web_sys::window() {
+                            let _ = w.navigator().vibrate_with_duration(15);
+                        }
+                    }
+                });
+            }
+            on:pointermove=move |ev: web_sys::PointerEvent| {
+                let (x, y) = start.get_value();
+                let moved = (ev.client_x() - x).abs().max((ev.client_y() - y).abs());
+                if pressing.get_value() != 0 && moved > 10 {
+                    pressing.set_value(0);
+                }
+            }
+            on:pointerup=move |_| pressing.set_value(0)
+            on:pointercancel=move |_| pressing.set_value(0)
+            on:contextmenu=move |ev| {
+                if touch.get_value() {
+                    ev.prevent_default();
+                }
+            }
+            on:click=move |ev| {
+                if !touch.get_value() {
+                    app.click_photo(index, &ev);
+                } else if !long_pressed.get_value() {
+                    app.open_photo(index);
+                }
+                long_pressed.set_value(false);
+            }
             on:dblclick=move |_| {
-                app.focus.set(Some(index));
-                app.view.set(View::Loupe);
+                if !touch.get_value() {
+                    app.open_photo(index);
+                }
             }
         >
             <img src=src decoding="async" draggable="false" alt="" />

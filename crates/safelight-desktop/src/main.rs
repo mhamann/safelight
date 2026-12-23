@@ -87,7 +87,9 @@ fn main() {
             let catalog = default_catalog()?;
             let web = web_dir(app.path().resource_dir().ok());
             if web.is_none() {
-                tracing::error!("the web app isn't built: run `trunk build` in crates/safelight-web");
+                tracing::error!(
+                    "the web app isn't built: run `trunk build` in crates/safelight-web"
+                );
             }
             let token = secret();
             let port = start_server(catalog, web, token.clone())?;

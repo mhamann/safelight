@@ -277,6 +277,25 @@ impl App {
         }
     }
 
+    /// Add a photo to the selection, or take it out (a long press on a phone).
+    pub fn toggle_select(&self, index: usize) {
+        let Some(id) = self.items.with_untracked(|v| v.get(index).map(|i| i.id)) else {
+            return;
+        };
+        self.selection.update(|s| {
+            if !s.remove(&id) {
+                s.insert(id);
+            }
+        });
+        self.focus.set(Some(index));
+    }
+
+    /// Open a photo in the loupe (a double click, or a tap on a phone).
+    pub fn open_photo(&self, index: usize) {
+        self.focus.set(Some(index));
+        self.view.set(View::Loupe);
+    }
+
     pub fn focus_index(&self, index: usize) {
         if index < self.items.with_untracked(Vec::len) {
             self.focus.set(Some(index));
