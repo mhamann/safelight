@@ -58,10 +58,11 @@ fn summary_from_row(r: &Row) -> rusqlite::Result<PhotoSummary> {
 
 fn order_clause(sort: SortOrder) -> &'static str {
     match sort {
-        SortOrder::CaptureTime => "p.capture_time IS NULL, p.capture_time, f.name",
-        SortOrder::CaptureTimeDesc => "p.capture_time IS NULL, p.capture_time DESC, f.name",
-        SortOrder::FileName => "f.name, p.capture_time",
-        SortOrder::Rating => "p.rating DESC, p.capture_time",
+        // (Each ends with the id, so pages of a query never overlap or skip.)
+        SortOrder::CaptureTime => "p.capture_time IS NULL, p.capture_time, f.name, p.id",
+        SortOrder::CaptureTimeDesc => "p.capture_time IS NULL, p.capture_time DESC, f.name, p.id",
+        SortOrder::FileName => "f.name, p.capture_time, p.id",
+        SortOrder::Rating => "p.rating DESC, p.capture_time, p.id",
         SortOrder::ImportOrder => "p.id",
     }
 }
@@ -551,5 +552,58 @@ mod tests {
             (detail.summary.width, detail.summary.height),
             (Some(96), Some(64))
         );
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use crate::test_util::write_jpeg;
+    use crate::{Catalog, ScanOptions};
+    use safelight_core::{PhotoFilter, SortOrder};
+
+    /// Pages of a query, put together, are the whole query: no overlap, no gaps, even
+    /// with ties in the sort (all these photos lack a capture time).
+    #[test]
+    fn pages_cover_the_query_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Pictures");
+        for i in 0..7u8 {
+            write_jpeg(&lib.join(format!("same-{i}.jpg")), i + 1);
+        }
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&lib, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        for sort in [
+            SortOrder::CaptureTime,
+            SortOrder::CaptureTimeDesc,
+            SortOrder::FileName,
+            SortOrder::Rating,
+            SortOrder::ImportOrder,
+        ] {
+            let all: Vec<_> = cat
+                .grid(&PhotoFilter {
+                    sort,
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            let mut paged = Vec::new();
+            for offset in (0..7).step_by(3) {
+                paged.extend(
+                    cat.grid(&PhotoFilter {
+                        sort,
+                        limit: Some(3),
+                        offset: Some(offset),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into_iter()
+                    .map(|i| i.id),
+                );
+            }
+            assert_eq!(paged, all, "{sort:?}");
+        }
     }
 }

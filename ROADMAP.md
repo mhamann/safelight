@@ -83,7 +83,7 @@ Remaining for Stage 2:
 - [x] Session list + "sign out other devices" in the UI; per-user permissions (viewer vs. editor). *(Stage 7 Slice AK.)*
 - [x] Embed the built web app in the server binary (single-file deploy). *(Stage 7 Slice AD.)*
 - [x] Filmstrip (Stage 4, Slice D). Compare/survey views (side-by-side culling) build on it.
-- [ ] Page grid results for very large libraries (>100k) instead of one response.
+- [x] Page grid results for very large libraries (>100k) instead of one response. *(Stage 7 Slice AL.)*
 - [x] Phone layout. *(Stage 7 Slice AB.)*
 - [x] Exclude-folder setting (e.g. app cache folders like `LightCraft Library/thumbs`). *(Stage 7 Slice AE.)*
 
@@ -1424,6 +1424,17 @@ Lightroom edits that use them carry over):
 - [x] Test: a viewer can list photos but rating is refused; an account with two
       devices lists both, signs the other out, and that one can no longer connect.
 - Protocol 35.
+
+### Slice AL: paged grid ✅
+
+- [x] The web app loads the grid 10,000 photos at a time: the first page shows at
+      once, the rest are appended (focus follows the photo you were on when it
+      arrives; the selection keeps only what's still shown).
+- [x] Every sort ends with the photo id, so pages never overlap or skip on ties.
+- [x] Measured on a synthetic 120,285-photo library: a first page in 0.11 s, the
+      middle and last pages in 0.17 s (the whole list in 0.21 s server-side; the
+      win is not sending and decoding megabytes before showing anything).
+- [x] Test: pages put together equal the whole query for every sort, with ties.
 
 ## Findings log
 

@@ -160,36 +160,73 @@ impl App {
         f
     }
 
-    /// Run the grid query, keeping focus on the same photo if it's still there.
+    /// Run the grid query, keeping focus on the same photo if it's still there. Big
+    /// libraries arrive in pages: the first shows at once, the rest are appended.
     pub fn reload(&self, filter: PhotoFilter) {
+        const PAGE: u32 = 10_000;
         let app = *self;
         let generation = self.query_gen.get_untracked().wrapping_add(1);
         self.query_gen.set(generation);
         self.loading.set(true);
         leptos::task::spawn_local(async move {
-            let result = api::request(Request::Grid { filter }).await;
-            if app.query_gen.get_untracked() != generation {
-                return; // a newer query superseded this one
+            let want = app
+                .pending_focus
+                .get_untracked()
+                .or(app.focused_item().map(|i| i.id));
+            let mut offset = 0u32;
+            let mut found_focus = false;
+            loop {
+                let page = PhotoFilter {
+                    limit: Some(PAGE),
+                    offset: Some(offset),
+                    ..filter.clone()
+                };
+                let result = api::request(Request::Grid { filter: page }).await;
+                if app.query_gen.get_untracked() != generation {
+                    return; // a newer query superseded this one
+                }
+                let items = match result {
+                    Ok(Response::Grid { items }) => items,
+                    Ok(other) => {
+                        leptos::logging::error!("unexpected response: {other:?}");
+                        break;
+                    }
+                    Err(e) => {
+                        leptos::logging::error!("grid query failed: {e}");
+                        break;
+                    }
+                };
+                let n = items.len() as u32;
+                let at = want.and_then(|id| items.iter().position(|i| i.id == id));
+                if offset == 0 {
+                    app.loading.set(false);
+                    app.items.set(items);
+                    app.focus.set(match at {
+                        Some(i) => Some(i),
+                        None if n == 0 => None,
+                        None => Some(0),
+                    });
+                } else {
+                    app.items.update(|v| v.extend(items));
+                    if let Some(i) = at.filter(|_| !found_focus) {
+                        app.focus.set(Some(offset as usize + i));
+                    }
+                }
+                found_focus |= at.is_some();
+                if n < PAGE {
+                    break;
+                }
+                offset += n;
             }
             app.loading.set(false);
-            match result {
-                Ok(Response::Grid { items }) => {
-                    let focused_id = app
-                        .pending_focus
-                        .get_untracked()
-                        .or(app.focused_item().map(|i| i.id));
-                    app.pending_focus.set(None);
-                    let new_focus = focused_id
-                        .and_then(|id| items.iter().position(|i| i.id == id))
-                        .or(if items.is_empty() { None } else { Some(0) });
-                    let ids: HashSet<PhotoId> = items.iter().map(|i| i.id).collect();
-                    app.selection.update(|s| s.retain(|id| ids.contains(id)));
-                    app.items.set(items);
-                    app.focus.set(new_focus);
-                }
-                Ok(other) => leptos::logging::error!("unexpected response: {other:?}"),
-                Err(e) => leptos::logging::error!("grid query failed: {e}"),
+            if found_focus || want.is_none() {
+                app.pending_focus.set(None);
             }
+            // The selection keeps only what's still shown.
+            let ids: HashSet<PhotoId> = app
+                .items
+                .with_untracked(|v| v.iter().map(|i| i.id).collect());
+            app.selection.update(|s| s.retain(|id| ids.contains(id)));
         });
     }
 
