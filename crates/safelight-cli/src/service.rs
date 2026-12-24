@@ -126,12 +126,28 @@ pub fn install(spec: &Spec) -> Result<String> {
         let plist = plist_path()?;
         std::fs::create_dir_all(plist.parent().expect("has a parent"))?;
         let target = format!("gui/{}", uid()?);
-        // Replace a running one.
-        let _ = run(Command::new("launchctl").args(["bootout", &format!("{target}/{LABEL}")]));
+        // Replace a running one, waiting until it's gone (bootstrapping while it's
+        // still unloading fails with an I/O error).
+        let service = format!("{target}/{LABEL}");
+        if run(Command::new("launchctl").args(["bootout", &service])).is_ok() {
+            for _ in 0..50 {
+                if run(Command::new("launchctl").args(["print", &service])).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         std::fs::write(&plist, launchd_plist(spec, &log_dir.join("server.log")))?;
-        run(Command::new("launchctl")
-            .args(["bootstrap", &target])
-            .arg(&plist))?;
+        // (Retried once: launchd can still be settling.)
+        let bootstrap = || {
+            run(Command::new("launchctl")
+                .args(["bootstrap", &target])
+                .arg(&plist))
+        };
+        if bootstrap().is_err() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            bootstrap()?;
+        }
         Ok(format!(
             "installed {} (log: {})",
             plist.display(),
