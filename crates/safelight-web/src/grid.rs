@@ -115,7 +115,9 @@ pub fn Grid(app: App) -> impl IntoView {
             <div class="grid-inner" style:height=total_height>
                 <For
                     each=move || visible.get()
-                    key=|c| (c.index, c.cols, c.size, c.item.id, c.item.rating, c.item.flag, c.item.color_label, c.item.preview_rev, c.item.edited)
+                    // Keyed by place and photo only: changes update a cell in place
+                    // (rebuilding it blanked its picture).
+                    key=|c| (c.index, c.cols, c.size, c.item.id)
                     children=move |c| view! { <Thumb app=app cell=c /> }
                 />
             </div>
@@ -156,8 +158,14 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
     let id = item.id;
     let left = PADDING + (index % cols) as f64 * size as f64;
     let top = PADDING + (index / cols) as f64 * size as f64;
-    let src = preview_url(id, GRID_EDGE, item.preview_rev);
-    let rejected = item.flag == Flag::Reject;
+    // This photo as it is now (rating, flag, preview...).
+    let live = Memo::new(move |_| {
+        app.items
+            .with(|v| v.get(index).filter(|i| i.id == id).cloned())
+            .unwrap_or_else(|| item.clone())
+    });
+    let src = Signal::derive(move || preview_url(id, GRID_EDGE, live.with(|i| i.preview_rev)));
+    let rejected = move || live.with(|i| i.flag == Flag::Reject);
     // A touch in progress (its ticket; 0: none), where it started, whether the last
     // pointer was a finger or pen, and whether it became a long press.
     let pressing = StoredValue::new(0u32);
@@ -240,8 +248,8 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
                 }
             }
         >
-            <img src=src decoding="async" draggable="false" alt="" />
-            <ThumbMeta item=item />
+            <crate::util::SteadyImg src=src />
+            {move || view! { <ThumbMeta item=live.get() /> }}
         </div>
     }
 }

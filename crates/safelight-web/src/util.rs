@@ -138,3 +138,32 @@ mod tests {
         assert_eq!(keep_in_view(0.0, 100.0, 0.0, 150.0, 100.0), Some(0.0));
     }
 }
+
+/// An `<img>` whose picture never blanks when its source changes: the new picture is
+/// loaded off-screen and swapped in once ready, so the old one stays up meanwhile (a
+/// regenerated preview after an edit, for instance). If loads finish out of order,
+/// only the latest source is shown.
+#[leptos::component]
+pub fn SteadyImg(#[prop(into)] src: leptos::prelude::Signal<String>) -> impl leptos::IntoView {
+    use leptos::prelude::*;
+    let shown = RwSignal::new(src.get_untracked());
+    Effect::new(move |_| {
+        let next = src.get();
+        if next == shown.get_untracked() {
+            return;
+        }
+        let Ok(img) = web_sys::HtmlImageElement::new() else {
+            shown.set(next);
+            return;
+        };
+        let target = next.clone();
+        let onload = Closure::once_into_js(move || {
+            if src.try_get_untracked().as_ref() == Some(&target) {
+                let _ = shown.try_set(target);
+            }
+        });
+        img.set_onload(Some(onload.unchecked_ref()));
+        img.set_src(&next);
+    });
+    view! { <img src=move || shown.get() decoding="async" draggable="false" alt="" /> }
+}

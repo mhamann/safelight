@@ -12,7 +12,7 @@ use wasm_bindgen::closure::Closure;
 
 use crate::grid::ThumbMeta;
 use crate::state::{App, Source, View};
-use crate::util::{base_name, keep_in_view, visible_span};
+use crate::util::{SteadyImg, base_name, keep_in_view, visible_span};
 
 /// Width of one cell (thumbnail plus gap).
 pub const CELL: f64 = 96.0;
@@ -233,7 +233,10 @@ pub fn Filmstrip(app: App) -> impl IntoView {
                     <div class="filmstrip-inner" style:width=total_width>
                         <For
                             each=move || visible.get()
-                            key=|c| (c.index, c.item.id, c.item.rating, c.item.flag, c.item.color_label, c.item.preview_rev, c.item.edited)
+                            // Keyed by place and photo only: a changed rating or preview
+                            // updates the cell in place instead of rebuilding it (which
+                            // blanked its picture: the flicker after every edit).
+                            key=|c| (c.index, c.item.id)
                             children=move |c| view! { <StripCell app=app cell=c /> }
                         />
                     </div>
@@ -248,8 +251,14 @@ fn StripCell(app: App, cell: Cell) -> impl IntoView {
     let Cell { index, item } = cell;
     let id = item.id;
     let left = PADDING + index as f64 * CELL;
-    let src = preview_url(id, GRID_EDGE, item.preview_rev);
-    let rejected = item.flag == Flag::Reject;
+    // This photo as it is now (rating, flag, preview...).
+    let live = Memo::new(move |_| {
+        app.items
+            .with(|v| v.get(index).filter(|i| i.id == id).cloned())
+            .unwrap_or_else(|| item.clone())
+    });
+    let src = Signal::derive(move || preview_url(id, GRID_EDGE, live.with(|i| i.preview_rev)));
+    let rejected = move || live.with(|i| i.flag == Flag::Reject);
     view! {
         <div
             class="strip-cell"
@@ -260,8 +269,8 @@ fn StripCell(app: App, cell: Cell) -> impl IntoView {
             style:width=format!("{CELL}px")
             on:click=move |ev| app.click_photo(index, &ev)
         >
-            <img src=src decoding="async" draggable="false" alt="" />
-            <ThumbMeta item=item />
+            <SteadyImg src=src />
+            {move || view! { <ThumbMeta item=live.get() /> }}
         </div>
     }
 }
