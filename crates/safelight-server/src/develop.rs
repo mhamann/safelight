@@ -194,12 +194,12 @@ impl AppState {
             return Ok(s); // loaded while we waited
         }
         let detail = self.read(move |c| c.photo(id)).await?;
-        let path = detail
-            .files
-            .iter()
-            .find(|f| !f.missing)
-            .map(|f| f.path.clone())
-            .ok_or_else(|| format!("photo {id}: every copy is missing"))?;
+        // (Fetched from the computer it's kept on, if it's only there.)
+        let path = self
+            .read(move |c| c.original(id))
+            .await?
+            .display()
+            .to_string();
         let is_raw = detail.summary.kind.is_raw();
         let orientation = detail.metadata.orientation;
         let metadata = detail.metadata.clone();
@@ -258,12 +258,12 @@ impl AppState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         let detail = self.read(move |c| c.photo(id)).await?;
-        let path = detail
-            .files
-            .iter()
-            .find(|f| !f.missing)
-            .map(|f| f.path.clone())
-            .ok_or_else(|| format!("photo {id}: every copy is missing"))?;
+        // (Fetched from the computer it's kept on, if it's only there.)
+        let path = self
+            .read(move |c| c.original(id))
+            .await?
+            .display()
+            .to_string();
         let is_raw = detail.summary.kind.is_raw();
         let orientation = detail.metadata.orientation;
         let lens = if is_raw {
@@ -713,9 +713,12 @@ pub async fn get_video(
         Ok(d) => d,
         Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
     };
-    let file = detail.files.iter().find(|f| !f.missing);
-    match file.filter(|_| detail.summary.kind.is_video()) {
-        Some(f) => match tower_http::services::ServeFile::new(&f.path)
+    if !detail.summary.kind.is_video() {
+        return (StatusCode::NOT_FOUND, "no such video").into_response();
+    }
+    let file = state.read(move |c| c.original(id)).await;
+    match file.ok() {
+        Some(path) => match tower_http::services::ServeFile::new(&path)
             .oneshot(request)
             .await
         {

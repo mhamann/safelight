@@ -16,7 +16,7 @@ use safelight_pipeline::DevelopSettings;
 use safelight_pipeline::masks::{Alpha, Detect, Target};
 use safelight_pipeline::raw::{self, Demosaicing};
 
-use crate::{Catalog, CatalogError, Result};
+use crate::{Catalog, Result};
 
 /// Long edge of the image detections are made on (and of the stored maps).
 pub const DETECT_EDGE: usize = 512;
@@ -41,14 +41,11 @@ pub struct DetectSource {
 impl Catalog {
     pub fn detect_source(&self, id: PhotoId) -> Result<DetectSource> {
         let detail = self.photo(id)?;
-        let file =
-            detail.files.iter().find(|f| !f.missing).ok_or_else(|| {
-                CatalogError::NotFound(format!("photo {id}: every copy is missing"))
-            })?;
+        let path = self.original(id)?;
         let (hash, _) = self.pixel_source(id)?;
         Ok(DetectSource {
             id,
-            path: PathBuf::from(&file.path),
+            path,
             kind: detail.summary.kind,
             hash,
             metadata: detail.metadata,

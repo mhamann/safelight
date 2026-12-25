@@ -705,23 +705,33 @@ impl Catalog {
             safelight_pipeline::DevelopSettings,
             Option<crate::detect::DetectSource>,
         );
-        let targets: Vec<Target> = self
-            .query(&filter)?
-            .into_iter()
-            .map(|p| {
-                let settings = self.develop_settings(p.id)?;
-                // Detected masks need their detections (made here if not cached), a
-                // profile look its data.
-                let source = if !settings.needs_attachments() {
-                    None
-                } else {
-                    self.detect_source(p.id).ok()
-                };
-                Ok((p.id, PathBuf::from(p.path), p.kind, settings, source))
-            })
-            .collect::<Result<_>>()?;
-        let total = targets.len();
         let mut report = RebuildReport::default();
+        let mut targets: Vec<Target> = Vec::new();
+        for p in self.query(&filter)? {
+            let settings = self.develop_settings(p.id)?;
+            // Detected masks need their detections (made here if not cached), a
+            // profile look its data.
+            let source = if !settings.needs_attachments() {
+                None
+            } else {
+                self.detect_source(p.id).ok()
+            };
+            // Kept on another computer: fetched (and skipped if that can't be done now).
+            let path = if p.path.starts_with("agent:") {
+                match self.original(p.id) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        tracing::info!("photo {}: previews not rebuilt: {e}", p.id);
+                        report.skipped_missing += 1;
+                        continue;
+                    }
+                }
+            } else {
+                PathBuf::from(p.path)
+            };
+            targets.push((p.id, path, p.kind, settings, source));
+        }
+        let total = targets.len();
         let (sender, receiver) = crossbeam_channel::bounded(16);
         let previews_dir = self.previews_dir.clone();
         let conn = &mut self.conn;

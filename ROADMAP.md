@@ -1616,11 +1616,31 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
 - Next: Develop, export and merges for these photos need the original (fetched on
   demand), and edits' previews are re-rendered from it.
 
+### Slice AT: originals on demand ✅
+
+- [x] Everything that needs a photo's pixels (Develop's scenes and editing proxy,
+      export, detection for masks, HDR/panorama/denoise sources, previews re-rendered
+      after an edit, video playback) asks the catalog for `original(id)`: a copy on
+      this server if there is one, else the file fetched from the computer it's kept
+      on. The server registers the fetcher for its catalog
+      (`safelight_catalog::originals::register`).
+- [x] A fetch is an upload from the agent like an import's (resumable, checked against
+      the file's hash) into `catalog.originals/`, named by hash, least recently used
+      out first past 20 GB. One fetch at a time; progress shows as "Fetching IMG_1.CR3
+      from Studio PC". No catalog reads while a fetch waits (the caller holds a
+      connection), so fetches can't starve each other.
+- [x] With the computer away: browsing and organizing work; Develop works for photos
+      opened before (their originals and editing proxies are cached); anything else
+      says the file is kept on a computer that isn't connected. XMP sidecars aren't
+      written beside files kept elsewhere (yet).
+- [x] Test: a kept photo exports and builds its editing proxy (fetched once, cached);
+      after the computer disconnects it still exports, while an unfetched one fails
+      saying the computer isn't connected.
+
 ### Later in this stage
 
-- Originals on demand: fetched from the computer into a size-capped cache when
-  Develop, export or a merge needs them; editing proxies cached for photos opened.
-- An agent-side file watcher; excluding folders on a computer; XMP written back there.
+- An agent-side file watcher (new photos without a Rescan); excluding folders on a
+  computer; XMP written back there; a Windows service rather than a logon entry.
 
 ## Findings log
 

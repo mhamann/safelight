@@ -29,6 +29,7 @@ mod import;
 mod lightroom;
 pub mod lightroom_develop;
 pub mod looks;
+pub mod originals;
 pub mod pano;
 mod query;
 mod scan;

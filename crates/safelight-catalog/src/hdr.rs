@@ -35,10 +35,7 @@ impl Catalog {
                         "photo {id} isn't a raw file: merging needs raws"
                     )));
                 }
-                let file = detail.files.iter().find(|f| !f.missing).ok_or_else(|| {
-                    CatalogError::NotFound(format!("photo {id}: every copy is missing"))
-                })?;
-                Ok(PathBuf::from(&file.path))
+                self.original(id)
             })
             .collect()
     }

@@ -58,6 +58,7 @@ struct Call {
 
 struct Conn {
     serial: u64,
+    name: String,
     hello: AgentHello,
     out: mpsc::Sender<Message>,
     calls: Mutex<HashMap<u32, Call>>,
@@ -100,6 +101,11 @@ impl Agents {
 
     pub(crate) fn is_online(&self, id: i64) -> bool {
         lock(&self.conns).contains_key(&id)
+    }
+
+    /// A connected computer's name.
+    pub(crate) fn name_of(&self, id: i64) -> Option<String> {
+        lock(&self.conns).get(&id).map(|c| c.name.clone())
     }
 }
 
@@ -436,6 +442,7 @@ async fn agent_session(
     let serial = state.agents.serial.fetch_add(1, Ordering::Relaxed);
     let conn = Arc::new(Conn {
         serial,
+        name: agent.name.clone(),
         hello,
         out,
         calls: Mutex::new(HashMap::new()),

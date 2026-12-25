@@ -155,6 +155,16 @@ async fn paired_agent(
     dir: &std::path::Path,
     shared: &std::path::Path,
 ) -> i64 {
+    paired_agent_task(addr, ws, dir, shared).await.0
+}
+
+/// [`paired_agent`], with the task running the agent (abort it to disconnect).
+async fn paired_agent_task(
+    addr: std::net::SocketAddr,
+    ws: &mut Ws,
+    dir: &std::path::Path,
+    shared: &std::path::Path,
+) -> (i64, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = format!("http://{addr}");
     let pairing = tokio::spawn(async move {
@@ -170,7 +180,7 @@ async fn paired_agent(
     config.share(shared).unwrap();
     let path = dir.join("agent.json");
     config.save(&path).unwrap();
-    tokio::spawn(async move { safelight_agent::run(&path).await });
+    let task = tokio::spawn(async move { safelight_agent::run(&path).await });
     // (Pairing itself announces a change too: wait until it's actually connected.)
     for n in 0.. {
         send(ws, 901 + n, Request::Agents).await;
@@ -190,7 +200,7 @@ async fn paired_agent(
         assert!(n < 100, "the agent never connected");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    config.agent_id
+    (config.agent_id, task)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -423,4 +433,82 @@ async fn a_computers_folder_stays_there_and_is_cataloged_here() {
         matches!(finished, Event::ScanFinished { added: 1, .. }),
         "{finished:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn originals_kept_on_a_computer_are_fetched_when_needed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = tmp.path().join("catalog.sqlite");
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &token).await;
+
+    let pictures = tmp.path().join("laptop/Pictures");
+    write_jpeg(&pictures.join("a.jpg"), 1);
+    write_jpeg(&pictures.join("b.jpg"), 2);
+    let (id, agent) = paired_agent_task(addr, &mut ws, &tmp.path().join("laptop"), &pictures).await;
+    let there = pictures.canonicalize().unwrap().display().to_string();
+    send(
+        &mut ws,
+        1,
+        Request::AddAgentFolder {
+            agent: id,
+            path: there,
+        },
+    )
+    .await;
+    response(&mut ws, 1).await;
+    event(&mut ws, |e| matches!(e, Event::ScanFinished { .. })).await;
+    send(
+        &mut ws,
+        2,
+        Request::Grid {
+            filter: Default::default(),
+        },
+    )
+    .await;
+    let Response::Grid { items } = response(&mut ws, 2).await else {
+        panic!()
+    };
+    let (a, b) = (items[0].id, items[1].id);
+    let auth = [("Cookie", cookie(&token))];
+    let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // Export and Develop's editing proxy need the original: it's fetched and cached.
+    let (status, _, jpeg) = get_raw(addr, &format!("/export/{a}?size=64"), &auth).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&jpeg));
+    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    let cached: Vec<_> = std::fs::read_dir(tmp.path().join("catalog.originals"))
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(cached.len(), 1);
+    let (status, _, _) = get_raw(addr, &format!("/proxy/{a}"), &auth).await;
+    assert_eq!(status, 200);
+
+    // With the computer gone, what was fetched still works; the rest says why not.
+    agent.abort();
+    for _ in 0..100 {
+        send(&mut ws, 3, Request::Agents).await;
+        let offline = loop {
+            if let ServerMessage::Response { id: 3, body } = next(&mut ws).await {
+                let Ok(Response::Agents(list)) = body else {
+                    panic!()
+                };
+                break !list[0].online;
+            }
+        };
+        if offline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, _, _) = get_raw(addr, &format!("/export/{a}?size=64"), &auth).await;
+    assert_eq!(status, 200);
+    let (status, _, body) = get_raw(addr, &format!("/export/{b}?size=64"), &auth).await;
+    let body = String::from_utf8_lossy(&body);
+    assert_ne!(status, 200);
+    assert!(body.contains("isn't connected"), "{body}");
 }

@@ -390,9 +390,13 @@ impl Catalog {
     /// sidecar beside its (first present) file, keeping what else is in it.
     pub fn write_sidecar(&self, id: PhotoId) -> Result<PathBuf> {
         let d = self.photo(id)?;
-        let file =
-            d.files.iter().find(|f| !f.missing).ok_or_else(|| {
-                CatalogError::NotFound(format!("photo {id}: every copy is missing"))
+        // (Sidecars beside files kept on other computers aren't written yet.)
+        let file = d
+            .files
+            .iter()
+            .find(|f| !f.missing && !f.path.starts_with("agent:"))
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!("photo {id}: no copy on this computer"))
             })?;
         let file = Path::new(&file.path);
         let path = sidecar_path(file).unwrap_or_else(|| file.with_extension("xmp"));

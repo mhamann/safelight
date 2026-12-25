@@ -12,6 +12,7 @@ mod agents;
 pub mod auth;
 mod develop;
 mod embedded;
+pub mod originals;
 mod remote_import;
 
 /// Whether this build carries the web app (see `build.rs`).
@@ -104,6 +105,8 @@ pub struct AppState {
     agents: agents::Agents,
     /// The last survey of a folder on a paired computer (Preview, then Import).
     survey_cache: remote_import::SurveyCache,
+    /// Disk budget for originals fetched from paired computers.
+    originals_cap: std::sync::atomic::AtomicU64,
 }
 
 /// Where editing proxies are cached: next to the catalog, like previews
@@ -127,7 +130,7 @@ impl AppState {
             .map(|_| Catalog::open(catalog).map(Mutex::new))
             .collect::<CatResult<_>>()?;
         let (events, _) = broadcast::channel(1024);
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             catalog_path: catalog.to_path_buf(),
             previews_dir,
             readers,
@@ -146,7 +149,20 @@ impl AppState {
             cancel: AtomicBool::new(false),
             agents: Default::default(),
             survey_cache: Default::default(),
-        }))
+            originals_cap: std::sync::atomic::AtomicU64::new(originals::DEFAULT_CAP_BYTES),
+        });
+        // Photos kept on paired computers: their originals come through this server.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            safelight_catalog::originals::register(
+                catalog,
+                Arc::new(originals::AgentOriginals {
+                    state: Arc::downgrade(&state),
+                    handle,
+                    fetching: Mutex::new(()),
+                }),
+            );
+        }
+        Ok(state)
     }
 
     /// Cap the editing-proxy cache (default 4 GB, about 500 photos).

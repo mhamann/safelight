@@ -47,7 +47,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Who sends an upload's files.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Sender {
+pub(crate) enum Sender {
     Agent(i64),
     /// A browser signed in as this account.
     User(i64),
@@ -172,7 +172,7 @@ impl Upload {
 }
 
 impl Upload {
-    fn new(
+    pub(crate) fn new(
         sender: Sender,
         dir: PathBuf,
         wanted: &[&safelight_protocol::agent::SourceFile],

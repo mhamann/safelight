@@ -69,24 +69,25 @@ pub struct Exported {
 impl Catalog {
     pub fn export_photo(&self, id: PhotoId, opts: &ExportOptions) -> Result<Exported> {
         let detail = self.photo(id)?;
-        let file =
-            detail.files.iter().find(|f| !f.missing).ok_or_else(|| {
-                CatalogError::NotFound(format!("photo {id}: every copy is missing"))
-            })?;
+        // (Fetched from the computer it's kept on, if it's only there.)
+        let original = self.original(id)?;
+        let file_path = original.display().to_string();
         // Videos aren't rendered: they export as they are.
         if detail.summary.kind.is_video() {
             let (width, height) = detail.metadata.display_dimensions().unwrap_or((0, 0));
+            let name = if detail.summary.file_name.is_empty() {
+                format!("{id}.mov")
+            } else {
+                detail.summary.file_name.clone()
+            };
             return Ok(Exported {
-                file_name: std::path::Path::new(&file.path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("{id}.mov")),
-                bytes: std::fs::read(&file.path)?,
+                file_name: name,
+                bytes: std::fs::read(&original)?,
                 width,
                 height,
             });
         }
-        let data = Arc::new(std::fs::read(&file.path)?);
+        let data = Arc::new(std::fs::read(&original)?);
         let mut develop = match &opts.develop {
             Some(d) => d.clone(),
             None => self.develop_settings(id)?,
@@ -101,7 +102,7 @@ impl Catalog {
         }
         let kind = detail.summary.kind;
         let meta = &detail.metadata;
-        let invalid = |e: String| CatalogError::Invalid(format!("{}: {e}", file.path));
+        let invalid = |e: String| CatalogError::Invalid(format!("{file_path}: {e}"));
 
         let mut img = if kind.is_raw() {
             // Half-size demosaic is sharper than full + downscale for small exports, and
