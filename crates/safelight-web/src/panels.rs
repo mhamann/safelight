@@ -16,8 +16,10 @@ pub fn Sidebar(app: App) -> impl IntoView {
     // Folders kept on other computers are labeled with the computer's name.
     Effect::new(move |_| {
         let remote = app.sidebar.with(|s| {
-            s.as_ref()
-                .is_some_and(|s| s.folders.iter().any(|f| f.root_path.starts_with("agent:")))
+            s.as_ref().is_some_and(|s| {
+                s.folders.iter().any(|f| f.root_path.starts_with("agent:"))
+                    || s.excluded.iter().any(|p| p.starts_with("agent:"))
+            })
         });
         if remote && app.agents.with_untracked(Option::is_none) {
             app.load_agents();
@@ -122,7 +124,7 @@ pub fn Sidebar(app: App) -> impl IntoView {
                             let path = p.clone();
                             view! {
                                 <li class="nav-item excluded" title=p.clone()>
-                                    <span class="nav-label">{base_name(p).to_owned()}</span>
+                                    <span class="nav-label">{root_label(p, &app.agents.get().unwrap_or_default())}</span>
                                     <button class="nav-action shown" title="Bring this folder back into the library (rescans)"
                                         on:click=move |_| api::fire(Request::IncludeFolder { path: path.clone() })>"Include"</button>
                                 </li>
@@ -256,8 +258,9 @@ fn exclude_folder(app: App, path: String) {
                 }
                 _ => return,
             };
+        let shown = file_label(&path, &app.agents.get_untracked().unwrap_or_default());
         let mut message = format!(
-            "Leave “{path}” and its subfolders out of the library?\n\n{photos} photo{} only there will be removed from Safelight, and new ones won't be added. The files themselves aren't touched.",
+            "Leave “{shown}” and its subfolders out of the library?\n\n{photos} photo{} only there will be removed from Safelight, and new ones won't be added. The files themselves aren't touched.",
             if photos == 1 { "" } else { "s" }
         );
         if edited > 0 {
@@ -344,7 +347,6 @@ fn folder_items(
             let source = Source::Folder(node.path.clone());
             let s2 = source.clone();
             let excluded_path = node.path.clone();
-            let remote = node.path.starts_with("agent:");
             let name = if node.depth == 0 {
                 root_label(&node.path, agents)
             } else {
@@ -379,13 +381,11 @@ fn folder_items(
                     <span class="twisty-slot">{twisty}</span>
                     <span class="nav-label">{name}</span>
                     <span class="count">{node.count}</span>
-                    {(!remote).then(|| view! {
-                        <button class="nav-action" title="Leave this folder out of the library"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                exclude_folder(app, excluded_path.clone());
-                            }>"⊘"</button>
-                    })}
+                    <button class="nav-action" title="Leave this folder out of the library"
+                        on:click=move |ev| {
+                            ev.stop_propagation();
+                            exclude_folder(app, excluded_path.clone());
+                        }>"⊘"</button>
                 </li>
             })
         })

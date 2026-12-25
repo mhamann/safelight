@@ -10,22 +10,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use notify::{RecursiveMode, Watcher};
+use safelight_protocol::agent::KeptRoot;
 
 const SETTLE: Duration = Duration::from_secs(3);
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// The folders to watch, as the server spells them, shared with the watching thread.
 #[derive(Clone, Default)]
-pub struct Roots(Arc<Mutex<(u64, Vec<String>)>>);
+pub struct Roots(Arc<Mutex<(u64, Vec<KeptRoot>)>>);
 
 impl Roots {
-    pub fn set(&self, roots: Vec<String>) {
+    pub fn set(&self, roots: Vec<KeptRoot>) {
         let mut r = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         r.0 += 1;
         r.1 = roots;
     }
 
-    fn get(&self) -> (u64, Vec<String>) {
+    fn get(&self) -> (u64, Vec<KeptRoot>) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -33,12 +34,23 @@ impl Roots {
     }
 }
 
-fn relevant(path: &Path, root: &Path) -> bool {
+/// Whether a change at `path` in `root` can matter: not hidden, and not in one of the
+/// `excluded` folders.
+fn relevant(path: &Path, root: &Path, excluded: &[PathBuf]) -> bool {
     !path
         .strip_prefix(root)
         .unwrap_or(path)
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        && !excluded.iter().any(|e| path.starts_with(e))
+}
+
+/// A folder being watched.
+struct Watched {
+    /// As the server spells it.
+    given: String,
+    path: PathBuf,
+    excluded: Vec<PathBuf>,
 }
 
 /// Watch `roots` until `changed` is closed, sending a folder (as given) once its changes
@@ -68,26 +80,33 @@ fn run(roots: &Roots, changed: &tokio::sync::mpsc::Sender<String>) -> notify::Re
         }
     })?;
     let mut generation = u64::MAX;
-    // (as given, canonical here)
-    let mut watched: Vec<(String, PathBuf)> = Vec::new();
+    let mut watched: Vec<Watched> = Vec::new();
     // Folders with changes waiting: (folder as given, first change, last change).
     let mut pending: Vec<(String, Instant, Instant)> = Vec::new();
     while !changed.is_closed() {
         let (now_gen, wanted) = roots.get();
         if now_gen != generation {
             generation = now_gen;
-            for (_, path) in &watched {
-                let _ = watcher.unwatch(path);
+            for w in &watched {
+                let _ = watcher.unwatch(&w.path);
             }
             watched.clear();
             for root in wanted {
-                let Ok(path) = safelight_catalog::browse::canonical(Path::new(&root)) else {
+                let Ok(path) = safelight_catalog::browse::canonical(Path::new(&root.path)) else {
                     continue;
                 };
                 match watcher.watch(&path, RecursiveMode::Recursive) {
                     Ok(()) => {
                         tracing::info!("watching {}", path.display());
-                        watched.push((root, path));
+                        watched.push(Watched {
+                            excluded: root
+                                .excluded
+                                .iter()
+                                .map(|rel| safelight_catalog::below(&path, rel))
+                                .collect(),
+                            given: root.path,
+                            path,
+                        });
                     }
                     Err(e) => tracing::warn!("can't watch {}: {e}", path.display()),
                 }
@@ -97,11 +116,12 @@ fn run(roots: &Roots, changed: &tokio::sync::mpsc::Sender<String>) -> notify::Re
             Ok(path) => {
                 let root = watched
                     .iter()
-                    .filter(|(_, p)| path.starts_with(p))
-                    .max_by_key(|(_, p)| p.as_os_str().len());
-                if let Some((given, root)) = root
-                    && relevant(&path, root)
+                    .filter(|w| path.starts_with(&w.path))
+                    .max_by_key(|w| w.path.as_os_str().len());
+                if let Some(w) = root
+                    && relevant(&path, &w.path, &w.excluded)
                 {
+                    let given = &w.given;
                     let now = Instant::now();
                     match pending.iter_mut().find(|(g, _, _)| g == given) {
                         Some(p) => p.2 = now,
@@ -130,10 +150,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hidden_files_below_the_root_dont_count() {
+    fn hidden_and_excluded_files_dont_count() {
         let root = Path::new("/home/a/.photos/Pictures");
-        assert!(relevant(&root.join("2026/a.jpg"), root));
-        assert!(!relevant(&root.join("2026/.a.jpg.part"), root));
-        assert!(!relevant(&root.join(".thumbs/a.jpg"), root));
+        assert!(relevant(&root.join("2026/a.jpg"), root, &[]));
+        assert!(!relevant(&root.join("2026/.a.jpg.part"), root, &[]));
+        assert!(!relevant(&root.join(".thumbs/a.jpg"), root, &[]));
+        let excluded = [root.join("cache")];
+        assert!(!relevant(&root.join("cache/a.jpg"), root, &excluded));
+        assert!(relevant(&root.join("cached/a.jpg"), root, &excluded));
     }
 }

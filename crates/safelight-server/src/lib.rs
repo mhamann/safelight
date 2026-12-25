@@ -449,6 +449,7 @@ impl AppState {
                         state: self.clone(),
                         agent,
                         root: there,
+                        excluded: cat.exclusions_in(&root.path)?,
                         handle: tokio::runtime::Handle::current(),
                     })
                 }
@@ -851,16 +852,20 @@ async fn handle(
                 edited: i.edited,
             }),
         Request::ExcludeFolder { path } => {
+            let excluded = path.clone();
             let count = state
-                .write(move |c| c.exclude_folder(std::path::Path::new(&path)))
+                .write(move |c| c.exclude_folder(std::path::Path::new(&excluded)))
                 .await?;
+            state.exclusions_changed(&path).await;
             state.emit(Event::LibraryChanged);
             Ok(Response::Changed { count })
         }
         Request::IncludeFolder { path } => {
+            let included = path.clone();
             state
-                .write(move |c| c.include_folder(std::path::Path::new(&path)))
+                .write(move |c| c.include_folder(std::path::Path::new(&included)))
                 .await?;
+            state.exclusions_changed(&path).await;
             state.emit(Event::LibraryChanged);
             state.start_rescan()
         }

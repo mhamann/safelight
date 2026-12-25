@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use safelight_core::{DirListing, FileReading, ListedFile, SourceFile};
 
 /// Bump on any incompatible change below.
-pub const AGENT_PROTOCOL: u32 = 4;
+pub const AGENT_PROTOCOL: u32 = 5;
 
 /// First frame on `/agent/pair`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +93,14 @@ pub enum AgentDown {
     Refused(String),
 }
 
+/// A folder on the agent's computer kept in the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptRoot {
+    pub path: String,
+    /// Folders left out, relative to `path` and `/`-separated (`""`: all of it).
+    pub excluded: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentCall {
     /// List a folder (or, with `None`, the starting points: cards and other volumes,
@@ -110,10 +118,10 @@ pub enum AgentCall {
     },
     /// Watch these folders kept in the library (replacing any watched before) and say
     /// `Changed` when files change in one. Answered with `Watching`.
-    Watch { roots: Vec<String> },
-    /// Every photo and video below `root`, a folder kept in the library where it is.
-    /// Answered with `Listed`.
-    ListRoot { root: String },
+    Watch { roots: Vec<KeptRoot> },
+    /// Every photo and video in a folder kept in the library where it is. Answered
+    /// with `Listed`.
+    ListRoot(KeptRoot),
     /// Read these files below `root` for the catalog: hash, and unless the hash is the
     /// one given, metadata, previews (at `preview_edges`) and the XMP sidecar.
     /// Answered with `Readings`, in the same order.

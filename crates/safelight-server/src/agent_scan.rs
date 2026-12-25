@@ -12,7 +12,7 @@ use std::time::Duration;
 use safelight_catalog::{CatalogError, FileSource, Reading, ScanOptions, ScanReport};
 use safelight_core::ListedFile;
 use safelight_protocol::Response;
-use safelight_protocol::agent::{AgentCall, AgentReply};
+use safelight_protocol::agent::{AgentCall, AgentReply, KeptRoot};
 
 use crate::AppState;
 
@@ -26,6 +26,8 @@ pub(crate) struct AgentFiles {
     pub state: Arc<AppState>,
     pub agent: i64,
     pub root: String,
+    /// Folders left out, relative to `root`.
+    pub excluded: Vec<String>,
     pub handle: tokio::runtime::Handle,
 }
 
@@ -35,9 +37,10 @@ impl FileSource for AgentFiles {
         _excluded: &[PathBuf],
         report: &mut ScanReport,
     ) -> safelight_catalog::Result<Vec<ListedFile>> {
-        let call = AgentCall::ListRoot {
-            root: self.root.clone(),
-        };
+        let call = AgentCall::ListRoot(KeptRoot {
+            path: self.root.clone(),
+            excluded: self.excluded.clone(),
+        });
         let reply =
             self.handle.block_on(
                 self.state
@@ -130,26 +133,48 @@ impl AppState {
             },
         )
         .await?;
-        let root = self.write(move |c| c.add_agent_root(agent, &path)).await?;
+        let root = self
+            .write(move |c| {
+                let root = c.add_agent_root(agent, &path)?;
+                // (Asked for by name: no longer left out, if it was.)
+                c.include_folder(&root.path)?;
+                Ok(root)
+            })
+            .await?;
         self.emit(safelight_protocol::Event::LibraryChanged);
         self.watch_agent_roots(agent).await;
         self.start_rescan_of(Some(vec![root.path]))
     }
 
+    /// Excluded folders changed at `path`: if it's on a (connected) paired computer,
+    /// have that watch accordingly.
+    pub(crate) async fn exclusions_changed(self: &Arc<Self>, path: &str) {
+        if let Some((agent, _)) = safelight_catalog::parse_agent_root(path)
+            && self.agents.is_online(agent)
+        {
+            self.watch_agent_roots(agent).await;
+        }
+    }
+
     /// Tell computer `agent` which of its folders to watch.
     async fn watch_agent_roots(self: &Arc<Self>, agent: i64) -> Vec<PathBuf> {
-        let roots: Vec<PathBuf> = match self.read(|c| c.roots()).await {
-            Ok(roots) => roots
-                .into_iter()
-                .filter(|r| r.agent == Some(agent))
-                .map(|r| r.path)
-                .collect(),
-            Err(_) => return Vec::new(),
-        };
-        let there = roots
-            .iter()
-            .filter_map(|r| safelight_catalog::parse_agent_root(&r.to_string_lossy()))
-            .map(|(_, p)| p)
+        let kept = self
+            .read(move |c| {
+                c.roots()?
+                    .into_iter()
+                    .filter(|r| r.agent == Some(agent))
+                    .map(|r| Ok((c.exclusions_in(&r.path)?, r.path)))
+                    .collect::<safelight_catalog::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap_or_default();
+        let roots: Vec<PathBuf> = kept.iter().map(|(_, r)| r.clone()).collect();
+        let there = kept
+            .into_iter()
+            .filter_map(|(excluded, r)| {
+                let (_, path) = safelight_catalog::parse_agent_root(&r.to_string_lossy())?;
+                Some(KeptRoot { path, excluded })
+            })
             .collect();
         if let Err(e) = self
             .call_agent(agent, AgentCall::Watch { roots: there })

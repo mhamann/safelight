@@ -1648,9 +1648,21 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
 - [x] Test: a photo dropped into a kept folder is cataloged without a Rescan.
 - Agent protocol 4.
 
+### Slice AV: leaving out folders on another computer ✅
+
+- [x] "⊘" (and Include) work on kept folders too. The exclusion is recorded like any
+      other (`agent:<id>:<path>/cache`); the server sends each root's exclusions,
+      relative to it, with `ListRoot` and `Watch` (`KeptRoot`), so the agent neither
+      walks nor watches them. Changing one while the computer is connected updates
+      what it watches. Adding an excluded folder again brings it back.
+- [x] Tests: exclusions are matched per computer and per root (Windows paths, sibling
+      names like `Pictures2`); end to end, excluding forgets the photos there, a
+      rescan leaves them out, including brings them back, files are untouched.
+- Agent protocol 5.
+
 ### Later in this stage
 
-- Excluding folders on a computer; XMP written back there; a Windows service rather
+- XMP written back there; a Windows service rather
   than a logon entry; trying it on a real Windows PC and with a real Tailscale key.
 
 ## Findings log

@@ -389,10 +389,10 @@ async fn answer(
         AgentCall::Send { job, folder, files } => send_files(&config, &job, &folder, files)
             .await
             .map_err(|e| format!("{e:#}")),
-        AgentCall::ListRoot { root } => {
-            let root = shared_folder(&places, &root)?;
+        AgentCall::ListRoot(kept) => {
+            let root = shared_folder(&places, &kept.path)?;
             tokio::task::spawn_blocking(move || {
-                let (files, problems) = safelight_catalog::list_files(&root);
+                let (files, problems) = safelight_catalog::list_files(&root, &kept.excluded);
                 AgentReply::Listed { files, problems }
             })
             .await

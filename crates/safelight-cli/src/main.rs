@@ -1467,6 +1467,13 @@ fn run(cli: Cli) -> Result<()> {
             if !cat.include_folder(&path)? {
                 bail!("{} isn't excluded", path.display());
             }
+            if safelight_catalog::parse_agent_root(&path.to_string_lossy()).is_some() {
+                println!(
+                    "included {}: its photos come back at the server's next scan of that computer",
+                    path.display()
+                );
+                return Ok(());
+            }
             let report = cat.scan(&path, &ScanOptions::default(), &mut |_| {})?;
             println!("included {}: {} photos added", path.display(), report.added);
         }

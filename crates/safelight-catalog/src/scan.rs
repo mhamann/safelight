@@ -221,20 +221,28 @@ impl Found {
     }
 }
 
-/// `root/rel_dir/name`.
-pub fn listed_path(root: &Path, file: &ListedFile) -> PathBuf {
+/// `root/rel`, for a `/`-separated `rel`.
+pub fn below(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
-    for part in file.rel_dir.split('/').filter(|p| !p.is_empty()) {
-        p.push(part);
-    }
-    p.join(&file.name)
+    p.extend(rel.split('/').filter(|p| !p.is_empty()));
+    p
 }
 
-/// Every photo and video below `root` (what an agent reports for a root of its own):
+/// `root/rel_dir/name`.
+pub fn listed_path(root: &Path, file: &ListedFile) -> PathBuf {
+    below(root, &file.rel_dir).join(&file.name)
+}
+
+/// Every photo and video below `root` (what an agent reports for a root of its own),
+/// outside `excluded` (folders relative to `root`, `/`-separated; `""` is all of it):
 /// the files, then `(path, why)` for warnings and failures.
-pub fn list_files(root: &Path) -> (Vec<ListedFile>, Vec<(String, String)>) {
+pub fn list_files(root: &Path, excluded: &[String]) -> (Vec<ListedFile>, Vec<(String, String)>) {
+    if excluded.iter().any(String::is_empty) {
+        return (Vec::new(), Vec::new());
+    }
+    let excluded: Vec<PathBuf> = excluded.iter().map(|rel| below(root, rel)).collect();
     let mut report = ScanReport::default();
-    let files = discover(root, &[], &mut report)
+    let files = discover(root, &excluded, &mut report)
         .into_iter()
         .map(|f| f.listed())
         .collect();

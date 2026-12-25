@@ -47,6 +47,25 @@ impl Catalog {
         Ok(rows.filter_map(|r| r.ok()).map(PathBuf::from).collect())
     }
 
+    /// The excluded folders at or under `root` (as recorded), relative to it and
+    /// `/`-separated; `""` when `root` itself is excluded. For roots on other
+    /// computers, whose paths mean nothing here.
+    pub fn exclusions_in(&self, root: &Path) -> Result<Vec<String>> {
+        let root = key(root);
+        Ok(self
+            .excluded_folders()?
+            .iter()
+            .filter_map(|e| {
+                let rest = e.to_str()?.strip_prefix(root.as_str())?;
+                if rest.is_empty() {
+                    Some(String::new())
+                } else {
+                    Some(rest.strip_prefix(['/', '\\'])?.replace('\\', "/"))
+                }
+            })
+            .collect())
+    }
+
     /// Catalog folders at or under `path`.
     fn folders_under(&self, path: &Path) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(
@@ -200,5 +219,26 @@ mod tests {
         cat.scan(&lib, &ScanOptions::default(), &mut |_| {})
             .unwrap();
         assert_eq!(cat.stats().unwrap().photos, 4);
+    }
+
+    #[test]
+    fn exclusions_on_another_computer_are_relative_to_its_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        let root = cat
+            .add_agent_root(7, r"C:\Users\ana\Pictures")
+            .unwrap()
+            .path;
+        for p in [
+            r"agent:7:C:\Users\ana\Pictures/2026/cache",
+            r"agent:7:C:\Users\ana\Pictures2/other",
+            r"agent:8:C:\Users\ana\Pictures/2025",
+        ] {
+            cat.exclude_folder(std::path::Path::new(p)).unwrap();
+        }
+        assert_eq!(cat.exclusions_in(&root).unwrap(), ["2026/cache"]);
+        cat.exclude_folder(&root).unwrap();
+        assert_eq!(cat.exclusions_in(&root).unwrap(), ["", "2026/cache"]);
+        assert!(cat.include_folder(&root).unwrap());
     }
 }

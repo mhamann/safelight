@@ -536,3 +536,85 @@ async fn originals_kept_on_a_computer_are_fetched_when_needed() {
     assert_ne!(status, 200);
     assert!(body.contains("isn't connected"), "{body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_on_a_computer_can_be_left_out_and_brought_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = tmp.path().join("catalog.sqlite");
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &token).await;
+
+    let pictures = tmp.path().join("laptop/Pictures");
+    write_jpeg(&pictures.join("2026/a.jpg"), 1);
+    write_jpeg(&pictures.join("cache/b.jpg"), 2);
+    write_jpeg(&pictures.join("cache/deep/c.jpg"), 3);
+    let id = paired_agent(addr, &mut ws, &tmp.path().join("laptop"), &pictures).await;
+    let there = pictures.canonicalize().unwrap().display().to_string();
+    let add = Request::AddAgentFolder {
+        agent: id,
+        path: there.clone(),
+    };
+    send(&mut ws, 1, add).await;
+    response(&mut ws, 1).await;
+    let scanned = |e: &Event| matches!(e, Event::ScanFinished { .. });
+    assert!(matches!(
+        event(&mut ws, scanned).await,
+        Event::ScanFinished { added: 3, .. }
+    ));
+
+    let cache = format!("agent:{id}:{there}/cache");
+    send(
+        &mut ws,
+        2,
+        Request::ExclusionImpact {
+            path: cache.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        response(&mut ws, 2).await,
+        Response::ExclusionImpact {
+            photos: 2,
+            edited: 0
+        }
+    );
+    send(
+        &mut ws,
+        3,
+        Request::ExcludeFolder {
+            path: cache.clone(),
+        },
+    )
+    .await;
+    assert_eq!(response(&mut ws, 3).await, Response::Changed { count: 2 });
+    assert!(
+        pictures.join("cache/b.jpg").exists(),
+        "files aren't touched"
+    );
+
+    // A rescan leaves it out...
+    send(&mut ws, 4, Request::Rescan).await;
+    response(&mut ws, 4).await;
+    let finished = event(&mut ws, scanned).await;
+    assert!(
+        matches!(
+            finished,
+            Event::ScanFinished {
+                added: 0,
+                missing: 0,
+                ..
+            }
+        ),
+        "{finished:?}"
+    );
+    // ...and including it brings it back.
+    send(&mut ws, 5, Request::IncludeFolder { path: cache }).await;
+    assert_eq!(response(&mut ws, 5).await, Response::ScanStarted);
+    let finished = event(&mut ws, scanned).await;
+    assert!(
+        matches!(finished, Event::ScanFinished { added: 2, .. }),
+        "{finished:?}"
+    );
+}
