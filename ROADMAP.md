@@ -1544,10 +1544,30 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       three photos from a paired computer.
 - Protocol 38 (`Import.agent`); agent protocol 2.
 
-### Slice AQ: uploading from a phone
+### Slice AQ: uploading from a phone ✅
 
-- [ ] "Upload" in the Import dialog: files from the phone's camera roll, hashed in the
-      browser, through the same transfer path.
+- [x] **This device (upload)** in the Import dialog's "From": pick photos and videos
+      (the picker offers originals: HEIC, DNG and raws as well as images and videos).
+      The page hashes each file a 4 MB slice at a time (BLAKE3 in wasm, so a long
+      video never sits in memory) and asks the server which it lacks (`PlanUpload`);
+      not-a-photo files are skipped and counted.
+- [x] Wanted files go up as `PUT /upload/{job}/{index}?offset=N`, 8 MB per request,
+      signed in as the account (same-origin only, editors only). The server answers
+      with the bytes it holds, so a request lost on a flaky phone connection is
+      retried from where the server got to (a stale offset gets 409 and the right
+      one); each file is checked against its hash before it counts (422 if not).
+      `FinishUpload` imports what arrived exactly as a card import would;
+      `CancelUpload`/Stop drops it; unfinished uploads are discarded after a day.
+- [x] Shared with computer imports: the staging folder, store-and-verify, progress
+      (everyone sees "Receiving photos from matt"), and the import step.
+- [x] Test: from four chosen files (one the library has, one not a photo, one sent
+      in two chunks with a stale resend in between, one damaged on the way) exactly
+      the good new one is imported, whole; unauthenticated and unwanted PUTs are
+      refused. Checked at phone width in Chrome: choose, plan ("2 new · 1 already
+      · 1 skipped"), upload, import.
+- Not yet checked on a real iPhone: whether Safari hands over HEIC originals or
+  converts them to JPEG.
+- Protocol 39.
 
 ### Slice AR: joining with a Tailscale auth key
 

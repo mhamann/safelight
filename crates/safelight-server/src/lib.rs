@@ -7,11 +7,11 @@
 //! commit in batches, so edits interleave with a running scan instead of waiting for it.
 //! All catalog work runs on Tokio's blocking pool.
 
-mod agent_import;
 mod agents;
 pub mod auth;
 mod develop;
 mod embedded;
+mod remote_import;
 
 /// Whether this build carries the web app (see `build.rs`).
 pub fn embedded_web() -> bool {
@@ -102,7 +102,7 @@ pub struct AppState {
     /// Paired computers: pairing codes waiting, and those connected.
     agents: agents::Agents,
     /// The last survey of a folder on a paired computer (Preview, then Import).
-    survey_cache: agent_import::SurveyCache,
+    survey_cache: remote_import::SurveyCache,
 }
 
 /// Where editing proxies are cached: next to the catalog, like previews
@@ -682,6 +682,17 @@ async fn handle(
             })
         }
         Request::ForgetAgent { id } => state.forget_agent(id).await,
+        Request::PlanUpload {
+            files,
+            destination,
+            convert_to_dng,
+        } => {
+            state
+                .plan_upload(user, files, destination, convert_to_dng)
+                .await
+        }
+        Request::FinishUpload { job } => state.finish_upload(user, &job).await,
+        Request::CancelUpload { job } => state.cancel_upload(user, &job).await,
         Request::Import {
             source,
             destination,
@@ -1064,7 +1075,15 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/agent/pair", get(agents::pair_socket))
         .route("/agent/ws", get(agents::agent_socket))
-        .route("/agent/upload", get(agent_import::upload_socket))
+        .route("/agent/upload", get(remote_import::upload_socket))
+        .route(
+            "/upload/{job}/{index}",
+            axum::routing::put(remote_import::put_chunk).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    safelight_protocol::UPLOAD_CHUNK as usize + (1 << 20),
+                ),
+            ),
+        )
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))
         .route("/auth/local", get(auth::local))

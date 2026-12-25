@@ -71,7 +71,7 @@ pub(crate) struct Agents {
     serial: AtomicU64,
     wrong_codes: Mutex<(u32, Option<Instant>)>,
     /// Imports waiting for files on `/agent/upload`, by job token.
-    pub(crate) uploads: Mutex<HashMap<String, Arc<crate::agent_import::Upload>>>,
+    pub(crate) uploads: Mutex<HashMap<String, Arc<crate::remote_import::Upload>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

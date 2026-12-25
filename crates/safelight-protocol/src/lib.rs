@@ -19,7 +19,7 @@ pub mod agent;
 pub use agent::AgentInfo;
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 38;
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -223,6 +223,23 @@ pub enum Request {
         id: PhotoId,
         lens: bool,
     },
+    /// Upload from this browser (a phone's camera roll...): the chosen files, hashed
+    /// by the page. Answered with `UploadPlan`; then PUT each wanted file's bytes to
+    /// [`upload_url`] and send `FinishUpload`.
+    PlanUpload {
+        files: Vec<UploadFile>,
+        destination: String,
+        convert_to_dng: bool,
+    },
+    /// Everything wanted was sent (or given up on): import it. Answered with
+    /// `ImportStarted`; progress and the outcome arrive as import events.
+    FinishUpload {
+        job: String,
+    },
+    /// Give up on an upload, discarding what arrived.
+    CancelUpload {
+        job: String,
+    },
     /// Paired computers. Answered with `Agents`.
     Agents,
     /// Pair the computer showing `code` (from `safelight agent pair`). Answered with
@@ -265,6 +282,14 @@ pub enum Response {
     },
     Sessions(Vec<DeviceSession>),
     Agents(Vec<AgentInfo>),
+    UploadPlan {
+        job: String,
+        /// Indices (into `PlanUpload.files`) of the files to send.
+        wanted: Vec<u32>,
+        already_in_library: u64,
+        /// Not photos or videos Safelight knows.
+        skipped: u64,
+    },
     AgentPaired {
         id: i64,
         name: String,
@@ -458,6 +483,28 @@ mod settings_query {
 pub fn settings_from_query(q: &str) -> Option<DevelopSettings> {
     settings_query::from_query(q)
 }
+
+/// A file chosen for upload in the browser.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadFile {
+    pub name: String,
+    pub size: u64,
+    /// BLAKE3 of the whole file.
+    pub hash: [u8; 32],
+    /// The file's modification time, ms since the epoch.
+    pub modified_ms: i64,
+}
+
+/// Where a browser upload's file `index` is sent: `PUT` its bytes from `offset` in
+/// chunks. Answers: 200 with the bytes now held (send more), 201 once it's complete and
+/// verified, 409 with the bytes held when `offset` doesn't match them (resume from
+/// there), 422 when the content didn't match its hash.
+pub fn upload_url(job: &str, index: u32, offset: u64) -> String {
+    format!("/upload/{job}/{index}?offset={offset}")
+}
+
+/// Bytes per upload request.
+pub const UPLOAD_CHUNK: u64 = 8 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportPlan {
