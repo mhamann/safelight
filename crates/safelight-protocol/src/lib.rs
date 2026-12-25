@@ -11,11 +11,15 @@ use safelight_core::{
     CollectionId, CollectionInfo, ColorLabel, Flag, FolderInfo, GridItem, KeywordInfo, PhotoDetail,
     PhotoFilter, PhotoId,
 };
+pub use safelight_core::{DirEntry, DirListing};
 pub use safelight_pipeline::{DevelopSettings, Highlights, SettingGroups, WhiteBalance};
 use serde::{Deserialize, Serialize};
 
+pub mod agent;
+pub use agent::AgentInfo;
+
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 36;
+pub const PROTOCOL_VERSION: u32 = 37;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -95,10 +99,12 @@ pub enum Request {
     },
     /// Rescan every root in the background; progress arrives as events.
     Rescan,
-    /// List a folder on the server (or, with `None`, the starting points: mounted
-    /// volumes with memory cards first, then library roots and home).
+    /// List a folder on the server, or on a paired computer (`agent`). With `path`
+    /// `None`: the starting points (mounted volumes with memory cards first, then
+    /// library roots and home; on a computer, its shared folders).
     Browse {
         path: Option<String>,
+        agent: Option<i64>,
     },
     /// Import from `source` into `destination` (`YYYY/YYYY-MM-DD/` below it). A dry
     /// run answers with an [`ImportPlan`]; a real import runs in the background and
@@ -214,6 +220,21 @@ pub enum Request {
         id: PhotoId,
         lens: bool,
     },
+    /// Paired computers. Answered with `Agents`.
+    Agents,
+    /// Pair the computer showing `code` (from `safelight agent pair`). Answered with
+    /// `AgentPaired`.
+    PairAgent {
+        code: String,
+    },
+    RenameAgent {
+        id: i64,
+        name: String,
+    },
+    /// Unpair a computer: it's disconnected and its token stops working.
+    ForgetAgent {
+        id: i64,
+    },
     /// Stop the long-running work in progress (a denoise), if any: its request then
     /// fails with "cancelled". Answered with `Changed { count: 0 }`.
     CancelWork,
@@ -240,6 +261,11 @@ pub enum Response {
         can_edit: bool,
     },
     Sessions(Vec<DeviceSession>),
+    Agents(Vec<AgentInfo>),
+    AgentPaired {
+        id: i64,
+        name: String,
+    },
     Grid {
         items: Vec<GridItem>,
     },
@@ -431,27 +457,6 @@ pub fn settings_from_query(q: &str) -> Option<DevelopSettings> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DirListing {
-    /// The folder listed; `None` for the starting-points view.
-    pub path: Option<String>,
-    pub parent: Option<String>,
-    /// Subfolders (or starting points).
-    pub entries: Vec<DirEntry>,
-    /// Photos directly in this folder (not counting subfolders).
-    pub photo_count: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DirEntry {
-    pub name: String,
-    pub path: String,
-    /// A mounted volume with a `DCIM` folder: a camera card.
-    pub is_card: bool,
-    /// A Safelight library root.
-    pub is_library: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportPlan {
     pub found: u64,
     pub to_import: u64,
@@ -503,6 +508,7 @@ impl Request {
                 | Request::GetHistory { .. }
                 | Request::Presets
                 | Request::Sessions
+                | Request::Agents
                 | Request::SignOutSession { .. }
                 | Request::SignOutOthers
         )
@@ -542,6 +548,8 @@ pub enum Event {
     PresetsChanged(Vec<PresetInfo>),
     /// Long-running work (denoise, merges) under way, or `None` when it's over.
     Work(Option<WorkProgress>),
+    /// A computer was paired, unpaired, connected or disconnected.
+    AgentsChanged,
 }
 
 /// How far along long-running work is.

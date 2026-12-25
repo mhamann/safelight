@@ -345,7 +345,7 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                 <Inspector app=app />
             </Show>
             <Show when=move || devices_open.get()>
-                <panels::DevicesDialog open=devices_open />
+                <panels::DevicesDialog app=app open=devices_open />
             </Show>
             <Show when=move || app.import_open.get()>
                 <import_dialog::ImportDialog app=app />

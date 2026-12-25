@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub mod agents;
 pub mod auth;
+pub mod browse;
 pub mod detect;
 mod develop;
 mod edit;
@@ -69,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/008_video_duration.sql"),
     include_str!("../migrations/009_updated_index.sql"),
     include_str!("../migrations/010_roles.sql"),
+    include_str!("../migrations/011_agents.sql"),
 ];
 
 /// A top-level folder Safelight watches.

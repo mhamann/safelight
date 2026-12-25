@@ -1475,6 +1475,69 @@ Lightroom edits that use them carry over):
 - Sky stays the network-free detector.
 - Protocol 36 (new `Target`s).
 
+## Stage 8: other computers
+
+A computer elsewhere (a Mac or Windows PC with the camera cards, a laptop on a trip)
+runs `safelight agent`, which dials out to the server over Tailscale. Order decided
+2026-12-24: importing through it first, then indexing photos where they are.
+
+### Slice AO: pairing, presence and browsing ✅
+
+- [x] **Pairing:** `safelight agent pair <server>` opens `/agent/pair` and shows a code
+      (8 characters, no look-alikes, good for 10 minutes, kept only in memory). Someone
+      signed in enters it under Devices → Add a computer (`PairAgent`, editors only;
+      wrong codes are rate-limited); the computer is stored (`agents`, migration 11,
+      token hashed like sessions, acting as the account that paired it) and gets its
+      token over the same socket. Settings live in the agent's `agent.json`, readable
+      only by its user.
+- [x] **Presence:** `safelight agent run` keeps `/agent/ws` open (Bearer token),
+      introduces itself (version, platform, shared folders), answers pings, and
+      reconnects with backoff up to a minute. The server pings every 20 s, drops an
+      agent silent for a minute, and replaces an older connection from the same
+      agent. A different agent protocol is refused with a message saying to install
+      the same release on both. `AgentsChanged` keeps every open app current.
+- [x] **What a computer exposes:** removable volumes (on Windows, every drive but the
+      system one) and folders shared with `safelight agent share` — never the rest of
+      the disk; `..` and symlinks are resolved before checking. Folder browsing moved
+      to `safelight_catalog::browse` so the server and agents share it.
+- [x] **App:** Devices lists computers (connected, or when last seen; platform; Remove)
+      and pairs new ones; the Import dialog's "From" picks this server or a connected
+      computer and browses it (importing from it is the next slice).
+- [x] **Background:** `safelight service install --agent` (launchd `app.safelight.agent`,
+      systemd `safelight-agent.service`; on Windows a per-user logon entry running it
+      without a console window, logging to `%LOCALAPPDATA%\Safelight\agent.log`).
+- [x] **Windows:** the CLI and agent cross-compile for `x86_64-pc-windows-gnu` (TLS via
+      rustls + ring, which needs no cmake/nasm). Not yet run on a real Windows PC.
+- [x] Test: an agent pairs by a loosely typed code (a wrong one is refused, a code
+      works once), comes online with its shared folder, is browsed through the server
+      (outside the shared folder is refused, `..` included), and once removed is hung
+      up on and refused on reconnect.
+- Protocol 37 (agent requests, `Browse.agent`); agent protocol 1.
+
+### Slice AP: importing from a computer
+
+- [ ] The agent hashes the chosen folder (capture dates read there) and the server
+      plans against `files` and `import_sources`: only photos it doesn't have travel.
+- [ ] Transfers on their own socket, by content hash, resumable, verified on arrival,
+      into a staging folder; then the usual import (date folders, DNG conversion,
+      verified copies) runs on them. Progress for everyone.
+
+### Slice AQ: uploading from a phone
+
+- [ ] "Upload" in the Import dialog: files from the phone's camera roll, hashed in the
+      browser, through the same transfer path.
+
+### Slice AR: joining with a Tailscale auth key
+
+- [ ] So a computer needn't be on the whole tailnet: a tagged auth key and ACLs that let
+      it reach only the Safelight server (and/or an embedded tailnet node in the agent).
+
+### Later in this stage
+
+- Index photos where they are (agent-owned roots, previews and metadata made on the
+  agent, "offline" distinct from "missing"), then originals fetched on demand into a
+  size-capped cache, editing proxies cached for photos opened.
+
 ## Findings log
 
 - **rawler's DNG decoder ignores `dummy`** and decompresses the full sensor image just to

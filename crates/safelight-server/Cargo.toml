@@ -35,3 +35,4 @@ workspace = true
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 tempfile = "3.27.0"
 tokio-tungstenite = "0.30.0"
+safelight-agent = { version = "0.1.0", path = "../safelight-agent" }

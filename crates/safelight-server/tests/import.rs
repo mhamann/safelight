@@ -27,7 +27,15 @@ async fn browse_plan_and_import_a_card() {
 
     // Browsing the parent folder flags the card.
     let parent = tmp.path().canonicalize().unwrap().display().to_string();
-    send(&mut ws, 1, Request::Browse { path: Some(parent) }).await;
+    send(
+        &mut ws,
+        1,
+        Request::Browse {
+            path: Some(parent),
+            agent: None,
+        },
+    )
+    .await;
     let Response::Directory(listing) = response(&mut ws, 1).await else {
         panic!()
     };

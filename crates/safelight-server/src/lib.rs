@@ -7,6 +7,7 @@
 //! commit in batches, so edits interleave with a running scan instead of waiting for it.
 //! All catalog work runs on Tokio's blocking pool.
 
+mod agents;
 pub mod auth;
 mod develop;
 mod embedded;
@@ -97,6 +98,8 @@ pub struct AppState {
     write_xmp: AtomicBool,
     /// Set by `CancelWork`; the running job checks it.
     cancel: AtomicBool,
+    /// Paired computers: pairing codes waiting, and those connected.
+    agents: agents::Agents,
 }
 
 /// Where editing proxies are cached: next to the catalog, like previews
@@ -137,6 +140,7 @@ impl AppState {
             library_announced: std::sync::atomic::AtomicU64::new(0),
             write_xmp: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            agents: Default::default(),
         }))
     }
 
@@ -650,7 +654,29 @@ async fn handle(
                 .await
         }
         Request::Rescan => state.start_rescan(),
-        Request::Browse { path } => state.browse(path).await,
+        Request::Browse { path, agent: None } => state.browse(path).await,
+        Request::Browse {
+            path,
+            agent: Some(id),
+        } => match state
+            .call_agent(id, safelight_protocol::agent::AgentCall::Browse { path })
+            .await?
+        {
+            safelight_protocol::agent::AgentReply::Directory(d) => Ok(Response::Directory(d)),
+        },
+        Request::Agents => state.agent_list().await.map(Response::Agents),
+        Request::PairAgent { code } => state.pair_agent(user, &code).await,
+        Request::RenameAgent { id, name } => {
+            if name.trim().is_empty() {
+                return Err("give the computer a name".into());
+            }
+            let changed = state.write(move |c| c.rename_agent(id, &name)).await?;
+            state.emit(Event::AgentsChanged);
+            Ok(Response::Changed {
+                count: changed as u64,
+            })
+        }
+        Request::ForgetAgent { id } => state.forget_agent(id).await,
         Request::Import {
             source,
             destination,
@@ -1019,6 +1045,8 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/adaptive/{id}", get(develop::get_adaptive))
         .route("/detect/{id}/{target}", get(develop::get_detection))
         .route("/health", get(|| async { "ok" }))
+        .route("/agent/pair", get(agents::pair_socket))
+        .route("/agent/ws", get(agents::agent_socket))
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))
         .route("/auth/local", get(auth::local))

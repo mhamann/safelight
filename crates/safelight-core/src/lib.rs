@@ -469,6 +469,28 @@ pub struct PhotoFilter {
     pub offset: Option<u32>,
 }
 
+/// A folder listing, for picking an import source (see `safelight_catalog::browse`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirListing {
+    /// The folder listed; `None` for the starting-points view.
+    pub path: Option<String>,
+    pub parent: Option<String>,
+    /// Subfolders (or starting points).
+    pub entries: Vec<DirEntry>,
+    /// Photos directly in this folder (not counting subfolders).
+    pub photo_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: String,
+    /// A mounted volume with a `DCIM` folder: a camera card.
+    pub is_card: bool,
+    /// A Safelight library root.
+    pub is_library: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

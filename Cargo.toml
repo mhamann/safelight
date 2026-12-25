@@ -11,6 +11,7 @@ default-members = [
     "crates/safelight-segment",
     "crates/safelight-catalog",
     "crates/safelight-server",
+    "crates/safelight-agent",
     "crates/safelight-cli",
 ]
 

@@ -79,6 +79,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A new secret token: 32 random bytes as hex.
+pub(crate) fn new_token() -> String {
+    hex(&random_bytes())
+}
+
 pub fn token_hash(token: &str) -> [u8; 32] {
     *blake3::hash(token.as_bytes()).as_bytes()
 }

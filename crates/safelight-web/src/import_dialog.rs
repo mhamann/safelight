@@ -1,5 +1,5 @@
-//! Import dialog: pick a card or folder on the server, choose the library, preview the
-//! plan (dry run), then import in the background.
+//! Import dialog: pick a card or folder on the server (or on a paired computer), choose
+//! the library, preview the plan (dry run), then import in the background.
 
 use leptos::prelude::*;
 use safelight_protocol::{DirListing, ImportPlan, Request, Response};
@@ -15,12 +15,16 @@ pub fn ImportDialog(app: App) -> impl IntoView {
     let busy = RwSignal::new(false);
     let convert = RwSignal::new(true);
     let destination = RwSignal::new(String::new());
+    // Where to import from: this server (`None`) or a paired computer.
+    let agent = RwSignal::new(None::<i64>);
+    app.load_agents();
 
     let browse = move |path: Option<String>| {
         plan.set(None);
         error.set(None);
+        let agent = agent.get_untracked();
         leptos::task::spawn_local(async move {
-            match api::request(Request::Browse { path }).await {
+            match api::request(Request::Browse { path, agent }).await {
                 Ok(Response::Directory(d)) => listing.set(Some(d)),
                 Ok(other) => error.set(Some(format!("unexpected response: {other:?}"))),
                 Err(e) => error.set(Some(e)),
@@ -72,6 +76,25 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                     <h2>"Import photos"</h2>
                     <button class="close" title="Close" on:click=move |_| app.import_open.set(false)>"×"</button>
                 </header>
+                {move || app.agents.with(|a| a.as_ref().is_some_and(|a| !a.is_empty())).then(|| view! {
+                    <div class="import-source">
+                        <label for="import-source">"From"</label>
+                        <select id="import-source" on:change=move |ev| {
+                            agent.set(event_target_value(&ev).parse::<i64>().ok());
+                            listing.set(None);
+                            browse(None);
+                        }>
+                            <option value="" selected=move || agent.get().is_none()>"This server"</option>
+                            {move || app.agents.get().unwrap_or_default().into_iter().map(|a| {
+                                let id = a.id;
+                                let label = if a.online { a.name.clone() } else { format!("{} (offline)", a.name) };
+                                view! {
+                                    <option value=id.to_string() disabled=!a.online selected=move || agent.get() == Some(id)>{label}</option>
+                                }
+                            }).collect_view()}
+                        </select>
+                    </div>
+                })}
                 <div class="browser">
                     <div class="crumbs">
                         <button
@@ -81,7 +104,9 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                                 browse(parent)
                             }
                         >"↑"</button>
-                        <button on:click=move |_| browse(None)>"Cards & libraries"</button>
+                        <button on:click=move |_| browse(None)>
+                            {move || if agent.get().is_some() { "Cards & shared folders" } else { "Cards & libraries" }}
+                        </button>
                         <span class="path">{move || source().unwrap_or_default()}</span>
                     </div>
                     <ul class="dir-list">
@@ -137,12 +162,13 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                 <div class="auth-error">{move || error.get()}</div>
                 <footer>
                     <span class="muted-inline">
+                        {move || agent.get().is_some().then_some("Importing from another computer arrives in the next update; browsing works now. ")}
                         {move || listing.get().and_then(|l| l.path.map(|_| {
                             let here = if l.photo_count > 0 { format!("{} photos here. ", l.photo_count) } else { String::new() };
                             format!("{here}Imports this folder and everything inside it.")
                         }))}
                     </span>
-                    <button disabled=move || busy.get() || source().is_none() on:click=move |_| run(true)>
+                    <button disabled=move || busy.get() || source().is_none() || agent.get().is_some() on:click=move |_| run(true)>
                         {move || if busy.get() { "Checking…" } else { "Preview" }}
                     </button>
                     <button

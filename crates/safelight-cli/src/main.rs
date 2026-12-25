@@ -233,6 +233,10 @@ enum Command {
     /// (Claude Desktop, Claude Code...) can search, view, organize, edit and export
     /// this library. Add it to the assistant as a stdio server running `safelight mcp`.
     Mcp,
+    /// Connect this computer to a Safelight server elsewhere, so its memory cards,
+    /// drives and shared folders can be browsed and imported from the app (a phone
+    /// included). Start with `safelight agent pair <server address>`.
+    Agent(AgentArgs),
     /// Run the server: web app, previews, and the live-sync API.
     Serve {
         /// Listen address. `0.0.0.0:7420` makes it reachable from your network (sign-in
@@ -273,16 +277,65 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ServiceCmd {
-    /// Install (or update) and start it, serving this catalog.
+    /// Install (or update) and start it, serving this catalog (or, with `--agent`,
+    /// keeping this computer connected to its server).
     Install {
         /// Listen address (see `serve`).
         #[arg(long, default_value = "127.0.0.1:7420")]
         addr: std::net::SocketAddr,
+        /// The agent (`safelight agent run`) rather than the server.
+        #[arg(long)]
+        agent: bool,
+        /// Agent settings (see `safelight agent --config`).
+        #[arg(long, env = "SAFELIGHT_AGENT_CONFIG")]
+        agent_config: Option<PathBuf>,
     },
     /// Stop it and remove it.
-    Uninstall,
+    Uninstall {
+        #[arg(long)]
+        agent: bool,
+    },
     /// Whether it's installed and running.
+    Status {
+        #[arg(long)]
+        agent: bool,
+    },
+}
+
+#[derive(Args)]
+struct AgentArgs {
+    /// Where the pairing (server, token) and shared folders are kept.
+    #[arg(long, env = "SAFELIGHT_AGENT_CONFIG")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    action: AgentCmd,
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Pair with a server (e.g. `https://studio.tail1234.ts.net:8443`): shows a code to
+    /// enter in Safelight under Devices → Add a computer.
+    Pair {
+        server: String,
+        /// What Safelight calls this computer (default: its name).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Stay connected, reconnecting as needed (what the service runs).
+    Run {
+        /// Log here instead of to the terminal.
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+    },
+    /// Let the server list and import from a folder (removable drives and memory
+    /// cards always may be).
+    Share { folder: PathBuf },
+    /// Stop sharing a folder.
+    Unshare { folder: PathBuf },
+    /// Pairing, shared folders and the background service.
     Status,
+    /// Forget the pairing here (remove the computer in Safelight's Devices too).
+    Unpair,
 }
 
 #[derive(Subcommand)]
@@ -419,15 +472,48 @@ fn parse_kind(s: &str) -> Result<MediaKind, String> {
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("SAFELIGHT_LOG").unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("warn,rawler=error,safelight_server=info")
-            }),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_env("SAFELIGHT_LOG").unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new(
+                "warn,rawler=error,safelight_server=info,safelight_agent=info",
+            )
+        })
+    };
+    let log_file = match &cli.command {
+        Command::Agent(AgentArgs {
+            action: AgentCmd::Run {
+                log_file: Some(path),
+            },
+            ..
+        }) => Some(path.clone()),
+        _ => None,
+    };
+    match log_file.map(|path| {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))
+    }) {
+        Some(Ok(file)) => tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        Some(Err(e)) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_writer(std::io::stderr)
+            .init(),
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -619,9 +705,99 @@ fn models(action: Option<ModelsAction>) -> Result<()> {
     Ok(())
 }
 
+fn agent(args: AgentArgs) -> Result<()> {
+    let path = match args.config {
+        Some(p) => std::path::absolute(p)?,
+        None => safelight_agent::default_config_path()?,
+    };
+    let runtime = || tokio::runtime::Runtime::new().context("starting the async runtime");
+    match args.action {
+        AgentCmd::Pair { server, name } => {
+            let name = name.unwrap_or_else(safelight_agent::default_name);
+            let previous = safelight_agent::Config::load(&path).ok();
+            let mut config = runtime()?.block_on(safelight_agent::pair(
+                &server,
+                &name,
+                |code, expires_s| {
+                    println!(
+                        "In Safelight, open Devices → Add a computer and enter:\n\n    {code}\n\n(Good for {} minutes.) Waiting…",
+                        expires_s / 60
+                    );
+                },
+            ))?;
+            // Re-pairing keeps what was shared.
+            if let Some(previous) = previous {
+                config.shared = previous.shared;
+            }
+            config.save(&path)?;
+            println!(
+                "Paired as {:?}. Settings saved in {}.\n\nShare folders with `safelight agent share <folder>` (memory cards and external drives are always offered), then stay connected with `safelight agent run`, or in the background: `safelight service install --agent`.",
+                config.name,
+                path.display()
+            );
+        }
+        AgentCmd::Run { .. } => {
+            safelight_agent::Config::load(&path)?;
+            runtime()?.block_on(safelight_agent::run(&path))?;
+        }
+        AgentCmd::Share { folder } => {
+            let mut config = safelight_agent::Config::load(&path)?;
+            if config.share(&folder)? {
+                config.save(&path)?;
+                println!(
+                    "Shared {}. (A running agent lists it from now on; Safelight shows it as shared after the agent reconnects.)",
+                    config.shared.last().expect("just added").display()
+                );
+            } else {
+                println!("Already shared.");
+            }
+        }
+        AgentCmd::Unshare { folder } => {
+            let mut config = safelight_agent::Config::load(&path)?;
+            if config.unshare(&folder) {
+                config.save(&path)?;
+                println!("Stopped sharing {}.", folder.display());
+            } else {
+                println!("{} wasn't shared.", folder.display());
+            }
+        }
+        AgentCmd::Status => {
+            let config = safelight_agent::Config::load(&path)?;
+            println!("Paired with {} as {:?}", config.server, config.name);
+            println!("Settings: {}", path.display());
+            if config.shared.is_empty() {
+                println!("Shared folders: none (memory cards and external drives only)");
+            } else {
+                println!("Shared folders:");
+                for f in &config.shared {
+                    println!("  {}", f.display());
+                }
+            }
+            println!(
+                "Background service: {}",
+                service::status(service::Which::Agent).unwrap_or_else(|e| format!("unknown ({e})"))
+            );
+        }
+        AgentCmd::Unpair => {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+                println!(
+                    "Forgot the pairing. Remove this computer under Devices in Safelight too, and `safelight service uninstall --agent` if it runs in the background."
+                );
+            } else {
+                println!("Not paired.");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     if let Command::Models { action } = cli.command {
         return models(action);
+    }
+    if let Command::Agent(args) = cli.command {
+        return agent(args);
     }
     let catalog_path = match cli.catalog {
         Some(p) => p,
@@ -656,14 +832,40 @@ fn run(cli: Cli) -> Result<()> {
         return tokio::runtime::Runtime::new()?.block_on(safelight_server::serve(config));
     }
     if let Command::Service(action) = &cli.command {
+        let which = |agent: bool| {
+            if agent {
+                service::Which::Agent
+            } else {
+                service::Which::Server
+            }
+        };
         let message = match action {
-            ServiceCmd::Install { addr } => service::install(&service::Spec {
-                exe: std::env::current_exe()?.canonicalize()?,
-                catalog: std::path::absolute(&catalog_path)?,
-                addr: *addr,
-            })?,
-            ServiceCmd::Uninstall => service::uninstall()?,
-            ServiceCmd::Status => service::status()?,
+            ServiceCmd::Install {
+                addr,
+                agent,
+                agent_config,
+            } => {
+                let role = if *agent {
+                    let config = match agent_config {
+                        Some(p) => std::path::absolute(p)?,
+                        None => safelight_agent::default_config_path()?,
+                    };
+                    // Fail now, not silently in the background.
+                    safelight_agent::Config::load(&config)?;
+                    service::Role::Agent { config }
+                } else {
+                    service::Role::Server {
+                        catalog: std::path::absolute(&catalog_path)?,
+                        addr: *addr,
+                    }
+                };
+                service::install(&service::Spec {
+                    exe: std::env::current_exe()?.canonicalize()?,
+                    role,
+                })?
+            }
+            ServiceCmd::Uninstall { agent } => service::uninstall(which(*agent))?,
+            ServiceCmd::Status { agent } => service::status(which(*agent))?,
         };
         println!("{message}");
         return Ok(());
@@ -1239,7 +1441,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", p.display());
             }
         }
-        Command::Mcp | Command::Service(_) => unreachable!("handled above"),
+        Command::Mcp | Command::Service(_) | Command::Agent(_) => unreachable!("handled above"),
         Command::Serve { .. } | Command::Models { .. } => unreachable!("handled above"),
         Command::User(cmd) => match cmd {
             UserCmd::Add {

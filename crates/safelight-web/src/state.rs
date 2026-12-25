@@ -104,6 +104,9 @@ pub struct App {
     pub drawer: RwSignal<Option<Drawer>>,
     /// Compare's candidate (an index into `items`).
     pub compare_with: RwSignal<Option<usize>>,
+    /// Paired computers (`safelight agent`), once loaded; kept current by
+    /// `AgentsChanged`.
+    pub agents: RwSignal<Option<Vec<safelight_protocol::AgentInfo>>>,
     /// Bumped per grid query so stale responses are dropped.
     query_gen: RwSignal<u32>,
     sidebar_pending: RwSignal<bool>,
@@ -141,6 +144,7 @@ impl App {
             filmstrip: RwSignal::new(crate::filmstrip::remembered_open()),
             drawer: RwSignal::new(None),
             compare_with: RwSignal::new(None),
+            agents: RwSignal::new(None),
             query_gen: RwSignal::new(0),
             sidebar_pending: RwSignal::new(false),
         }
@@ -486,8 +490,26 @@ impl App {
             .update(|(n, c)| (*n, *c) = (n.wrapping_add(1), command));
     }
 
+    /// (Re)load the paired computers.
+    pub fn load_agents(&self) {
+        let agents = self.agents;
+        leptos::task::spawn_local(async move {
+            if let Ok(safelight_protocol::Response::Agents(list)) =
+                api::request(safelight_protocol::Request::Agents).await
+            {
+                let _ = agents.try_set(Some(list));
+            }
+        });
+    }
+
     pub fn handle_event(&self, event: Event) {
         match event {
+            Event::AgentsChanged => {
+                // Only once someone looked (Devices, Import); they load it themselves.
+                if self.agents.with_untracked(Option::is_some) {
+                    self.load_agents();
+                }
+            }
             Event::PresetsChanged(list) => self.presets.set(Some(list)),
             Event::Work(work) => self.work.set(work),
             Event::PhotosChanged(changed) => {

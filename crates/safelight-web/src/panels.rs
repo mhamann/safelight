@@ -682,6 +682,122 @@ pub fn WorkStatus(app: App) -> impl IntoView {
 }
 
 /// A browser and system, briefly, from a user agent.
+/// Paired computers (`safelight agent`): which are connected, pairing a new one by the
+/// code it shows, removing one.
+#[component]
+fn Computers(app: App) -> impl IntoView {
+    app.load_agents();
+    let code = RwSignal::new(String::new());
+    let message = RwSignal::new(None::<(bool, String)>);
+    let busy = RwSignal::new(false);
+    let pair = move || {
+        let typed = code.get_untracked();
+        if typed.trim().is_empty() {
+            return;
+        }
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            match api::request(Request::PairAgent { code: typed }).await {
+                Ok(safelight_protocol::Response::AgentPaired { name, .. }) => {
+                    let _ = code.try_set(String::new());
+                    let _ = message.try_set(Some((false, format!("Paired {name}."))));
+                }
+                Ok(other) => {
+                    let _ =
+                        message.try_set(Some((true, format!("unexpected response: {other:?}"))));
+                }
+                Err(e) => {
+                    let _ = message.try_set(Some((true, e)));
+                }
+            }
+            let _ = busy.try_set(false);
+            app.load_agents();
+        });
+    };
+    let forget = move |id: i64, name: String| {
+        let ok = web_sys::window()
+            .and_then(|w| {
+                w.confirm_with_message(&format!(
+                    "Remove {name}? It's disconnected and has to be paired again to come back."
+                ))
+                .ok()
+            })
+            .unwrap_or(false);
+        if ok {
+            leptos::task::spawn_local(async move {
+                let _ = api::request(Request::ForgetAgent { id }).await;
+                app.load_agents();
+            });
+        }
+    };
+    let origin = web_sys::window()
+        .and_then(|w| w.location().origin().ok())
+        .unwrap_or_default();
+    let editable = move || api::can_edit().get();
+    view! {
+        <section class="computers">
+            <h3>"Computers"</h3>
+            <ul class="device-list">
+                {move || match app.agents.get() {
+                    None => view! { <li class="muted">"Loading…"</li> }.into_any(),
+                    Some(list) if list.is_empty() => view! {
+                        <li class="muted">"None yet. Pair one to import from its cards, drives and folders."</li>
+                    }.into_any(),
+                    Some(list) => list.into_iter().map(|a| {
+                        let state = if a.online {
+                            "connected".to_owned()
+                        } else {
+                            a.last_seen_at.map_or("never connected".to_owned(), |t| format!("offline · seen {}", ago(t)))
+                        };
+                        let platform = a.platform.clone().map(|p| match p.as_str() {
+                            "macos" => "Mac".to_owned(),
+                            "windows" => "Windows".to_owned(),
+                            "linux" => "Linux".to_owned(),
+                            other => other.to_owned(),
+                        });
+                        let (id, name) = (a.id, a.name.clone());
+                        view! {
+                            <li>
+                                <span class=if a.online { "dot online" } else { "dot" }></span>
+                                <span class="device-name">{a.name.clone()}
+                                    {platform.map(|p| view! { <span class="when">" · "{p}</span> })}
+                                </span>
+                                <span class="when">{state}</span>
+                                <Show when=editable>
+                                    {
+                                        let name = name.clone();
+                                        view! {
+                                            <button class="export-btn" on:click=move |_| forget(id, name.clone())>"Remove"</button>
+                                        }
+                                    }
+                                </Show>
+                            </li>
+                        }
+                    }).collect_view().into_any(),
+                }}
+            </ul>
+            <Show when=editable>
+                <form class="pair-form" on:submit=move |ev| { ev.prevent_default(); pair(); }>
+                    <input type="text" placeholder="Code, e.g. K7QM-X4PD" autocomplete="off" autocapitalize="characters"
+                        spellcheck="false" prop:value=move || code.get()
+                        on:input=move |ev| code.set(event_target_value(&ev)) />
+                    <button type="submit" class="primary" disabled=move || busy.get() || code.with(|c| c.trim().is_empty())>
+                        "Add a computer"
+                    </button>
+                </form>
+                {move || message.get().map(|(error, text)| view! {
+                    <p class=if error { "auth-error" } else { "muted pair-note" }>{text}</p>
+                })}
+                <p class="muted pair-note">
+                    "On the other computer (Mac, Windows or Linux), run "
+                    <code>{format!("safelight agent pair {origin}")}</code>
+                    " and enter the code it shows."
+                </p>
+            </Show>
+        </section>
+    }
+}
+
 fn describe_agent(agent: Option<&str>) -> String {
     let Some(a) = agent else {
         return "Unknown device".into();
@@ -730,7 +846,7 @@ fn ago(unix: i64) -> String {
 
 /// Where this account is signed in, with sign-out buttons.
 #[component]
-pub fn DevicesDialog(open: RwSignal<bool>) -> impl IntoView {
+pub fn DevicesDialog(app: App, open: RwSignal<bool>) -> impl IntoView {
     let list = RwSignal::new(None::<Vec<safelight_protocol::DeviceSession>>);
     let load = move || {
         leptos::task::spawn_local(async move {
@@ -779,6 +895,7 @@ pub fn DevicesDialog(open: RwSignal<bool>) -> impl IntoView {
                         disabled=move || list.with(|l| l.as_ref().is_none_or(|l| l.len() < 2))
                         on:click=move |_| sign_out(Request::SignOutOthers)>"Sign out all other devices"</button>
                 </footer>
+                <Computers app=app />
             </div>
         </div>
     }
