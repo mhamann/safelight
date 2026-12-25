@@ -379,6 +379,7 @@ impl Catalog {
             let outcome = write_all(
                 conn,
                 root_id,
+                &seen,
                 &root_path,
                 &previews_dir,
                 receiver,
@@ -800,9 +801,11 @@ impl Catalog {
 }
 
 /// Writer side: apply worker results to the database in batched transactions.
+#[allow(clippy::too_many_arguments)]
 fn write_all(
     conn: &mut Connection,
     root_id: i64,
+    seen: &HashSet<(String, String)>,
     root_path: &Path,
     previews_dir: &Path,
     receiver: crossbeam_channel::Receiver<Processed>,
@@ -825,6 +828,7 @@ fn write_all(
                 apply(
                     &tx,
                     root_id,
+                    seen,
                     &path,
                     previews_dir,
                     &mut folders,
@@ -850,6 +854,7 @@ fn write_all(
 fn apply(
     tx: &Connection,
     root_id: i64,
+    seen: &HashSet<(String, String)>,
     path: &Path,
     previews_dir: &Path,
     folders: &mut HashMap<String, i64>,
@@ -892,7 +897,7 @@ fn apply(
             };
             let folder_id = ensure_folder(tx, folders, root_id, &f.rel_dir)?;
 
-            if let Some((file_id, photo_id, gone)) = find_by_hash(tx, &hash)? {
+            if let Some((file_id, photo_id, gone)) = find_by_hash(tx, &hash, root_id, seen)? {
                 if gone {
                     tx.execute(
                         "UPDATE files SET folder_id = ?1, name = ?2, size = ?3, mtime_ns = ?4, missing = 0 WHERE id = ?5",
@@ -962,29 +967,34 @@ fn ensure_folder(
 
 /// A cataloged file with this content: `(file_id, photo_id, its_path_is_gone)`.
 /// Prefers a file whose path no longer exists (so moves are detected as moves).
-fn find_by_hash(tx: &Connection, hash: &[u8; 32]) -> Result<Option<(i64, i64, bool)>> {
+/// For files on other computers, that's known only of the root being scanned
+/// (`root_id`, where `seen` are the files there now); elsewhere they're taken to be
+/// where they were.
+fn find_by_hash(
+    tx: &Connection,
+    hash: &[u8; 32],
+    root_id: i64,
+    seen: &HashSet<(String, String)>,
+) -> Result<Option<(i64, i64, bool)>> {
     let mut stmt = tx.prepare_cached(
-        "SELECT f.id, f.photo_id, r.path, d.rel_path, f.name, f.missing
+        "SELECT f.id, f.photo_id, r.path, d.rel_path, f.name, f.missing, r.id
          FROM files f JOIN folders d ON d.id = f.folder_id JOIN roots r ON r.id = d.root_id
          WHERE f.hash = ?1 ORDER BY f.missing DESC, f.id",
     )?;
     let rows = stmt.query_map([&hash[..]], |r| {
-        let path = join_file_path(
-            &r.get::<_, String>(2)?,
-            &r.get::<_, String>(3)?,
-            &r.get::<_, String>(4)?,
-        );
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            path,
-            r.get::<_, bool>(5)?,
-        ))
+        let (root, dir, name): (String, String, String) = (r.get(2)?, r.get(3)?, r.get(4)?);
+        let gone = r.get::<_, bool>(5)?
+            || if crate::parse_agent_root(&root).is_some() {
+                r.get::<_, i64>(6)? == root_id && !seen.contains(&(dir, name))
+            } else {
+                !join_file_path(&root, &dir, &name).exists()
+            };
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, gone))
     })?;
     let mut first_present = None;
     for row in rows {
-        let (file_id, photo_id, path, missing) = row?;
-        if missing || !path.exists() {
+        let (file_id, photo_id, gone) = row?;
+        if gone {
             return Ok(Some((file_id, photo_id, true)));
         }
         first_present.get_or_insert((file_id, photo_id, false));
@@ -1341,5 +1351,37 @@ mod tests {
             .scan_with(&root, &source, &ScanOptions::default(), &mut |_| {})
             .unwrap();
         assert_eq!((again.added, again.unchanged, again.missing), (0, 1, 1));
+    }
+
+    #[test]
+    fn copies_and_moves_on_another_computer_are_told_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let there = tmp.path().join("laptop");
+        write_jpeg(&there.join("a.jpg"), 1);
+        write_jpeg(&there.join("copy.jpg"), 1);
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        let root = cat.add_agent_root(7, "/there").unwrap();
+        let source = Elsewhere(there.clone());
+        let opts = ScanOptions::default();
+        let scan = |cat: &mut Catalog| {
+            let r = cat.scan_with(&root, &source, &opts, &mut |_| {}).unwrap();
+            (r.added, r.moved, r.duplicates, r.unchanged, r.missing)
+        };
+        // One photo, two files; and it stays that way.
+        assert_eq!(scan(&mut cat), (1, 0, 1, 0, 0));
+        assert_eq!(scan(&mut cat), (0, 0, 0, 2, 0));
+        // A rename there is a move.
+        std::fs::rename(there.join("copy.jpg"), there.join("renamed.jpg")).unwrap();
+        assert_eq!(scan(&mut cat), (0, 1, 0, 1, 0));
+
+        // The same photo here is another file of it, taking nothing from there.
+        let here = tmp.path().join("here");
+        write_jpeg(&here.join("a.jpg"), 1);
+        let r = cat.scan(&here, &opts, &mut |_| {}).unwrap();
+        assert_eq!((r.added, r.moved, r.duplicates), (0, 0, 1));
+        assert_eq!(scan(&mut cat), (0, 0, 0, 2, 0));
+        let photos = cat.query(&Default::default()).unwrap();
+        assert_eq!(photos.len(), 1);
+        assert_eq!(cat.photo(photos[0].id).unwrap().files.len(), 3);
     }
 }
