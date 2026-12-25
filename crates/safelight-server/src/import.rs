@@ -13,7 +13,7 @@ use safelight_catalog::browse::{Places, browse};
 use safelight_catalog::{Catalog, ImportOptions};
 use safelight_protocol::{Event, ImportPlan, Response};
 
-use crate::AppState;
+use crate::{AppState, LibraryTurn};
 
 impl AppState {
     pub(crate) async fn browse(self: &Arc<Self>, path: Option<String>) -> Result<Response, String> {
@@ -88,51 +88,66 @@ impl AppState {
             .map_err(|e| e.to_string())?;
         }
 
-        // One long-running library job at a time (scan or import).
-        if self.scanning.swap(true, Ordering::SeqCst) {
-            return Err("a scan or import is already running".into());
-        }
         let state = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut last = Instant::now();
-            let result = Catalog::open(&catalog_path).and_then(|mut cat| {
-                cat.import_from(Path::new(&source), &opts, &mut |done, total| {
-                    if done == total || last.elapsed() > Duration::from_millis(150) {
-                        last = Instant::now();
-                        state.emit(Event::ImportProgress { done, total });
-                    }
-                })
-            });
-            state.scanning.store(false, Ordering::SeqCst);
-            state.scene_cache.clear();
-            match result {
-                Ok(r) => {
-                    tracing::info!(
-                        "imported {} from {} ({} converted, {} already in library, {} failed)",
-                        r.imported,
-                        source,
-                        r.converted,
-                        r.already_in_library,
-                        r.failed.len()
-                    );
-                    state.emit(Event::ImportFinished {
-                        imported: r.imported,
-                        converted: r.converted,
-                        already_in_library: r.already_in_library,
-                        failed: r.failed.len() as u64,
-                        error: None,
-                    });
-                }
-                Err(e) => state.emit(Event::ImportFinished {
-                    imported: 0,
-                    converted: 0,
-                    already_in_library: 0,
-                    failed: 0,
-                    error: Some(e.to_string()),
-                }),
+        self.cancel.store(false, Ordering::Relaxed);
+        tokio::spawn(async move {
+            let turn = match state.library_turn("Import").await {
+                Ok(turn) => turn,
+                Err(e) => return state.emit(import_failed(e)),
+            };
+            let run =
+                tokio::task::spawn_blocking(move || state.import_blocking(source, opts, turn));
+            if let Err(e) = run.await {
+                tracing::error!("import: {e}");
             }
-            state.emit(Event::LibraryChanged);
         });
         Ok(Response::ImportStarted)
+    }
+
+    fn import_blocking(self: Arc<Self>, source: String, opts: ImportOptions, turn: LibraryTurn) {
+        let state = self;
+        let mut last = Instant::now();
+        let result = Catalog::open(&state.catalog_path).and_then(|mut cat| {
+            cat.import_from(Path::new(&source), &opts, &mut |done, total| {
+                if done == total || last.elapsed() > Duration::from_millis(150) {
+                    last = Instant::now();
+                    state.emit(Event::ImportProgress { done, total });
+                }
+            })
+        });
+        drop(turn);
+        state.scene_cache.clear();
+        match result {
+            Ok(r) => {
+                tracing::info!(
+                    "imported {} from {} ({} converted, {} already in library, {} failed)",
+                    r.imported,
+                    source,
+                    r.converted,
+                    r.already_in_library,
+                    r.failed.len()
+                );
+                state.emit(Event::ImportFinished {
+                    imported: r.imported,
+                    converted: r.converted,
+                    already_in_library: r.already_in_library,
+                    failed: r.failed.len() as u64,
+                    error: None,
+                });
+            }
+            Err(e) => state.emit(import_failed(e.to_string())),
+        }
+        state.emit(Event::LibraryChanged);
+    }
+}
+
+/// An import that did nothing, and why.
+pub(crate) fn import_failed(error: String) -> Event {
+    Event::ImportFinished {
+        imported: 0,
+        converted: 0,
+        already_in_library: 0,
+        failed: 0,
+        error: Some(error),
     }
 }

@@ -442,11 +442,12 @@ async fn answer(
         AgentCall::ListRoot(kept) => {
             let root = shared_folder(&places, &kept.path)?;
             tokio::task::spawn_blocking(move || {
-                let (files, problems) = safelight_catalog::list_files(&root, &kept.excluded);
-                AgentReply::Listed { files, problems }
+                safelight_catalog::list_files(&root, &kept.excluded)
+                    .map(|(files, problems)| AgentReply::Listed { files, problems })
+                    .map_err(|e| e.to_string())
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?
         }
         AgentCall::ReadFiles {
             root,

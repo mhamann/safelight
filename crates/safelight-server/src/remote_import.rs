@@ -30,6 +30,7 @@ use tokio::io::AsyncWriteExt;
 use crate::AppState;
 use crate::agents::{Progress, bearer};
 use crate::auth::token_hash;
+use crate::import::import_failed;
 
 /// How long a survey (hashing a whole card) may take.
 const SURVEY_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
@@ -331,29 +332,24 @@ impl AppState {
                 failed: survey.failed.iter().take(50).cloned().collect(),
             }));
         }
-        // One long-running library job at a time (scan or import).
-        if self.scanning.swap(true, Ordering::SeqCst) {
-            return Err("a scan or import is already running".into());
-        }
         let state = self.clone();
+        self.cancel.store(false, Ordering::Relaxed);
         tokio::spawn(async move {
-            let result = state
-                .run_agent_import(id, &name, &source, &destination, convert_to_dng)
-                .await;
-            state.scanning.store(false, Ordering::SeqCst);
+            let result = match state.library_turn("Import").await {
+                Ok(_turn) => {
+                    state
+                        .run_agent_import(id, &name, &source, &destination, convert_to_dng)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
             state.set_work(None);
             state.scene_cache.clear();
             let finished = match result {
                 Ok(finished) => finished,
                 Err(e) => {
                     tracing::warn!("import from {name} failed: {e}");
-                    Event::ImportFinished {
-                        imported: 0,
-                        converted: 0,
-                        already_in_library: 0,
-                        failed: 0,
-                        error: Some(e),
-                    }
+                    import_failed(e)
                 }
             };
             state.emit(finished);
@@ -876,19 +872,21 @@ impl AppState {
         let upload = self
             .user_upload(user.user_id, job)
             .ok_or("no such upload (finished, cancelled or expired)")?;
-        // One long-running library job at a time (scan or import).
-        if self.scanning.swap(true, Ordering::SeqCst) {
-            return Err("a scan or import is already running; try again when it's done".into());
-        }
         lock(&self.agents.uploads).remove(job);
+        self.cancel.store(false, Ordering::Relaxed);
         let state = self.clone();
         tokio::spawn(async move {
             let not_sent = upload.files.len() as u64 - upload.stored.load(Ordering::Relaxed);
             state.set_work(None);
-            let finished = match state
-                .import_staged(&upload.dir, &upload.destination, upload.convert_to_dng)
-                .await
-            {
+            let result = match state.library_turn("Import").await {
+                Ok(_turn) => {
+                    state
+                        .import_staged(&upload.dir, &upload.destination, upload.convert_to_dng)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            let finished = match result {
                 Ok(r) => Event::ImportFinished {
                     imported: r.imported,
                     converted: r.converted,
@@ -896,15 +894,8 @@ impl AppState {
                     failed: not_sent + r.failed.len() as u64,
                     error: None,
                 },
-                Err(e) => Event::ImportFinished {
-                    imported: 0,
-                    converted: 0,
-                    already_in_library: 0,
-                    failed: 0,
-                    error: Some(e),
-                },
+                Err(e) => import_failed(e),
             };
-            state.scanning.store(false, Ordering::SeqCst);
             state.scene_cache.clear();
             state.emit(finished);
             state.emit(Event::LibraryChanged);

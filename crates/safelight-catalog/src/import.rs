@@ -300,7 +300,7 @@ impl Catalog {
 
         let mut report = ImportReport::default();
         let mut walk = ScanReport::default();
-        let found = discover(&source, &self.excluded_folders()?, &mut walk);
+        let found = discover(&source, &self.excluded_folders()?, &mut walk)?;
         report.failed.extend(walk.failed);
         report.found = found.len() as u64;
         let total = report.found;
@@ -461,7 +461,7 @@ pub fn survey(
     }
     let folder = crate::browse::canonical(folder)?;
     let mut walk = ScanReport::default();
-    let found = discover(&folder, &[], &mut walk);
+    let found = discover(&folder, &[], &mut walk)?;
     let total = found.len() as u64;
     let done = std::sync::atomic::AtomicU64::new(0);
     progress(0, total);

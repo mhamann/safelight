@@ -14,9 +14,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -113,8 +113,30 @@ const IGNORED_DIRS: &[&str] = &[
     "#snapshot",
     "$RECYCLE.BIN",
     "System Volume Information",
+    // macOS asks the person at the screen before anything may open these, and the program
+    // waits until they answer.
+    "Photo Booth Library",
 ];
-const IGNORED_DIR_SUFFIXES: &[&str] = &[".lrdata", ".lrcat-data", ".photoslibrary", ".previews"];
+const IGNORED_DIR_SUFFIXES: &[&str] = &[
+    ".lrdata",
+    ".lrcat-data",
+    ".photoslibrary",
+    ".migratedphotolibrary",
+    ".aplibrary",
+    ".previews",
+];
+
+/// Whether scans skip folders of this name (another program's own files, never photos to
+/// catalog).
+pub fn skips_folder(name: &str) -> bool {
+    name.starts_with('.')
+        || IGNORED_DIRS.contains(&name)
+        || IGNORED_DIR_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// A folder that hasn't answered for this long isn't going to: a network share that's
+/// gone, or the system waiting for someone to allow it.
+const STALLED: Duration = Duration::from_secs(120);
 
 pub(crate) struct Found {
     pub rel_dir: String,
@@ -185,7 +207,7 @@ impl FileSource for LocalFiles {
         if !self.root.is_dir() {
             return Err(CatalogError::RootUnavailable(self.root.clone()));
         }
-        Ok(discover(&self.root, excluded, report)
+        Ok(discover(&self.root, excluded, report)?
             .into_iter()
             .map(|f| f.listed())
             .collect())
@@ -236,13 +258,17 @@ pub fn listed_path(root: &Path, file: &ListedFile) -> PathBuf {
 /// Every photo and video below `root` (what an agent reports for a root of its own),
 /// outside `excluded` (folders relative to `root`, `/`-separated; `""` is all of it):
 /// the files, then `(path, why)` for warnings and failures.
-pub fn list_files(root: &Path, excluded: &[String]) -> (Vec<ListedFile>, Vec<(String, String)>) {
+#[allow(clippy::type_complexity)]
+pub fn list_files(
+    root: &Path,
+    excluded: &[String],
+) -> Result<(Vec<ListedFile>, Vec<(String, String)>)> {
     if excluded.iter().any(String::is_empty) {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let excluded: Vec<PathBuf> = excluded.iter().map(|rel| below(root, rel)).collect();
     let mut report = ScanReport::default();
-    let files = discover(root, &excluded, &mut report)
+    let files = discover(root, &excluded, &mut report)?
         .into_iter()
         .map(|f| f.listed())
         .collect();
@@ -252,7 +278,7 @@ pub fn list_files(root: &Path, excluded: &[String]) -> (Vec<ListedFile>, Vec<(St
         .chain(report.failed)
         .map(|(p, e)| (p.display().to_string(), e))
         .collect();
-    (files, problems)
+    Ok((files, problems))
 }
 
 impl Catalog {
@@ -410,20 +436,77 @@ fn is_ignored(entry: &DirEntry) -> bool {
     let Some(name) = entry.file_name().to_str() else {
         return true;
     };
-    if name.starts_with('.') {
-        return true;
-    }
-    entry.file_type().is_dir()
-        && (IGNORED_DIRS.contains(&name) || IGNORED_DIR_SUFFIXES.iter().any(|s| name.ends_with(s)))
+    name.starts_with('.') || (entry.file_type().is_dir() && skips_folder(name))
 }
 
-pub(crate) fn discover(root: &Path, excluded: &[PathBuf], report: &mut ScanReport) -> Vec<Found> {
+/// Every photo and video below `root`, outside `excluded`. An error if a folder stops
+/// answering: what's there isn't known then, and nothing may count as gone.
+pub(crate) fn discover(
+    root: &Path,
+    excluded: &[PathBuf],
+    report: &mut ScanReport,
+) -> Result<Vec<Found>> {
+    let (root, excluded) = (root.to_path_buf(), excluded.to_vec());
+    let (found, warnings) = unless_stalled(STALLED, root.clone(), move |at| {
+        let mut report = ScanReport::default();
+        let found = walk(&root, &excluded, &mut report, at);
+        (found, report)
+    })?;
+    report.warnings.extend(warnings.warnings);
+    report.failed.extend(warnings.failed);
+    Ok(found)
+}
+
+/// Where a walk is, and since when.
+type Heartbeat = Mutex<(Instant, PathBuf)>;
+
+/// Run `f` on a thread of its own and wait for it, for as long as its heartbeat moves. (A
+/// call the system never answers can't be interrupted: the thread is left behind.)
+fn unless_stalled<T: Send + 'static>(
+    limit: Duration,
+    start: PathBuf,
+    f: impl FnOnce(&Heartbeat) -> T + Send + 'static,
+) -> Result<T> {
+    let at = Arc::new(Mutex::new((Instant::now(), start)));
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let theirs = at.clone();
+    std::thread::Builder::new()
+        .name("safelight-walk".into())
+        .spawn(move || {
+            let _ = tx.send(f(&theirs));
+        })?;
+    loop {
+        match rx.recv_timeout(limit.min(Duration::from_secs(1))) {
+            Ok(done) => return Ok(done),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(CatalogError::Invalid("listing the folder failed".into()));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                let (since, path) = &*at.lock().unwrap_or_else(PoisonError::into_inner);
+                if since.elapsed() >= limit {
+                    return Err(CatalogError::Invalid(format!(
+                        "{} isn't answering. If it's on this computer, the system may be \
+                         asking on its screen whether Safelight may open it; exclude the \
+                         folder to skip it",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn walk(root: &Path, excluded: &[PathBuf], report: &mut ScanReport, at: &Heartbeat) -> Vec<Found> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root)
         .follow_links(true)
         .into_iter()
         .filter_entry(|e| !is_ignored(e) && !crate::exclude::is_under(e.path(), excluded))
     {
+        if let Ok(e) = &entry {
+            *at.lock().unwrap_or_else(PoisonError::into_inner) =
+                (Instant::now(), e.path().to_path_buf());
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -1383,5 +1466,39 @@ mod tests {
         let photos = cat.query(&Default::default()).unwrap();
         assert_eq!(photos.len(), 1);
         assert_eq!(cat.photo(photos[0].id).unwrap().files.len(), 3);
+    }
+
+    #[test]
+    fn other_programs_libraries_are_never_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("Pictures");
+        write_jpeg(&lib.join("a.jpg"), 1);
+        write_jpeg(&lib.join("Photo Booth Library/Pictures/b.jpg"), 2);
+        write_jpeg(&lib.join("Photos Library.photoslibrary/originals/c.jpg"), 3);
+        let mut cat = Catalog::open(tmp.path().join("cat.sqlite")).unwrap();
+        assert_eq!(scan(&mut cat, &lib).files_seen, 1);
+    }
+
+    #[test]
+    fn a_folder_that_never_answers_is_given_up_on() {
+        let limit = Duration::from_millis(80);
+        let e = unless_stalled(limit, "/share".into(), |at| {
+            *at.lock().unwrap() = (Instant::now(), "/share/2026".into());
+            std::thread::sleep(Duration::from_secs(5));
+        })
+        .unwrap_err();
+        assert!(
+            e.to_string().starts_with("/share/2026 isn't answering"),
+            "{e}"
+        );
+        // Slow, but getting somewhere: that's waited for.
+        let n = unless_stalled(limit, "/share".into(), |at| {
+            for i in 0..8 {
+                std::thread::sleep(Duration::from_millis(25));
+                *at.lock().unwrap() = (Instant::now(), format!("/share/{i}").into());
+            }
+            8
+        });
+        assert_eq!(n.unwrap(), 8);
     }
 }

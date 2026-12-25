@@ -119,6 +119,16 @@ pub fn proxies_dir(catalog: &Path) -> PathBuf {
 
 type CatResult<T> = safelight_catalog::Result<T>;
 
+/// One long-running library job (scan or import) at a time: whoever holds this. It ends
+/// when dropped, also if the job panicked.
+pub(crate) struct LibraryTurn(Arc<AppState>);
+
+impl Drop for LibraryTurn {
+    fn drop(&mut self) {
+        self.0.scanning.store(false, Ordering::SeqCst);
+    }
+}
+
 impl AppState {
     pub fn open(catalog: &Path, readers: usize) -> CatResult<Arc<Self>> {
         Self::open_with(catalog, readers, false)
@@ -426,13 +436,11 @@ impl AppState {
         self: &Arc<Self>,
         only: Option<Vec<PathBuf>>,
     ) -> Result<Response, String> {
-        if self.scanning.swap(true, Ordering::SeqCst) {
-            return Err("a scan is already running".into());
-        }
+        let turn = self.try_turn().ok_or("a scan is already running")?;
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
             let result = state.rescan_blocking(only.as_deref());
-            state.scanning.store(false, Ordering::SeqCst);
+            drop(turn);
             match result {
                 Ok(finished) => {
                     state.scene_cache.clear();
@@ -443,6 +451,39 @@ impl AppState {
             }
         });
         Ok(Response::ScanStarted)
+    }
+
+    /// The library to oneself, if no scan or import has it.
+    fn try_turn(self: &Arc<Self>) -> Option<LibraryTurn> {
+        (!self.scanning.swap(true, Ordering::SeqCst)).then(|| LibraryTurn(self.clone()))
+    }
+
+    /// The library to oneself, after the scan or import that has it now (said as
+    /// `label`, which can be cancelled).
+    pub(crate) async fn library_turn(self: &Arc<Self>, label: &str) -> Result<LibraryTurn, String> {
+        let mut said = false;
+        let turn = loop {
+            if let Some(turn) = self.try_turn() {
+                break Ok(turn);
+            }
+            if self.cancel.load(Ordering::Relaxed) {
+                break Err("Cancelled.".into());
+            }
+            if !said {
+                said = true;
+                self.set_work(Some(WorkProgress {
+                    label: format!("{label}: waiting for the scan or import before it"),
+                    fraction: None,
+                    remaining_s: None,
+                    cancellable: true,
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        if said {
+            self.set_work(None);
+        }
+        turn
     }
 
     /// Whether a scan is running.

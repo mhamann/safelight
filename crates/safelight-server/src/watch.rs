@@ -27,12 +27,12 @@ const RESYNC: Duration = Duration::from_secs(60);
 
 /// Whether a change at `path` (in `root`) can matter to the library.
 pub(crate) fn relevant(path: &Path, root: &Path, excluded: &[PathBuf], own: &[PathBuf]) -> bool {
-    let hidden = path
+    let skipped = path
         .strip_prefix(root)
         .unwrap_or(path)
         .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-    !hidden
+        .any(|c| safelight_catalog::skips_folder(&c.as_os_str().to_string_lossy()));
+    !skipped
         && !excluded.iter().any(|e| path.starts_with(e))
         && !own.iter().any(|o| path.starts_with(o))
 }
@@ -175,6 +175,13 @@ mod tests {
             &excluded,
             &own
         ));
+        // Other programs' libraries: scans never look inside.
+        for apple in [
+            "/p/Photos Library.photoslibrary/originals/1/a.heic",
+            "/p/Photo Booth Library/Pictures/a.jpg",
+        ] {
+            assert!(!relevant(Path::new(apple), Path::new("/p"), &[], &[]));
+        }
         // Only what's below the root counts as hidden.
         assert!(relevant(
             Path::new("/x/.tmp1/p/a.jpg"),

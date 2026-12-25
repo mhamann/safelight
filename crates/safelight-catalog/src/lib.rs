@@ -43,7 +43,7 @@ pub use lightroom::{LightroomImportOptions, LightroomImportReport};
 pub use safelight_core as core;
 pub use scan::{
     FileSource, LocalFiles, RawPreviews, Reading, RebuildReport, ScanEvent, ScanOptions,
-    ScanReport, below, list_files, listed_path, read_file,
+    ScanReport, below, list_files, listed_path, read_file, skips_folder,
 };
 
 #[derive(Debug, thiserror::Error)]
