@@ -147,3 +147,162 @@ async fn pair_browse_and_unpair_a_computer() {
             .contains("isn't connected")
     );
 }
+
+/// Pair an agent sharing `shared` and connect it; returns its id.
+async fn paired_agent(
+    addr: std::net::SocketAddr,
+    ws: &mut Ws,
+    dir: &std::path::Path,
+    shared: &std::path::Path,
+) -> i64 {
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = format!("http://{addr}");
+    let pairing = tokio::spawn(async move {
+        safelight_agent::pair(&server, "Laptop", move |code, _| {
+            let _ = code_tx.send(code.to_owned());
+        })
+        .await
+    });
+    let code = code_rx.recv().await.unwrap();
+    send(ws, 900, Request::PairAgent { code }).await;
+    response(ws, 900).await;
+    let mut config = pairing.await.unwrap().unwrap();
+    config.share(shared).unwrap();
+    let path = dir.join("agent.json");
+    config.save(&path).unwrap();
+    tokio::spawn(async move { safelight_agent::run(&path).await });
+    event(ws, |e| *e == Event::AgentsChanged).await;
+    config.agent_id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_from_a_computer_sends_only_what_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("Pictures");
+    write_jpeg(&library.join("2024/old.jpg"), 1);
+    let catalog = tmp.path().join("catalog.sqlite");
+    safelight_catalog::Catalog::open(&catalog)
+        .unwrap()
+        .scan(&library, &Default::default(), &mut |_| {})
+        .unwrap();
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &token).await;
+
+    // On the other computer: a trip folder with one photo the library has, two new
+    // ones (one of them big enough to arrive in several chunks), and a copy.
+    let trip = tmp.path().join("laptop/Trip");
+    write_jpeg(&trip.join("Day1/same-as-old.jpg"), 1);
+    write_jpeg(&trip.join("Day1/a.jpg"), 2);
+    write_jpeg(&trip.join("Day1/a-copy.jpg"), 2);
+    let mut big = std::fs::read(trip.join("Day1/a.jpg")).unwrap();
+    big.extend((0..3_000_000u64).map(|i| (i * 7919 % 251) as u8)); // after EOI: still a JPEG
+    std::fs::write(trip.join("Day1/b.jpg"), &big).unwrap();
+    let id = paired_agent(addr, &mut ws, &tmp.path().join("laptop"), &trip).await;
+    let source = trip.canonicalize().unwrap().display().to_string();
+    let library_path = library.canonicalize().unwrap();
+
+    // A file the last try got partway through resumes; one that arrived corrupted
+    // is caught by its hash. (Staging is keyed by computer and folder.)
+    let key = blake3::hash(format!("{id}\n{source}").as_bytes()).to_hex();
+    let staging = tmp
+        .path()
+        .join(".catalog.staging")
+        .join(format!("agent-{id}-{}", &key[..16]))
+        .join("Day1");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join(".b.jpg.part"), &big[..1_500_000]).unwrap();
+
+    let import = |dry_run| Request::Import {
+        source: source.clone(),
+        destination: library_path.display().to_string(),
+        convert_to_dng: false,
+        dry_run,
+        agent: Some(id),
+    };
+    send(&mut ws, 1, import(true)).await;
+    let Response::ImportPlan(plan) = response(&mut ws, 1).await else {
+        panic!()
+    };
+    assert_eq!(plan.found, 4);
+    assert_eq!(plan.to_import, 2, "{plan:?}");
+    assert_eq!(plan.already_in_library, 2);
+
+    send(&mut ws, 2, import(false)).await;
+    assert_eq!(response(&mut ws, 2).await, Response::ImportStarted);
+    let finished = event(&mut ws, |e| matches!(e, Event::ImportFinished { .. })).await;
+    let Event::ImportFinished {
+        imported,
+        failed,
+        error,
+        ..
+    } = finished
+    else {
+        unreachable!()
+    };
+    assert_eq!((imported, failed, error), (2, 0, None));
+    // In dated folders (these test JPEGs carry no date: the file's own), whole.
+    let imported: Vec<std::path::PathBuf> = walk(&library_path)
+        .into_iter()
+        .filter(|p| !p.ends_with("2024/old.jpg"))
+        .collect();
+    assert_eq!(imported.len(), 2, "{imported:?}");
+    let b = imported.iter().find(|p| p.ends_with("b.jpg")).unwrap();
+    assert_eq!(std::fs::read(b).unwrap(), big, "resumed upload is intact");
+    assert!(!staging.exists(), "staging is cleaned up");
+    assert!(!tmp.path().join(".catalog.staging").exists());
+
+    // Again: nothing left to send.
+    send(&mut ws, 3, import(true)).await;
+    let Response::ImportPlan(plan) = response(&mut ws, 3).await else {
+        panic!()
+    };
+    assert_eq!(plan.to_import, 0);
+
+    // A corrupt partial upload is refused, not imported. (Day2 alone: the survey of
+    // the whole trip is reused for a while and doesn't know it.)
+    write_jpeg(&trip.join("Day2/c.jpg"), 3);
+    let day2_source = format!("{source}/Day2");
+    let key2 = blake3::hash(format!("{id}\n{day2_source}").as_bytes()).to_hex();
+    let staging2 = tmp
+        .path()
+        .join(".catalog.staging")
+        .join(format!("agent-{id}-{}", &key2[..16]));
+    std::fs::create_dir_all(&staging2).unwrap();
+    let c_len = std::fs::metadata(trip.join("Day2/c.jpg")).unwrap().len() as usize;
+    std::fs::write(staging2.join(".c.jpg.part"), vec![0u8; c_len / 2]).unwrap();
+    send(
+        &mut ws,
+        4,
+        Request::Import {
+            source: day2_source,
+            destination: library_path.display().to_string(),
+            convert_to_dng: false,
+            dry_run: false,
+            agent: Some(id),
+        },
+    )
+    .await;
+    assert_eq!(response(&mut ws, 4).await, Response::ImportStarted);
+    let Event::ImportFinished {
+        imported, failed, ..
+    } = event(&mut ws, |e| matches!(e, Event::ImportFinished { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((imported, failed), (0, 1));
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else if !p.file_name().unwrap().to_string_lossy().starts_with('.') {
+            out.push(p);
+        }
+    }
+    out
+}

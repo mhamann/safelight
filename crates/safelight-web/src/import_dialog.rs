@@ -52,6 +52,7 @@ pub fn ImportDialog(app: App) -> impl IntoView {
             destination: destination.get_untracked(),
             convert_to_dng: convert.get_untracked(),
             dry_run,
+            agent: agent.get_untracked(),
         };
         busy.set(true);
         error.set(None);
@@ -162,13 +163,13 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                 <div class="auth-error">{move || error.get()}</div>
                 <footer>
                     <span class="muted-inline">
-                        {move || agent.get().is_some().then_some("Importing from another computer arrives in the next update; browsing works now. ")}
                         {move || listing.get().and_then(|l| l.path.map(|_| {
                             let here = if l.photo_count > 0 { format!("{} photos here. ", l.photo_count) } else { String::new() };
-                            format!("{here}Imports this folder and everything inside it.")
+                            let from = if agent.get().is_some() { " Only photos your library doesn't have are copied over." } else { "" };
+                            format!("{here}Imports this folder and everything inside it.{from}")
                         }))}
                     </span>
-                    <button disabled=move || busy.get() || source().is_none() || agent.get().is_some() on:click=move |_| run(true)>
+                    <button disabled=move || busy.get() || source().is_none() on:click=move |_| run(true)>
                         {move || if busy.get() { "Checking…" } else { "Preview" }}
                     </button>
                     <button

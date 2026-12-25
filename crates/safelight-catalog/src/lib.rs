@@ -37,7 +37,7 @@ pub mod xmp;
 pub use develop::{HistoryEntry, Preset, PresetImportReport, Snapshot};
 pub use exclude::ExclusionImpact;
 pub use export::{ExportFormat, ExportOptions, Exported};
-pub use import::{ImportOptions, ImportReport};
+pub use import::{ImportOptions, ImportReport, RemotePlan, Survey, survey};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
 pub use safelight_core as core;
 pub use scan::{RawPreviews, RebuildReport, ScanEvent, ScanOptions, ScanReport};

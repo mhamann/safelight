@@ -19,7 +19,7 @@ pub mod agent;
 pub use agent::AgentInfo;
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 37;
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -114,6 +114,9 @@ pub enum Request {
         destination: String,
         convert_to_dng: bool,
         dry_run: bool,
+        /// `source` is on this paired computer: only photos the library doesn't have are
+        /// copied over, then imported as usual.
+        agent: Option<i64>,
     },
     /// Current edit for a photo, plus what the sliders need (as-shot white balance).
     /// Also warms the server's render cache for that photo.

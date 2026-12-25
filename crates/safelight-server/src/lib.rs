@@ -7,6 +7,7 @@
 //! commit in batches, so edits interleave with a running scan instead of waiting for it.
 //! All catalog work runs on Tokio's blocking pool.
 
+mod agent_import;
 mod agents;
 pub mod auth;
 mod develop;
@@ -100,6 +101,8 @@ pub struct AppState {
     cancel: AtomicBool,
     /// Paired computers: pairing codes waiting, and those connected.
     agents: agents::Agents,
+    /// The last survey of a folder on a paired computer (Preview, then Import).
+    survey_cache: agent_import::SurveyCache,
 }
 
 /// Where editing proxies are cached: next to the catalog, like previews
@@ -141,6 +144,7 @@ impl AppState {
             write_xmp: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             agents: Default::default(),
+            survey_cache: Default::default(),
         }))
     }
 
@@ -663,6 +667,7 @@ async fn handle(
             .await?
         {
             safelight_protocol::agent::AgentReply::Directory(d) => Ok(Response::Directory(d)),
+            _ => Err("unexpected answer from that computer".into()),
         },
         Request::Agents => state.agent_list().await.map(Response::Agents),
         Request::PairAgent { code } => state.pair_agent(user, &code).await,
@@ -682,9 +687,21 @@ async fn handle(
             destination,
             convert_to_dng,
             dry_run,
+            agent: None,
         } => {
             state
                 .import(source, destination, convert_to_dng, dry_run)
+                .await
+        }
+        Request::Import {
+            source,
+            destination,
+            convert_to_dng,
+            dry_run,
+            agent: Some(id),
+        } => {
+            state
+                .import_from_agent(id, source, destination, convert_to_dng, dry_run)
                 .await
         }
         Request::GetDevelop { id } => state.get_develop(id).await,
@@ -1047,6 +1064,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/agent/pair", get(agents::pair_socket))
         .route("/agent/ws", get(agents::agent_socket))
+        .route("/agent/upload", get(agent_import::upload_socket))
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))
         .route("/auth/local", get(auth::local))

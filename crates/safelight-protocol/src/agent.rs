@@ -5,17 +5,20 @@
 //!   someone signed in to Safelight enters that code, the agent gets its token.
 //! - `/agent/ws` (`Authorization: Bearer <token>`): the control channel. The agent
 //!   introduces itself ([`AgentUp::Hello`]); the server then makes [`AgentCall`]s,
-//!   each answered by an [`AgentUp::Reply`] with the same id.
+//!   each answered by an [`AgentUp::Reply`] with the same id (long ones report
+//!   [`AgentUp::Progress`] meanwhile).
+//! - `/agent/upload` (same token): files for an import, one socket per transfer so the
+//!   control channel stays responsive. See [`UploadUp`].
 //!
 //! Frames are `postcard`, like the app's own socket. Agent and server should run the
 //! same Safelight release; [`AGENT_PROTOCOL`] mismatches are refused with a message.
 
 use serde::{Deserialize, Serialize};
 
-pub use safelight_core::DirListing;
+pub use safelight_core::{DirListing, SourceFile};
 
 /// Bump on any incompatible change below.
-pub const AGENT_PROTOCOL: u32 = 1;
+pub const AGENT_PROTOCOL: u32 = 2;
 
 /// First frame on `/agent/pair`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +57,12 @@ pub enum AgentUp {
         id: u32,
         body: Result<AgentReply, String>,
     },
+    /// How far along call `id` is.
+    Progress {
+        id: u32,
+        done: u64,
+        total: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,12 +94,66 @@ pub enum AgentCall {
     /// List a folder (or, with `None`, the starting points: cards and other volumes,
     /// then shared folders). Answered with `Directory`.
     Browse { path: Option<String> },
+    /// Hash every photo and video in `path` (and below) and find when each was taken,
+    /// reporting progress by file. Answered with `Survey`.
+    Survey { path: String },
+    /// Upload `files` (paths below `folder`, from a survey) on `/agent/upload` for
+    /// import `job`. Answered with `Sent` once all were offered.
+    Send {
+        job: String,
+        folder: String,
+        files: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentReply {
     Directory(DirListing),
+    Survey {
+        files: Vec<SourceFile>,
+        /// `(path below the folder, why)`.
+        failed: Vec<(String, String)>,
+    },
+    Sent {
+        /// Files now on the server (including ones it already had from an earlier try).
+        stored: u64,
+        failed: Vec<(String, String)>,
+    },
 }
+
+/// Agent → server on `/agent/upload`: `Begin`, then per file `File` and (after the
+/// server's `Resume`) its bytes from that offset as `Chunk`s; `Done` at the end.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum UploadUp {
+    Begin {
+        job: String,
+    },
+    /// The next file (its size now; the server knows what content to expect).
+    File {
+        rel_path: String,
+        size: u64,
+    },
+    Chunk(Vec<u8>),
+    Done,
+}
+
+/// Server → agent on `/agent/upload`, answering each `File`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum UploadDown {
+    /// Already here (from an earlier try): skip it.
+    Have,
+    /// Send from byte `offset` (non-zero when an earlier try got partway).
+    Resume { offset: u64 },
+    /// Received and verified.
+    Stored,
+    /// Not taken (e.g. the content didn't match its hash); go on with the next.
+    Failed(String),
+    /// The import was cancelled or is gone: stop sending.
+    Stop(String),
+}
+
+/// Bytes per `Chunk`.
+pub const CHUNK: usize = 1 << 20;
 
 /// A paired computer, as the app shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

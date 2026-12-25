@@ -14,7 +14,8 @@ use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use safelight_catalog::browse::{Places, browse, canonical};
 use safelight_protocol::agent::{
-    AGENT_PROTOCOL, AgentCall, AgentDown, AgentHello, AgentReply, AgentUp, PairReply, PairRequest,
+    AGENT_PROTOCOL, AgentCall, AgentDown, AgentHello, AgentReply, AgentUp, CHUNK, PairReply,
+    PairRequest, UploadDown, UploadUp,
 };
 use safelight_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
@@ -254,6 +255,9 @@ async fn serve_inner(config_path: &Path, on_welcome: impl FnOnce(&str)) -> anyho
         }
     });
     let mut on_welcome = Some(on_welcome);
+    // Calls in flight end with the connection (an upload must not keep going on its
+    // own socket while the server, having lost us, asks again on a new one).
+    let mut calls = tokio::task::JoinSet::new();
     let ended = loop {
         // The server pings every 20 s; silence for longer means the link is gone.
         let msg = match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
@@ -282,8 +286,10 @@ async fn serve_inner(config_path: &Path, on_welcome: impl FnOnce(&str)) -> anyho
             Ok(AgentDown::Refused(why)) => break Ended::Refused(why),
             Ok(AgentDown::Call { id, call }) => {
                 let (out, path) = (out.clone(), config_path.to_path_buf());
-                tokio::spawn(async move {
-                    let body = answer(&path, call).await;
+                // (Reap finished ones as we go.)
+                while calls.try_join_next().is_some() {}
+                calls.spawn(async move {
+                    let body = answer(&path, id, call, &out).await;
                     let frame = encode(&AgentUp::Reply { id, body });
                     let _ = out.send(Message::Binary(frame.into())).await;
                 });
@@ -291,22 +297,167 @@ async fn serve_inner(config_path: &Path, on_welcome: impl FnOnce(&str)) -> anyho
             Err(e) => tracing::warn!("undecodable message from the server: {e}"),
         }
     };
+    calls.abort_all();
     drop(out);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     Ok(ended)
 }
 
-async fn answer(config_path: &Path, call: AgentCall) -> Result<AgentReply, String> {
+async fn answer(
+    config_path: &Path,
+    id: u32,
+    call: AgentCall,
+    out: &tokio::sync::mpsc::Sender<Message>,
+) -> Result<AgentReply, String> {
     let config = Config::load(config_path).map_err(|e| e.to_string())?;
+    let places = config.places();
     match call {
         AgentCall::Browse { path } => {
-            let places = config.places();
             tokio::task::spawn_blocking(move || browse(path.as_deref(), &places))
                 .await
                 .map_err(|e| e.to_string())?
                 .map(AgentReply::Directory)
         }
+        AgentCall::Survey { path } => {
+            let folder = canonical(Path::new(&path)).map_err(|e| format!("{path}: {e}"))?;
+            if !places.permits(&folder) {
+                return Err(format!("{} isn't shared", folder.display()));
+            }
+            let out = out.clone();
+            tokio::task::spawn_blocking(move || {
+                // At most a few reports a second (dropped if the link is busy).
+                let last = std::sync::Mutex::new(std::time::Instant::now());
+                let progress = |done: u64, total: u64| {
+                    let mut last = last
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if done == total || last.elapsed() >= Duration::from_millis(250) {
+                        *last = std::time::Instant::now();
+                        let frame = encode(&AgentUp::Progress { id, done, total });
+                        let _ = out.try_send(Message::Binary(frame.into()));
+                    }
+                };
+                safelight_catalog::survey(&folder, &|p| places.permits(p), &progress)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|s| AgentReply::Survey {
+                files: s.files,
+                failed: s.failed,
+            })
+            .map_err(|e| e.to_string())
+        }
+        AgentCall::Send { job, folder, files } => send_files(&config, &job, &folder, files)
+            .await
+            .map_err(|e| format!("{e:#}")),
     }
+}
+
+/// Upload `files` (below `folder`) for import `job` on `/agent/upload`.
+async fn send_files(
+    config: &Config,
+    job: &str,
+    folder: &str,
+    files: Vec<String>,
+) -> anyhow::Result<AgentReply> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let places = config.places();
+    let folder = canonical(Path::new(folder)).with_context(|| folder.to_owned())?;
+    if !places.permits(&folder) {
+        bail!("{} isn't shared", folder.display());
+    }
+    let url = socket_url(&config.server, "upload")?;
+    let mut request = url.as_str().into_client_request()?;
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {}", config.token).parse()?);
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .with_context(|| format!("connecting to {url}"))?;
+    let send = |up: &UploadUp| Message::Binary(encode(up).into());
+    ws.send(send(&UploadUp::Begin {
+        job: job.to_owned(),
+    }))
+    .await?;
+    async fn next_down<S>(ws: &mut S) -> anyhow::Result<UploadDown>
+    where
+        S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin,
+    {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(300), ws.next()).await {
+                Err(_) => bail!("the server stopped answering"),
+                Ok(None) => bail!("the server closed the upload"),
+                Ok(Some(m)) => {
+                    if let Message::Binary(b) = m? {
+                        return Ok(decode::<UploadDown>(&b)?);
+                    }
+                }
+            }
+        }
+    }
+    let (mut stored, mut failed) = (0u64, Vec::new());
+    for rel in files {
+        let path = rel.split('/').fold(folder.clone(), |p, part| p.join(part));
+        let real = match canonical(&path) {
+            Ok(r) if places.permits(&r) => r,
+            Ok(_) => {
+                failed.push((rel, "not in a shared folder".to_owned()));
+                continue;
+            }
+            Err(e) => {
+                failed.push((rel, e.to_string()));
+                continue;
+            }
+        };
+        let mut file = match tokio::fs::File::open(&real).await {
+            Ok(f) => f,
+            Err(e) => {
+                failed.push((rel, e.to_string()));
+                continue;
+            }
+        };
+        let size = file.metadata().await?.len();
+        ws.send(send(&UploadUp::File {
+            rel_path: rel.clone(),
+            size,
+        }))
+        .await?;
+        let offset = match next_down(&mut ws).await? {
+            UploadDown::Have => {
+                stored += 1;
+                continue;
+            }
+            UploadDown::Resume { offset } => offset,
+            UploadDown::Failed(why) => {
+                failed.push((rel, why));
+                continue;
+            }
+            UploadDown::Stop(why) => bail!("{why}"),
+            UploadDown::Stored => bail!("the server answered out of turn"),
+        };
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut left = size.saturating_sub(offset);
+        let mut buf = vec![0u8; CHUNK];
+        while left > 0 {
+            let want = (left as usize).min(CHUNK);
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                bail!("{rel} got shorter while it was being sent");
+            }
+            ws.send(send(&UploadUp::Chunk(buf[..n].to_vec()))).await?;
+            left -= n as u64;
+        }
+        match next_down(&mut ws).await? {
+            UploadDown::Stored => stored += 1,
+            UploadDown::Failed(why) => failed.push((rel, why)),
+            UploadDown::Stop(why) => bail!("{why}"),
+            _ => bail!("the server answered out of turn"),
+        }
+    }
+    ws.send(send(&UploadUp::Done)).await?;
+    let _ = ws.close(None).await;
+    Ok(AgentReply::Sent { stored, failed })
 }
 
 /// Stay connected: [`serve_once`] again after each loss, backing off up to a minute.

@@ -20,7 +20,7 @@ use std::time::Instant;
 use chrono::{Datelike, NaiveDate};
 use rayon::prelude::*;
 use rusqlite::params;
-use safelight_core::MediaKind;
+use safelight_core::{MediaKind, SourceFile};
 
 use crate::scan::{ScanReport, discover, file_for_path};
 use crate::{Catalog, CatalogError, Result, ScanOptions, now};
@@ -439,6 +439,157 @@ impl Catalog {
     }
 }
 
+/// What another computer's folder holds, for [`Catalog::plan_remote`].
+#[derive(Debug, Default, Clone)]
+pub struct Survey {
+    pub files: Vec<SourceFile>,
+    /// `(path below the folder, why)` for files that couldn't be read.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Hash every photo and video in `folder` and find when each was taken, reading each
+/// file once (what an agent does before an import; nothing is written). `permits`
+/// vets each file's real path (links are followed), so links can't reach past what's
+/// shared. `progress(done, total)` is called from worker threads.
+pub fn survey(
+    folder: &Path,
+    permits: &(dyn Fn(&Path) -> bool + Sync),
+    progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<Survey> {
+    if !folder.is_dir() {
+        return Err(CatalogError::RootUnavailable(folder.to_path_buf()));
+    }
+    let folder = crate::browse::canonical(folder)?;
+    let mut walk = ScanReport::default();
+    let found = discover(&folder, &[], &mut walk);
+    let total = found.len() as u64;
+    let done = std::sync::atomic::AtomicU64::new(0);
+    progress(0, total);
+    let results: Vec<(String, std::result::Result<SourceFile, String>)> = found
+        .into_par_iter()
+        .map(|f| {
+            let rel_path = if f.rel_dir.is_empty() {
+                f.name.clone()
+            } else {
+                format!("{}/{}", f.rel_dir.replace('\\', "/"), f.name)
+            };
+            let result = (|| {
+                let real = crate::browse::canonical(&f.abs).map_err(|e| e.to_string())?;
+                if !permits(&real) {
+                    return Err("links outside the shared folders".to_owned());
+                }
+                let (data, hash) = if f.kind.is_video() {
+                    (Arc::new(Vec::new()), hash_file(&f.abs)?)
+                } else {
+                    let data = Arc::new(fs::read(&f.abs).map_err(|e| format!("read: {e}"))?);
+                    let hash = *blake3::hash(&data).as_bytes();
+                    (data, hash)
+                };
+                let date = safelight_decode::read_metadata(&f.abs, f.kind, data)
+                    .ok()
+                    .and_then(|m| m.capture_time)
+                    .map(|t| t.date())
+                    .or_else(|| file_date(&f.abs));
+                Ok(SourceFile {
+                    rel_path: rel_path.clone(),
+                    size: f.size,
+                    mtime_ns: f.mtime_ns,
+                    hash,
+                    date,
+                })
+            })();
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            progress(n, total);
+            (rel_path, result)
+        })
+        .collect();
+    let mut out = Survey::default();
+    for (rel, r) in results {
+        match r {
+            Ok(f) => out.files.push(f),
+            Err(e) => out.failed.push((rel, e)),
+        }
+    }
+    out.failed.extend(walk.failed.into_iter().map(|(p, e)| {
+        let rel = p.strip_prefix(&folder).unwrap_or(&p).display().to_string();
+        (rel, e)
+    }));
+    out.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
+/// What importing a surveyed folder would do.
+#[derive(Debug, Default, Clone)]
+pub struct RemotePlan {
+    /// Indices into the survey's files of those to bring over: content the library
+    /// doesn't have, each once (the first by path when a folder holds copies).
+    pub wanted: Vec<usize>,
+    pub already_in_library: u64,
+    pub to_convert: u64,
+    /// `(source path, destination)` for some of `wanted` (the destination's final name
+    /// may get a `-2` if taken).
+    pub sample: Vec<(String, String)>,
+}
+
+impl Catalog {
+    /// Plan importing a folder on another computer into `destination`.
+    pub fn plan_remote(
+        &self,
+        files: &[SourceFile],
+        destination: &Path,
+        convert_to_dng: bool,
+    ) -> Result<RemotePlan> {
+        let known: HashSet<[u8; 32]> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT hash FROM files UNION SELECT source_hash FROM import_sources")?;
+            stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?
+                .filter_map(|h| h.ok().and_then(|h| h.try_into().ok()))
+                .collect()
+        };
+        let mut plan = RemotePlan::default();
+        let mut seen = HashSet::new();
+        for (i, f) in files.iter().enumerate() {
+            if known.contains(&f.hash) || !seen.insert(f.hash) {
+                plan.already_in_library += 1;
+                continue;
+            }
+            let name = f.rel_path.rsplit('/').next().unwrap_or(&f.rel_path);
+            let kind = Path::new(name)
+                .extension()
+                .and_then(|x| x.to_str())
+                .and_then(MediaKind::from_extension);
+            let convert = convert_to_dng && kind == Some(MediaKind::Raw);
+            plan.to_convert += convert as u64;
+            if plan.sample.len() < 50 {
+                let dest_name = if convert {
+                    let stem = Path::new(name)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    format!("{stem}.dng")
+                } else {
+                    name.to_owned()
+                };
+                let folder = f
+                    .date
+                    .map(date_folder)
+                    .unwrap_or_else(|| "(undated)".into());
+                plan.sample.push((
+                    f.rel_path.clone(),
+                    destination
+                        .join(folder)
+                        .join(dest_name)
+                        .display()
+                        .to_string(),
+                ));
+            }
+            plan.wanted.push(i);
+        }
+        Ok(plan)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +826,61 @@ mod tests {
         assert_eq!(report.bytes_written, fs::metadata(&clip).unwrap().len());
         let items = cat.grid(&Default::default()).unwrap();
         assert!(items.len() == 1 && items[0].duration.is_some());
+    }
+
+    #[test]
+    fn surveys_and_plans_what_another_computer_would_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("Pictures");
+        camera_jpeg(&library.join("old.jpg"), 1, "2024-05-01 12:00:00");
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&library, &Default::default(), &mut |_| {})
+            .unwrap();
+
+        let card = tmp.path().join("card");
+        camera_jpeg(&card.join("DCIM/IMG_1.JPG"), 1, "2024-05-01 12:00:00"); // in library
+        camera_jpeg(&card.join("DCIM/IMG_2.JPG"), 2, "2025-12-25 09:30:00");
+        fs::copy(card.join("DCIM/IMG_2.JPG"), card.join("DCIM/copy.JPG")).unwrap();
+        fs::write(card.join("DCIM/IMG_3.CR3"), b"not really a raw").unwrap();
+        let calls = std::sync::atomic::AtomicU64::new(0);
+        let progress = |_, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        let s = survey(&card, &|_| true, &progress).unwrap();
+        assert_eq!(s.files.len(), 4);
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+        let two = s
+            .files
+            .iter()
+            .find(|f| f.rel_path == "DCIM/IMG_2.JPG")
+            .unwrap();
+        assert_eq!(two.date, NaiveDate::from_ymd_opt(2025, 12, 25));
+        assert_eq!(
+            two.hash,
+            *blake3::hash(&fs::read(card.join("DCIM/IMG_2.JPG")).unwrap()).as_bytes()
+        );
+
+        let dest = library.canonicalize().unwrap();
+        let plan = cat.plan_remote(&s.files, &dest, true).unwrap();
+        let wanted: Vec<&str> = plan
+            .wanted
+            .iter()
+            .map(|&i| s.files[i].rel_path.as_str())
+            .collect();
+        // The library's copy and the card's second copy stay behind.
+        assert_eq!(wanted, ["DCIM/IMG_2.JPG", "DCIM/IMG_3.CR3"]);
+        assert_eq!(plan.already_in_library, 2);
+        assert_eq!(plan.to_convert, 1);
+        assert!(
+            plan.sample[0].1.ends_with("2025/2025-12-25/IMG_2.JPG"),
+            "{:?}",
+            plan.sample
+        );
+        assert!(plan.sample[1].1.ends_with("IMG_3.dng"), "{:?}", plan.sample);
+
+        // Nothing outside what's permitted is read.
+        let none = survey(&card, &|p| !p.ends_with("IMG_2.JPG"), &|_, _| {}).unwrap();
+        assert_eq!(none.files.len(), 3);
+        assert_eq!(none.failed.len(), 1);
     }
 }

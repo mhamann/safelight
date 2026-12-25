@@ -1502,7 +1502,7 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       to `safelight_catalog::browse` so the server and agents share it.
 - [x] **App:** Devices lists computers (connected, or when last seen; platform; Remove)
       and pairs new ones; the Import dialog's "From" picks this server or a connected
-      computer and browses it (importing from it is the next slice).
+      computer and browses it.
 - [x] **Background:** `safelight service install --agent` (launchd `app.safelight.agent`,
       systemd `safelight-agent.service`; on Windows a per-user logon entry running it
       without a console window, logging to `%LOCALAPPDATA%\Safelight\agent.log`).
@@ -1514,13 +1514,35 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       up on and refused on reconnect.
 - Protocol 37 (agent requests, `Browse.agent`); agent protocol 1.
 
-### Slice AP: importing from a computer
+### Slice AP: importing from a computer ✅
 
-- [ ] The agent hashes the chosen folder (capture dates read there) and the server
-      plans against `files` and `import_sources`: only photos it doesn't have travel.
-- [ ] Transfers on their own socket, by content hash, resumable, verified on arrival,
-      into a staging folder; then the usual import (date folders, DNG conversion,
-      verified copies) runs on them. Progress for everyone.
+- [x] **Survey:** the agent hashes the chosen folder and reads when each photo was
+      taken (`safelight_catalog::survey`, the same rules as a card import; links that
+      lead outside what's shared are refused per file), reporting progress
+      ("Checking photos on Studio PC: 120 of 900"). Preview and the Import that
+      follows share one survey (kept 15 minutes), so a card is read once.
+- [x] **Plan:** the server compares against `files` and `import_sources`
+      (`Catalog::plan_remote`): only photos the library doesn't have travel, a folder's
+      copies once; Preview shows where they'll land.
+- [x] **Transfer:** on its own socket (`/agent/upload`, the agent's token, one per
+      import), 1 MB chunks into a hidden staging folder beside the catalog
+      (`.catalog.staging/agent-<id>-<folder>`). Each file is checked against the hash
+      from the survey before it counts; a partial file is resumed from where it
+      stopped, also across server restarts; a dropped connection is waited out (10
+      minutes per drop, 20 drops) and the rest asked for again. Calls in flight end
+      with the agent's connection, and a newer upload connection supersedes an older
+      one, so two never write one file. Progress by bytes, with time left, and
+      Cancel.
+- [x] **Import:** the usual one, on the staged files (date folders from the capture
+      date or the original file date, DNG conversion, verified copies, sources
+      remembered); staging is removed after.
+- [x] Tests: survey and plan (library copy and in-folder duplicate skipped, raws
+      planned as DNGs, unpermitted files refused); end to end, a computer's folder
+      imports only what's missing, a 3 MB file resumes from a half-arrived part and
+      lands intact, a second Preview finds nothing new, and a corrupted partial upload
+      is refused rather than imported. Checked in the browser: Preview then Import of
+      three photos from a paired computer.
+- Protocol 38 (`Import.agent`); agent protocol 2.
 
 ### Slice AQ: uploading from a phone
 

@@ -469,6 +469,21 @@ pub struct PhotoFilter {
     pub offset: Option<u32>,
 }
 
+/// A photo or video in a folder on another computer, as its agent found it (to plan an
+/// import without moving anything yet).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFile {
+    /// Below the chosen folder, `/`-separated.
+    pub rel_path: String,
+    pub size: u64,
+    /// Modification time (ns since the epoch): the date when there's no capture date.
+    pub mtime_ns: i64,
+    /// BLAKE3 of the whole file.
+    pub hash: [u8; 32],
+    /// When it was taken (else the file's date), for the `YYYY/YYYY-MM-DD` folder.
+    pub date: Option<chrono::NaiveDate>,
+}
+
 /// A folder listing, for picking an import source (see `safelight_catalog::browse`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DirListing {

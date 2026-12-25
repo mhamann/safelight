@@ -64,6 +64,7 @@ async fn browse_plan_and_import_a_card() {
             destination: "/tmp".into(),
             convert_to_dng: false,
             dry_run: true,
+            agent: None,
         },
     )
     .await;
@@ -81,6 +82,7 @@ async fn browse_plan_and_import_a_card() {
         destination: library.clone(),
         convert_to_dng: true,
         dry_run,
+        agent: None,
     };
     send(&mut ws, 3, import(true)).await;
     let Response::ImportPlan(plan) = response(&mut ws, 3).await else {

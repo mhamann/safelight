@@ -48,11 +48,19 @@ struct Pending {
     approve: oneshot::Sender<PairReply>,
 }
 
+/// Reports a call's progress: `(done, total)`.
+pub(crate) type Progress = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+struct Call {
+    reply: oneshot::Sender<Result<AgentReply, String>>,
+    progress: Option<Progress>,
+}
+
 struct Conn {
     serial: u64,
     hello: AgentHello,
     out: mpsc::Sender<Message>,
-    calls: Mutex<HashMap<u32, oneshot::Sender<Result<AgentReply, String>>>>,
+    calls: Mutex<HashMap<u32, Call>>,
     next_call: AtomicU32,
 }
 
@@ -62,6 +70,8 @@ pub(crate) struct Agents {
     conns: Mutex<HashMap<i64, Arc<Conn>>>,
     serial: AtomicU64,
     wrong_codes: Mutex<(u32, Option<Instant>)>,
+    /// Imports waiting for files on `/agent/upload`, by job token.
+    pub(crate) uploads: Mutex<HashMap<String, Arc<crate::agent_import::Upload>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -87,6 +97,10 @@ impl Agents {
     fn online(&self, id: i64) -> Option<Arc<Conn>> {
         lock(&self.conns).get(&id).cloned()
     }
+
+    pub(crate) fn is_online(&self, id: i64) -> bool {
+        lock(&self.conns).contains_key(&id)
+    }
 }
 
 impl AppState {
@@ -110,11 +124,22 @@ impl AppState {
             .collect())
     }
 
-    /// Ask a connected agent something, and wait for its answer.
+    /// Ask a connected agent something, and wait (up to 30 s) for its answer.
     pub(crate) async fn call_agent(
         self: &Arc<Self>,
         id: i64,
         call: AgentCall,
+    ) -> Result<AgentReply, String> {
+        self.call_agent_with(id, call, CALL_TIMEOUT, None).await
+    }
+
+    /// [`Self::call_agent`], waiting up to `timeout`, with progress reports.
+    pub(crate) async fn call_agent_with(
+        self: &Arc<Self>,
+        id: i64,
+        call: AgentCall,
+        timeout: Duration,
+        progress: Option<Progress>,
     ) -> Result<AgentReply, String> {
         let conn = self
             .agents
@@ -122,13 +147,19 @@ impl AppState {
             .ok_or("that computer isn't connected")?;
         let call_id = conn.next_call.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        lock(&conn.calls).insert(call_id, tx);
+        lock(&conn.calls).insert(
+            call_id,
+            Call {
+                reply: tx,
+                progress,
+            },
+        );
         let frame = encode(&AgentDown::Call { id: call_id, call });
         if conn.out.send(Message::Binary(frame.into())).await.is_err() {
             lock(&conn.calls).remove(&call_id);
             return Err("that computer disconnected".into());
         }
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err("that computer disconnected".into()),
             Err(_) => {
@@ -329,7 +360,7 @@ fn forget_pending(state: &AppState, serial: u64) {
 // ---------------------------------------------------------------------------------------
 // Control socket
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)?
         .to_str()
@@ -448,8 +479,20 @@ async fn agent_session(
         match msg {
             Message::Binary(b) => match decode::<AgentUp>(&b) {
                 Ok(AgentUp::Reply { id: call, body }) => {
-                    if let Some(tx) = lock(&conn.calls).remove(&call) {
-                        let _ = tx.send(body);
+                    if let Some(call) = lock(&conn.calls).remove(&call) {
+                        let _ = call.reply.send(body);
+                    }
+                }
+                Ok(AgentUp::Progress {
+                    id: call,
+                    done,
+                    total,
+                }) => {
+                    let progress = lock(&conn.calls)
+                        .get(&call)
+                        .and_then(|c| c.progress.clone());
+                    if let Some(p) = progress {
+                        p(done, total);
                     }
                 }
                 Ok(AgentUp::Hello(_)) => {}
