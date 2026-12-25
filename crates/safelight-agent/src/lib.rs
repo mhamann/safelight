@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
 
 pub mod connect;
+mod watch;
 pub use connect::Tailnet;
 
 /// What pairing leaves behind: where the server is and how to prove who we are.
@@ -271,9 +272,21 @@ async fn serve_inner(config_path: &Path, on_welcome: impl FnOnce(&str)) -> anyho
     // Calls in flight end with the connection (an upload must not keep going on its
     // own socket while the server, having lost us, asks again on a new one).
     let mut calls = tokio::task::JoinSet::new();
+    // Folders kept in the library, watched for changes while connected.
+    let watched = watch::Roots::default();
+    let (changed_tx, mut changed) = tokio::sync::mpsc::channel::<String>(16);
+    watch::spawn(watched.clone(), changed_tx);
     let ended = loop {
         // The server pings every 20 s; silence for longer means the link is gone.
-        let msg = match tokio::time::timeout(Duration::from_secs(60), stream.next()).await {
+        let next = tokio::select! {
+            next = tokio::time::timeout(Duration::from_secs(60), stream.next()) => next,
+            Some(root) = changed.recv() => {
+                let frame = encode(&AgentUp::Changed { root });
+                let _ = out.send(Message::Binary(frame.into())).await;
+                continue;
+            }
+        };
+        let msg = match next {
             Ok(Some(Ok(m))) => m,
             Ok(Some(Err(e))) => break Ended::Lost(e.into()),
             Ok(None) => break Ended::Lost(anyhow::anyhow!("the server closed the connection")),
@@ -297,6 +310,17 @@ async fn serve_inner(config_path: &Path, on_welcome: impl FnOnce(&str)) -> anyho
                 }
             }
             Ok(AgentDown::Refused(why)) => break Ended::Refused(why),
+            Ok(AgentDown::Call {
+                id,
+                call: AgentCall::Watch { roots },
+            }) => {
+                watched.set(roots);
+                let frame = encode(&AgentUp::Reply {
+                    id,
+                    body: Ok(AgentReply::Watching),
+                });
+                let _ = out.send(Message::Binary(frame.into())).await;
+            }
             Ok(AgentDown::Call { id, call }) => {
                 let (out, path) = (out.clone(), config_path.to_path_buf());
                 // (Reap finished ones as we go.)
@@ -360,6 +384,8 @@ async fn answer(
             })
             .map_err(|e| e.to_string())
         }
+        // (Handled as it arrives, in the connection loop.)
+        AgentCall::Watch { .. } => Ok(AgentReply::Watching),
         AgentCall::Send { job, folder, files } => send_files(&config, &job, &folder, files)
             .await
             .map_err(|e| format!("{e:#}")),

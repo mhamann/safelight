@@ -424,14 +424,38 @@ async fn a_computers_folder_stays_there_and_is_cataloged_here() {
         sidebar.folders
     );
 
-    // A photo added there while connected shows up on Rescan.
-    write_jpeg(&pictures.join("2026/c.jpg"), 3);
-    send(&mut ws, 5, Request::Rescan).await;
-    assert_eq!(response(&mut ws, 5).await, Response::ScanStarted);
-    let finished = event(&mut ws, |e| matches!(e, Event::ScanFinished { .. })).await;
+    // A photo dropped in there arrives by itself: the agent watches its kept folders
+    // and the server rescans that one. (FSEvents can miss the very first change after
+    // a watch starts: try again with another.)
+    let mut arrived = false;
+    for n in 0..3u8 {
+        write_jpeg(&pictures.join(format!("2026/new-{n}.jpg")), 10 + n);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(Ok(msg))) = tokio::time::timeout(
+                Duration::from_secs(1),
+                futures_util::StreamExt::next(&mut ws),
+            )
+            .await
+            else {
+                continue;
+            };
+            if let tokio_tungstenite::tungstenite::Message::Binary(b) = msg
+                && let Ok(ServerMessage::Event(Event::ScanFinished { added, .. })) =
+                    safelight_protocol::decode(&b)
+                && added >= 1
+            {
+                arrived = true;
+                break;
+            }
+        }
+        if arrived {
+            break;
+        }
+    }
     assert!(
-        matches!(finished, Event::ScanFinished { added: 1, .. }),
-        "{finished:?}"
+        arrived,
+        "a new photo in a kept folder should be scanned without Rescan"
     );
 }
 

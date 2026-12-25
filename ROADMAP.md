@@ -1637,10 +1637,21 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       after the computer disconnects it still exports, while an unfetched one fails
       saying the computer isn't connected.
 
+### Slice AU: watching kept folders ✅
+
+- [x] When a computer connects (and when a folder is added), the server tells it which
+      of its folders are kept in the library (`Watch`); the agent watches them (notify:
+      FSEvents, inotify, ReadDirectoryChangesW) and says `Changed` once a folder has
+      been quiet 3 s (or 30 s into a long copy), ignoring hidden files. The server
+      rescans just that folder, waiting its turn if a scan or import is running.
+      While disconnected nothing is watched; the catch-up scan on connecting covers it.
+- [x] Test: a photo dropped into a kept folder is cataloged without a Rescan.
+- Agent protocol 4.
+
 ### Later in this stage
 
-- An agent-side file watcher (new photos without a Rescan); excluding folders on a
-  computer; XMP written back there; a Windows service rather than a logon entry.
+- Excluding folders on a computer; XMP written back there; a Windows service rather
+  than a logon entry; trying it on a real Windows PC and with a real Tailscale key.
 
 ## Findings log
 

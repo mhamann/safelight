@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use safelight_core::{DirListing, FileReading, ListedFile, SourceFile};
 
 /// Bump on any incompatible change below.
-pub const AGENT_PROTOCOL: u32 = 3;
+pub const AGENT_PROTOCOL: u32 = 4;
 
 /// First frame on `/agent/pair`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +63,10 @@ pub enum AgentUp {
         done: u64,
         total: u64,
     },
+    /// Files changed in `root` (one of those given in `Watch`) and have settled.
+    Changed {
+        root: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +108,9 @@ pub enum AgentCall {
         folder: String,
         files: Vec<String>,
     },
+    /// Watch these folders kept in the library (replacing any watched before) and say
+    /// `Changed` when files change in one. Answered with `Watching`.
+    Watch { roots: Vec<String> },
     /// Every photo and video below `root`, a folder kept in the library where it is.
     /// Answered with `Listed`.
     ListRoot { root: String },
@@ -139,6 +146,7 @@ pub enum AgentReply {
         problems: Vec<(String, String)>,
     },
     Readings(Vec<Result<(FileReading, Vec<String>), String>>),
+    Watching,
 }
 
 /// Agent → server on `/agent/upload`: `Begin`, then per file `File` and (after the

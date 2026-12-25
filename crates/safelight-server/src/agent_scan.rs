@@ -132,19 +132,49 @@ impl AppState {
         .await?;
         let root = self.write(move |c| c.add_agent_root(agent, &path)).await?;
         self.emit(safelight_protocol::Event::LibraryChanged);
+        self.watch_agent_roots(agent).await;
         self.start_rescan_of(Some(vec![root.path]))
     }
 
-    /// A computer connected: catch up on its folders in the library.
-    pub(crate) async fn rescan_agent_roots(self: &Arc<Self>, agent: i64) {
+    /// Tell computer `agent` which of its folders to watch.
+    async fn watch_agent_roots(self: &Arc<Self>, agent: i64) -> Vec<PathBuf> {
         let roots: Vec<PathBuf> = match self.read(|c| c.roots()).await {
             Ok(roots) => roots
                 .into_iter()
                 .filter(|r| r.agent == Some(agent))
                 .map(|r| r.path)
                 .collect(),
-            Err(_) => return,
+            Err(_) => return Vec::new(),
         };
+        let there = roots
+            .iter()
+            .filter_map(|r| safelight_catalog::parse_agent_root(&r.to_string_lossy()))
+            .map(|(_, p)| p)
+            .collect();
+        if let Err(e) = self
+            .call_agent(agent, AgentCall::Watch { roots: there })
+            .await
+        {
+            tracing::info!("agent {agent} isn't watching its folders: {e}");
+        }
+        roots
+    }
+
+    /// Files changed in `root` on computer `agent`: rescan it (once whatever scan or
+    /// import is running is done).
+    pub(crate) async fn agent_folder_changed(self: &Arc<Self>, agent: i64, root: &str) {
+        let path = PathBuf::from(safelight_catalog::agent_root(agent, root));
+        for _ in 0..60 {
+            match self.start_rescan_of(Some(vec![path.clone()])) {
+                Ok(_) => return,
+                Err(_) => tokio::time::sleep(Duration::from_secs(10)).await,
+            }
+        }
+    }
+
+    /// A computer connected: watch its folders in the library and catch up on them.
+    pub(crate) async fn rescan_agent_roots(self: &Arc<Self>, agent: i64) {
+        let roots = self.watch_agent_roots(agent).await;
         if roots.is_empty() {
             return;
         }

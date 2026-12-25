@@ -505,6 +505,10 @@ async fn agent_session(
                         p(done, total);
                     }
                 }
+                Ok(AgentUp::Changed { root }) => {
+                    let state = state.clone();
+                    tokio::spawn(async move { state.agent_folder_changed(id, &root).await });
+                }
                 Ok(AgentUp::Hello(_)) => {}
                 Err(e) => tracing::warn!("agent {id}: undecodable frame: {e}"),
             },

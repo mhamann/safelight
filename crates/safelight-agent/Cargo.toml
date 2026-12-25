@@ -9,6 +9,7 @@ description = "Connects a computer to a Safelight server so its photos can be br
 [dependencies]
 anyhow = "1.0.105"
 directories = "6.0.0"
+notify = "8.2.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 rayon = "1.12.0"
 # ring, not aws-lc-rs: builds for Windows without cmake/nasm.

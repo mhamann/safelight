@@ -5842,6 +5842,7 @@ dependencies = [
  "anyhow",
  "directories",
  "futures-util",
+ "notify",
  "rayon",
  "rustls",
  "safelight-catalog",
