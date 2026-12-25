@@ -300,7 +300,7 @@ pub fn SpotsPanel(
                 </span>
             </summary>
             <Show when=move || active.get()>
-                <p class="dev-hint touch-only">"Tap a blemish. Drag its circle, or the one it's copied from, to adjust; two fingers zoom."</p>
+                <Show when=move || count() == 0><p class="dev-hint touch-only">"Tap a blemish. Drag its circle, or the one it's copied from, to adjust; two fingers zoom."</p></Show>
                 <p class="dev-hint not-touch">"Click a spot to remove it. Drag a circle to move it, or the source to pick where it's copied from. Delete removes the selected spot."</p>
                 <div class="brush-options">
                     {mode_button(SpotMode::Heal, "Heal")}

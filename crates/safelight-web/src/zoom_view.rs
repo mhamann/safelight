@@ -29,6 +29,17 @@ type Shared = Option<Rc<RefCell<CanvasRenderer>>>;
 /// (fractions, in the crop's frame).
 type Region = ((f64, f64, f64, f64), (f64, f64));
 
+/// What the 100% view of a box (CSS px) shows in its middle when asked for `center`.
+pub fn shown_center(
+    center: (f64, f64),
+    boxed: (f64, f64),
+    full: (f64, f64),
+    crop: &Crop,
+) -> (f64, f64) {
+    let dpr = device_pixel_ratio();
+    region_for(center, (boxed.0 * dpr, boxed.1 * dpr), full, crop).1
+}
+
 /// The view (`view` device px) around `center` (frame fractions) of a `full`-pixel
 /// photo, kept inside the crop: the upright photo region covering it (fractions) and
 /// the clamped center.
@@ -239,6 +250,16 @@ pub fn ZoomView(
             let _ = w.request_animation_frame(cb.unchecked_ref());
         }
     };
+    // The GPU was taken away: its tile went with it. (The fitted view gets a new one;
+    // the server renders this until then.)
+    Effect::new(move |before: Option<u32>| {
+        let n = gpu::lost().get();
+        if before.is_some_and(|b| b != n) {
+            tile_renderer.set_value(None);
+            tile.set(None);
+        }
+        n
+    });
     let detections = crate::detect::changed();
     Effect::new(move |_| {
         render_settings.track();

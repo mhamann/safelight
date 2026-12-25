@@ -92,8 +92,52 @@ fn show_sliding(input: &HtmlInputElement, told: Option<RwSignal<Option<String>>>
     });
 }
 
-/// Listeners, working for as long as this is kept.
+/// Things (listeners, mostly) that work for as long as this is kept.
 pub type Listeners = Vec<Box<dyn Any>>;
+
+/// An event listener that's removed when dropped: nothing runs for a view that's gone.
+pub struct Listener<E: wasm_bindgen::convert::FromWasmAbi + 'static> {
+    target: web_sys::EventTarget,
+    name: &'static str,
+    capture: bool,
+    f: Closure<dyn Fn(E)>,
+}
+
+impl<E: wasm_bindgen::convert::FromWasmAbi + 'static> Listener<E> {
+    /// Not passive: `f` may prevent the browser's own action.
+    pub fn new(
+        target: &web_sys::EventTarget,
+        name: &'static str,
+        capture: bool,
+        f: Box<dyn Fn(E)>,
+    ) -> Self {
+        let f = Closure::<dyn Fn(E)>::new(f);
+        let options = web_sys::AddEventListenerOptions::new();
+        options.set_capture(capture);
+        options.set_passive(false);
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            name,
+            f.as_ref().unchecked_ref(),
+            &options,
+        );
+        Self {
+            target: target.clone(),
+            name,
+            capture,
+            f,
+        }
+    }
+}
+
+impl<E: wasm_bindgen::convert::FromWasmAbi + 'static> Drop for Listener<E> {
+    fn drop(&mut self) {
+        let _ = self.target.remove_event_listener_with_callback_and_bool(
+            self.name,
+            self.f.as_ref().unchecked_ref(),
+            self.capture,
+        );
+    }
+}
 
 /// Handle touches on the sliders in the panel `node` renders, while it's shown.
 /// `told` gets what's being moved ("Exposure +0.35") while it is.
@@ -112,19 +156,16 @@ pub fn use_touch_sliders(
 /// Keep `el` (and what's around it) from scrolling under a finger while `active`. The
 /// listener is on the element, not passive: only touches there wait for it.
 pub fn hold_scroll_while(el: &Element, active: impl Fn() -> bool + 'static) -> Listeners {
-    let held = Closure::<dyn Fn(web_sys::Event)>::new(move |ev: web_sys::Event| {
-        if active() && ev.cancelable() {
-            ev.prevent_default();
-        }
-    });
-    let options = web_sys::AddEventListenerOptions::new();
-    options.set_passive(false);
-    let _ = el.add_event_listener_with_callback_and_add_event_listener_options(
+    vec![Box::new(Listener::new(
+        el,
         "touchmove",
-        held.as_ref().unchecked_ref(),
-        &options,
-    );
-    vec![Box::new(held)]
+        false,
+        Box::new(move |ev: web_sys::Event| {
+            if active() && ev.cancelable() {
+                ev.prevent_default();
+            }
+        }),
+    ))]
 }
 
 fn coarse_pointer() -> bool {
@@ -178,10 +219,8 @@ fn install(panel: &Element, told: Option<RwSignal<Option<String>>>) -> Listeners
     let touch = Rc::new(RefCell::new(None::<Touch>));
     let mut listeners = Listeners::new();
 
-    let mut on = |name: &str, f: Box<dyn Fn(PointerEvent)>| {
-        let f = Closure::<dyn Fn(PointerEvent)>::new(f);
-        let _ = panel.add_event_listener_with_callback(name, f.as_ref().unchecked_ref());
-        listeners.push(Box::new(f));
+    let mut on = |name: &'static str, f: Box<dyn Fn(PointerEvent)>| {
+        listeners.push(Box::new(Listener::new(panel, name, false, f)));
     };
 
     let (t, p) = (touch.clone(), panel.clone());

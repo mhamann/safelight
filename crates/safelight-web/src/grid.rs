@@ -12,6 +12,9 @@ use crate::util::{self, stars, visible_span};
 /// Rows rendered above and below the viewport.
 const OVERSCAN_ROWS: usize = 3;
 const PADDING: f64 = 8.0;
+/// Rows on touch screens are this high for their columns' width: most photos are wider
+/// than high, and square cells left a third of a small screen empty.
+const TOUCH_ROW: f64 = 0.76;
 
 #[derive(Clone, PartialEq)]
 struct Cell {
@@ -19,6 +22,7 @@ struct Cell {
     item: GridItem,
     cols: usize,
     size: u32,
+    height: f64,
 }
 
 #[component]
@@ -53,16 +57,23 @@ pub fn Grid(app: App) -> impl IntoView {
         (cols, size)
     });
     Effect::new(move |_| app.cols.set(layout.get().0));
+    let row_height = Memo::new(move |_| {
+        let size = layout.get().1 as f64;
+        if app.form.get().touch {
+            (size * TOUCH_ROW).round()
+        } else {
+            size
+        }
+    });
 
     let total_height = move || {
-        let (cols, size) = layout.get();
-        let rows = app.items.with(Vec::len).div_ceil(cols);
-        format!("{}px", rows as f64 * size as f64 + 2.0 * PADDING)
+        let rows = app.items.with(Vec::len).div_ceil(layout.get().0);
+        format!("{}px", rows as f64 * row_height.get() + 2.0 * PADDING)
     };
 
     let visible = Memo::new(move |_| {
         let (cols, size) = layout.get();
-        let cell = size as f64;
+        let cell = row_height.get();
         let top = (scroll_top.get() - PADDING).max(0.0);
         let height = viewport.get().1;
         let (first_row, last_row) = visible_span(top, height, cell, OVERSCAN_ROWS);
@@ -77,6 +88,7 @@ pub fn Grid(app: App) -> impl IntoView {
                     item: item.clone(),
                     cols,
                     size,
+                    height: cell,
                 })
                 .collect::<Vec<_>>()
         })
@@ -88,12 +100,12 @@ pub fn Grid(app: App) -> impl IntoView {
         if app.view.get() != View::Grid {
             return;
         }
-        let (cols, size) = layout.get();
+        let cols = layout.get().0;
         let Some(el) = scroller.get_untracked() else {
             return;
         };
-        let row_top = (index / cols) as f64 * size as f64 + PADDING;
-        let row_bottom = row_top + size as f64;
+        let row_top = (index / cols) as f64 * row_height.get() + PADDING;
+        let row_bottom = row_top + row_height.get();
         let (top, height) = (el.scroll_top() as f64, el.client_height() as f64);
         if row_top < top {
             el.set_scroll_top((row_top - PADDING) as i32);
@@ -117,7 +129,7 @@ pub fn Grid(app: App) -> impl IntoView {
                     each=move || visible.get()
                     // Keyed by place and photo only: changes update a cell in place
                     // (rebuilding it blanked its picture).
-                    key=|c| (c.index, c.cols, c.size, c.item.id)
+                    key=|c| (c.index, c.cols, c.size, c.height as u32, c.item.id)
                     children=move |c| view! { <Thumb app=app cell=c /> }
                 />
             </div>
@@ -154,10 +166,11 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
         item,
         cols,
         size,
+        height,
     } = cell;
     let id = item.id;
     let left = PADDING + (index % cols) as f64 * size as f64;
-    let top = PADDING + (index / cols) as f64 * size as f64;
+    let top = PADDING + (index / cols) as f64 * height;
     // This photo as it is now (rating, flag, preview...).
     let live = Memo::new(move |_| {
         app.items
@@ -172,6 +185,9 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
     let start = StoredValue::new((0i32, 0i32));
     let touch = StoredValue::new(false);
     let long_pressed = StoredValue::new(false);
+    // The press began here. (A finger lifting from a view that has just gone clicks
+    // whatever is under it now.)
+    let pressed_here = StoredValue::new(false);
 
     view! {
         <div
@@ -182,13 +198,14 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
             style:left=format!("{left}px")
             style:top=format!("{top}px")
             style:width=format!("{size}px")
-            style:height=format!("{size}px")
+            style:height=format!("{height}px")
             // Touch: a tap opens the photo, a long press selects it (a mouse clicks to
             // select and double-clicks to open).
             on:pointerdown=move |ev: web_sys::PointerEvent| {
                 let by_touch = ev.pointer_type() != "mouse";
                 touch.set_value(by_touch);
                 long_pressed.set_value(false);
+                pressed_here.set_value(true);
                 if !by_touch {
                     return;
                 }
@@ -235,7 +252,12 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
                 }
             }
             on:click=move |ev| {
-                if !touch.get_value() {
+                if !pressed_here.get_value() {
+                    return;
+                }
+                pressed_here.set_value(false);
+                // (An iPad's trackpad clicks as a finger taps.)
+                if !touch.get_value() && !app.form.get_untracked().touch {
                     app.click_photo(index, &ev);
                 } else if !long_pressed.get_value() {
                     if app.selecting.get_untracked() {
@@ -247,7 +269,7 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
                 long_pressed.set_value(false);
             }
             on:dblclick=move |_| {
-                if !touch.get_value() {
+                if !touch.get_value() && !app.form.get_untracked().touch {
                     app.open_photo(index);
                 }
             }

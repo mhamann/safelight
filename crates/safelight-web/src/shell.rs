@@ -180,7 +180,7 @@ pub fn ThumbSize(app: App, min: u32, max: u32) -> impl IntoView {
 /// The grid's bar on touch screens.
 #[component]
 pub fn GridBar(app: App, save_view: Callback<()>) -> impl IntoView {
-    let searching = RwSignal::new(!app.search.get_untracked().is_empty());
+    let searching = app.searching;
     let filtering = RwSignal::new(false);
     let filtered = move || app.min_rating.get() > 0;
     let box_ref = NodeRef::<leptos::html::Input>::new();
@@ -208,10 +208,10 @@ pub fn GridBar(app: App, save_view: Callback<()>) -> impl IntoView {
                     <IconView icon=Icon::Search /></button>
             }>
                 <SearchBox app=app node_ref=box_ref placeholder="Search" />
-                <button class="bar-btn" aria-label="Stop searching" on:click=move |_| {
+                <button class="bar-btn text" aria-label="Stop searching" on:click=move |_| {
                     app.search.set(String::new());
                     searching.set(false);
-                }><IconView icon=Icon::Close /></button>
+                }>"Cancel"</button>
             </Show>
             <button class="bar-btn" aria-label="Filter and sort" class:on=move || filtering.get() || filtered()
                 aria-expanded=move || filtering.get().to_string()
@@ -244,7 +244,7 @@ pub fn SelectionBar(app: App) -> impl IntoView {
     let rating = RwSignal::new(false);
     view! {
         <div class="selection-bar" role="toolbar" aria-label="Selected photos">
-            <Show when=move || rating.get()>
+            <Show when=move || rating.get() && !none()>
                 <div class="star-row">
                     {(0..=5u8).map(|n| view! {
                         <button aria-label=if n == 0 { "No rating".to_owned() } else { format!("Rate {n}") }

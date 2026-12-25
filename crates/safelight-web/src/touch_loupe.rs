@@ -47,16 +47,25 @@ pub fn TouchLoupe(app: App) -> impl IntoView {
         view_shift.set(ViewShift::FIT);
     });
 
+    // The focused photo's size, fitted in a box.
+    let fitted = move |(bw, bh): (f64, f64)| {
+        let (w, h) = app
+            .focused_item()
+            .filter(|i| i.width > 0 && i.height > 0)
+            .map_or((3.0, 2.0), |i| (i.width as f64, i.height as f64));
+        let k = (bw / w).min(bh / h);
+        (w * k, h * k)
+    };
+    // Turned, or resized: a zoomed photo stays within the screen.
+    let boxed = crate::util::observe_size(root);
+    Effect::new(move |_| {
+        let b = boxed.get();
+        view_shift.update(|v| *v = v.settled(b, fitted(b)));
+    });
+
     let actions = move || {
         let mut a = Actions::new(view_shift);
-        a.content = Rc::new(move |(bw, bh)| {
-            let (w, h) = app
-                .focused_item()
-                .filter(|i| i.width > 0 && i.height > 0)
-                .map_or((3.0, 2.0), |i| (i.width as f64, i.height as f64));
-            let k = (bw / w).min(bh / h);
-            (w * k, h * k)
-        });
+        a.content = Rc::new(fitted);
         a.tool = Rc::new(|t| {
             t.closest("video, .touch-bar, .cull-bar")
                 .ok()
@@ -74,18 +83,8 @@ pub fn TouchLoupe(app: App) -> impl IntoView {
                 }
             });
             // (Within its edges.)
-            if let Some(el) = root.get_untracked() {
-                let b = (el.client_width() as f64, el.client_height() as f64);
-                let (w, h) = app
-                    .focused_item()
-                    .filter(|i| i.width > 0 && i.height > 0)
-                    .map_or(b, |i| {
-                        let (w, h) = (i.width as f64, i.height as f64);
-                        let k = (b.0 / w).min(b.1 / h);
-                        (w * k, h * k)
-                    });
-                view_shift.update(|v| *v = v.settled(b, (w, h)));
-            }
+            let b = boxed.get_untracked();
+            view_shift.update(|v| *v = v.settled(b, fitted(b)));
         });
         a.pinch = Rc::new(move |_| following.set(true));
         a.swipe = Rc::new(move |s| match s {

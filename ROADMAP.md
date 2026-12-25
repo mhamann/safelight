@@ -1723,6 +1723,46 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       (also when they drift vertically later), the curve as above; a mouse on a desktop
       works as before.
 
+### Slice AZ: phones and tablets ✅
+
+Designed from four independent concepts (GPT 6.3 Astra, Gemini 4 Neon, Claude Fable 5.2,
+and the implementer's) that agreed on the core: the photo first, one section of controls
+at a time. The merged spec, then the finished code and screens, were reviewed by other
+models before release.
+
+- [x] **What the layout is** is decided in one place (`form.rs`): touch (the main pointer
+      is a finger) or desktop, phone or tablet, controls beside the photo (landscape) or
+      below it (portrait; on an upright tablet that makes a landscape photo 3.5× larger
+      than a side panel would). Turning the device only restyles: the edit, its undo
+      steps and the open section survive. A tablet can use the desktop layout instead
+      (Library drawer), and back (status bar).
+- [x] **Develop:** the panel's own sections, one at a time in a tray, picked from a rail
+      (a dot marks those the edit uses; the open one's button closes the tray). One line
+      per slider; while one moves the others step back and its value shows away from the
+      finger; a double tap resets it. Undo, Redo, Before and the rest on top.
+- [x] **Fingers on the photo** (`gestures.rs`): two always zoom and move it, with the
+      tools too (they're placed by the same framing); a double tap is 100%, holding shows
+      Before. Crop, Masks and Heal take one finger. A second finger calls off a stroke
+      that was the start of a pinch, and no stroke is saved before it's finished; while
+      a pen draws, touches are the hand and ignored. Opening Heal from 100% stays there.
+- [x] **One photo:** swipe (it follows the finger), pinch, double tap, swipe down to the
+      grid, tap to hide the bars; reject, stars and pick at the thumb, for that photo
+      only; optionally on to the next after a pick or reject, with Undo.
+- [x] **Grid:** three columns, a one-line bar (library, search, filter and sort, Select);
+      a long press or Select picks photos, with a bar to flag, rate, edit, compare and
+      more. The first one picked is the one Edit opens and Sync copies from; there Sync
+      starts without crop, masks and repairs.
+- [x] **Desktop** is as it was (the Develop panel pixel for pixel), but its toolbar and
+      status bar no longer wrap in smaller windows.
+- [x] Found on the way: the long press failed on iPhones (no `vibrate`); Develop stayed
+      blank after the browser took the GPU away (phones do, in the background): it
+      starts over now; the 100% view didn't follow a resized window.
+- [x] Checked in Chrome with real touch events at five sizes (iPhone, iPhone SE, both
+      ways up, iPad both ways up): 44 steps through culling, balancing tones, healing,
+      masking, cropping, curves and syncing, and 14 awkward ones (leaving mid-stroke,
+      turning while zoomed, a third finger...); GPU loss by crashing the GPU process.
+- Not yet on a real iPhone or iPad, or with an Apple Pencil.
+
 ### Later in this stage
 
 - Trying it on a real Windows PC, with a real Tailscale key, and uploading from a real

@@ -18,10 +18,9 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
 use web_sys::{Element, PointerEvent};
 
-use crate::touch_slider::{Listeners, SLOP};
+use crate::touch_slider::{Listener, Listeners, SLOP};
 
 pub const MAX_SCALE: f64 = 6.0;
 const TAP_MS: f64 = 350.0;
@@ -160,8 +159,13 @@ enum Mode {
 
 struct State {
     mode: Mode,
-    /// The pen that's down.
+    /// The pen that's down, and the touches ignored meanwhile (until they lift).
     pen: Option<i32>,
+    palms: Vec<i32>,
+    /// What the finger is on takes drags, but taps there are the view's (the 100% view).
+    taps_through: bool,
+    /// The view this is for is still there.
+    alive: bool,
     /// Fingers down: id, where now.
     points: Vec<(i32, f64, f64)>,
     start: (f64, f64),
@@ -194,6 +198,9 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
     let state = Rc::new(RefCell::new(State {
         mode: Mode::Idle,
         pen: None,
+        palms: Vec::new(),
+        taps_through: false,
+        alive: true,
         points: Vec::new(),
         start: (0.0, 0.0),
         started: 0.0,
@@ -205,17 +212,8 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
     let mut listeners = Listeners::new();
     // Captured: before the tools on the photo see the event, so a pinch can be kept
     // from them.
-    let mut on = |name: &str, f: Box<dyn Fn(PointerEvent)>| {
-        let f = Closure::<dyn Fn(PointerEvent)>::new(f);
-        let options = web_sys::AddEventListenerOptions::new();
-        options.set_capture(true);
-        options.set_passive(false);
-        let _ = el.add_event_listener_with_callback_and_add_event_listener_options(
-            name,
-            f.as_ref().unchecked_ref(),
-            &options,
-        );
-        listeners.push(Box::new(f));
+    let mut on = |name: &'static str, f: Box<dyn Fn(PointerEvent)>| {
+        listeners.push(Box::new(Listener::new(el, name, true, f)));
     };
 
     // Client coordinates from the middle of the box.
@@ -255,6 +253,7 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
             let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
             let pen = ev.pointer_type() == "pen";
             if !pen && s.borrow().pen.is_some() {
+                s.borrow_mut().palms.push(ev.pointer_id());
                 ev.stop_propagation();
                 ev.prevent_default();
                 return;
@@ -264,6 +263,7 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
                 if pen {
                     s.pen = Some(ev.pointer_id());
                 }
+                s.palms.retain(|id| *id != ev.pointer_id());
                 if ev.is_primary() {
                     // (A finger whose end we never heard of isn't there any more.)
                     s.points.clear();
@@ -290,6 +290,9 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
                     s.last = (x, y, now());
                     s.velocity = (0.0, 0.0);
                     s.ticket = s.ticket.wrapping_add(1);
+                    s.taps_through = target
+                        .as_ref()
+                        .is_some_and(|t| t.closest(".zoom-view").ok().flatten().is_some());
                     s.ticket
                 };
                 if tool {
@@ -300,7 +303,7 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
                 set_timeout(HOLD_MS, move || {
                     let held = {
                         let mut s = s2.borrow_mut();
-                        let held = s.ticket == ticket && s.mode == Mode::Undecided;
+                        let held = s.alive && s.ticket == ticket && s.mode == Mode::Undecided;
                         if held {
                             s.mode = Mode::Holding;
                         }
@@ -315,7 +318,8 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
             // A second finger (or more).
             ev.stop_propagation();
             ev.prevent_default();
-            if count == 2 {
+            // (Not once a gesture is over: every finger lifts first.)
+            if count == 2 && was != Mode::Spent {
                 {
                     let mut s = s.borrow_mut();
                     s.mode = Mode::Pinching;
@@ -343,6 +347,10 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
         Box::new(move |ev| {
             let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
             let mut st = s.borrow_mut();
+            if st.palms.contains(&ev.pointer_id()) {
+                ev.stop_propagation();
+                return;
+            }
             let Some(i) = st.points.iter().position(|p| p.0 == ev.pointer_id()) else {
                 return;
             };
@@ -404,117 +412,174 @@ pub fn install(el: &Element, act: Actions) -> Listeners {
         }),
     );
 
-    for (name, cancelled) in [("pointerup", false), ("pointercancel", true)] {
-        let (s, a, mid, settle) = (
-            state.clone(),
-            act.clone(),
-            from_middle.clone(),
-            settle.clone(),
-        );
-        on(
-            name,
-            Box::new(move |ev| {
-                if !ev.is_trusted() {
+    // One tap, or the second of two.
+    let tapped = {
+        let (s, a, mid) = (state.clone(), act.clone(), from_middle.clone());
+        Rc::new(move |x: f64, y: f64| {
+            let t = now();
+            let last = s.borrow_mut().last_tap.take();
+            if last.is_some_and(|(lx, ly, lt)| {
+                t - lt < DOUBLE_MS && (x - lx).abs() < DOUBLE_PX && (y - ly).abs() < DOUBLE_PX
+            }) {
+                (a.double_tap)(mid(x, y));
+                return;
+            }
+            s.borrow_mut().last_tap = Some((x, y, t));
+            let (s, a) = (s.clone(), a.clone());
+            // A single tap counts once no second one can follow.
+            set_timeout(DOUBLE_MS as i32, move || {
+                let single = {
+                    let mut s = s.borrow_mut();
+                    let single = s.alive && s.last_tap == Some((x, y, t));
+                    if single {
+                        s.last_tap = None;
+                    }
+                    single && s.points.is_empty()
+                };
+                if single {
+                    (a.tap)(());
+                }
+            });
+        })
+    };
+
+    // (On the window too: a finger can lift off the photo, or after what it was
+    // dragging is gone.)
+    let window = web_sys::window();
+    let mut window_listeners = Listeners::new();
+    for (name, cancelled, outside) in [
+        ("pointerup", false, false),
+        ("pointercancel", true, false),
+        ("pointerup", false, true),
+        ("pointercancel", true, true),
+    ] {
+        let (s, a, settle, tapped) = (state.clone(), act.clone(), settle.clone(), tapped.clone());
+        let ended: Box<dyn Fn(PointerEvent)> = Box::new(move |ev| {
+            if !ev.is_trusted() {
+                return;
+            }
+            {
+                let mut s = s.borrow_mut();
+                let n = s.palms.len();
+                s.palms.retain(|id| *id != ev.pointer_id());
+                if s.palms.len() != n {
+                    ev.stop_propagation();
                     return;
                 }
-                let (mode, left, start, started, last, velocity, last_tap) = {
-                    let mut s = s.borrow_mut();
-                    if s.pen == Some(ev.pointer_id()) {
-                        s.pen = None;
-                    }
-                    let before = s.points.len();
-                    s.points.retain(|p| p.0 != ev.pointer_id());
-                    if s.points.len() == before {
-                        return;
-                    }
-                    let left = s.points.len();
-                    let mode = s.mode;
-                    s.mode = if left == 0 { Mode::Idle } else { Mode::Spent };
-                    (
-                        mode, left, s.start, s.started, s.last, s.velocity, s.last_tap,
-                    )
-                };
-                let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
-                match mode {
-                    Mode::Pinching | Mode::Spent => {
-                        ev.stop_propagation();
-                        ev.prevent_default();
-                        if left == 0 || mode == Mode::Pinching {
-                            settle();
-                        }
-                    }
-                    Mode::Tool => {
-                        if cancelled {
-                            (a.stroke_cancelled)(());
-                        }
-                        // After the tool has had this event too.
-                        let done = a.stroke.clone();
-                        set_timeout(0, move || done(false));
-                    }
-                    Mode::Holding => (a.hold)(false),
-                    Mode::Panning => settle(),
-                    Mode::Swiping if cancelled => (a.swipe)(Swipe::Cancelled),
-                    Mode::Swiping => {
-                        // A pause before letting go isn't a flick.
-                        let still = now() - last.2 > 80.0;
-                        (a.swipe)(Swipe::Ended {
-                            d: (x - start.0, y - start.1),
-                            v: if still { (0.0, 0.0) } else { velocity },
-                        });
-                    }
-                    Mode::Undecided if !cancelled && now() - started < TAP_MS => {
-                        let t = now();
-                        let double = last_tap.is_some_and(|(lx, ly, lt)| {
-                            t - lt < DOUBLE_MS
-                                && (x - lx).abs() < DOUBLE_PX
-                                && (y - ly).abs() < DOUBLE_PX
-                        });
-                        if double {
-                            s.borrow_mut().last_tap = None;
-                            (a.double_tap)(mid(x, y));
-                        } else {
-                            s.borrow_mut().last_tap = Some((x, y, t));
-                            let (s, a) = (s.clone(), a.clone());
-                            // A single tap counts once no second one can follow.
-                            set_timeout(DOUBLE_MS as i32, move || {
-                                let single = {
-                                    let mut s = s.borrow_mut();
-                                    let single = s.last_tap == Some((x, y, t));
-                                    if single {
-                                        s.last_tap = None;
-                                    }
-                                    single && s.points.is_empty()
-                                };
-                                if single {
-                                    (a.tap)(());
-                                }
-                            });
-                        }
-                    }
-                    _ => {}
+            }
+            let (mode, left, start, started, last, velocity, through) = {
+                let mut s = s.borrow_mut();
+                if s.pen == Some(ev.pointer_id()) {
+                    s.pen = None;
                 }
-            }),
-        );
+                let Some(at) = s.points.iter().position(|p| p.0 == ev.pointer_id()) else {
+                    return;
+                };
+                s.points.remove(at);
+                let left = s.points.len();
+                let mode = s.mode;
+                if mode == Mode::Pinching && at >= 2 {
+                    // (A finger that wasn't one of the two.)
+                    ev.stop_propagation();
+                    return;
+                }
+                s.mode = if left == 0 { Mode::Idle } else { Mode::Spent };
+                (
+                    mode,
+                    left,
+                    s.start,
+                    s.started,
+                    s.last,
+                    s.velocity,
+                    s.taps_through,
+                )
+            };
+            let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
+            match mode {
+                Mode::Pinching | Mode::Spent => {
+                    ev.stop_propagation();
+                    ev.prevent_default();
+                    if left == 0 || mode == Mode::Pinching {
+                        settle();
+                    }
+                }
+                Mode::Tool => {
+                    if cancelled {
+                        (a.stroke_cancelled)(());
+                    }
+                    // After the tool has had this event too.
+                    let (done, s) = (a.stroke.clone(), s.clone());
+                    set_timeout(0, move || {
+                        if s.borrow().alive {
+                            done(false);
+                        }
+                    });
+                    let still = (x - start.0).abs() < SLOP && (y - start.1).abs() < SLOP;
+                    if through && still && !cancelled && now() - started < TAP_MS {
+                        tapped(x, y);
+                    }
+                }
+                Mode::Holding => (a.hold)(false),
+                Mode::Panning => settle(),
+                Mode::Swiping if cancelled => (a.swipe)(Swipe::Cancelled),
+                Mode::Swiping => {
+                    // A pause before letting go isn't a flick.
+                    let still = now() - last.2 > 80.0;
+                    (a.swipe)(Swipe::Ended {
+                        d: (x - start.0, y - start.1),
+                        v: if still { (0.0, 0.0) } else { velocity },
+                    });
+                }
+                Mode::Undecided if !cancelled && now() - started < TAP_MS => tapped(x, y),
+                _ => {}
+            }
+        });
+        if !outside {
+            on(name, ended);
+        } else if let Some(w) = &window {
+            window_listeners.push(Box::new(Listener::new(w, name, false, ended)));
+        }
     }
+    listeners.extend(window_listeners);
+    listeners.push(Box::new(Gone {
+        state: state.clone(),
+        hold: act.hold.clone(),
+    }));
 
     // Safari's own page pinch (it ignores `touch-action` there), and scrolling of
     // anything around the photo.
-    let prevent = Closure::<dyn Fn(web_sys::Event)>::new(|ev: web_sys::Event| {
-        if ev.cancelable() {
-            ev.prevent_default();
-        }
-    });
-    let options = web_sys::AddEventListenerOptions::new();
-    options.set_passive(false);
     for name in ["gesturestart", "gesturechange"] {
-        let _ = el.add_event_listener_with_callback_and_add_event_listener_options(
+        listeners.push(Box::new(Listener::new(
+            el,
             name,
-            prevent.as_ref().unchecked_ref(),
-            &options,
-        );
+            false,
+            Box::new(|ev: web_sys::Event| {
+                if ev.cancelable() {
+                    ev.prevent_default();
+                }
+            }),
+        )));
     }
-    listeners.push(Box::new(prevent));
     listeners
+}
+
+/// The view goes away with fingers still down: timers do nothing any more, and a hold ends.
+struct Gone {
+    state: Rc<RefCell<State>>,
+    hold: Do<bool>,
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let holding = {
+            let mut s = self.state.borrow_mut();
+            s.alive = false;
+            s.mode == Mode::Holding
+        };
+        if holding {
+            (self.hold)(false);
+        }
+    }
 }
 
 /// The layers over a photo that take one-finger drags.

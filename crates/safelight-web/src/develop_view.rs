@@ -248,8 +248,9 @@ pub fn DevelopView(app: App) -> impl IntoView {
     // Fingers: how far the photo is magnified in its box (0: fitted), and whether a
     // tool's stroke is under way, with the edit as it was before it.
     let shift = RwSignal::new(ViewShift::FIT);
-    let stroke = StoredValue::new(None::<DevelopSettings>);
+    let stroke = StoredValue::new(None::<(PhotoId, DevelopSettings)>);
     let touch = Memo::new(move |_| app.form.get().touch);
+    let panel = NodeRef::<leptos::html::Aside>::new();
     let image_ref = NodeRef::<leptos::html::Div>::new();
     let box_size = crate::util::observe_size(image_ref);
     let sync_status = RwSignal::new(None::<String>);
@@ -348,8 +349,12 @@ pub fn DevelopView(app: App) -> impl IntoView {
             if photo.try_get_untracked().flatten() != Some(id)
                 || gpu_state.try_get_untracked() != Some(Gpu::Loading(id))
                 || settings.try_with_untracked(|s| s.lens_correction) != Some(lens)
+                || !canvas
+                    .try_get_value()
+                    .flatten()
+                    .is_some_and(|now| Rc::ptr_eq(&now, &renderer))
             {
-                return; // moved on (or turned off) meanwhile
+                return; // moved on (turned off, or the GPU lost) meanwhile
             }
             match proxy {
                 Ok(p) => {
@@ -374,6 +379,35 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 }
             }
         });
+    };
+
+    // The GPU was taken away (the app was in the background): start over on a new one.
+    // The server renders meanwhile.
+    Effect::new(move |before: Option<u32>| {
+        let n = gpu::lost().get();
+        if before.is_some_and(|b| b != n) {
+            canvas.set_value(None);
+            if let Some(id) = info.with_untracked(|i| i.as_ref().map(|d| d.id)) {
+                load_gpu(id);
+            }
+        }
+        n
+    });
+
+    // Call off a tool's stroke under way: the edit is what it was before it.
+    let drop_stroke = move || {
+        let Some((id, before)) = stroke.try_update_value(Option::take).flatten() else {
+            return;
+        };
+        crop_draft.set(None);
+        if info.with_untracked(|i| i.as_ref().map(|d| d.id)) == Some(id)
+            && settings.with_untracked(|s| *s != before)
+        {
+            settings.set(before);
+        }
+        let (spots, masks) = settings.with_untracked(|s| (s.spots.len(), s.masks.len()));
+        spot_ui.selected.update(|i| *i = i.filter(|i| *i < spots));
+        mask_ui.selected.update(|i| *i = i.filter(|i| *i < masks));
     };
 
     // Save the waiting edit now. It's sent after the sliders rest, or right away when
@@ -412,6 +446,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
     Effect::new(move |_| {
         let Some(id) = photo.get() else { return };
         app.develop_reload.track();
+        drop_stroke();
         // `settings` still holds the previous photo's edit: send it before it's replaced.
         // (A reload of the same photo means a paste landed on it, which wins.)
         if pending_save.get_value().is_some_and(|p| p != id) {
@@ -541,8 +576,12 @@ pub fn DevelopView(app: App) -> impl IntoView {
             }
         });
     });
-    // Leaving Develop with an edit still waiting: save it now.
-    on_cleanup(save_now);
+    // Leaving Develop with an edit still waiting: save it now (without a stroke that
+    // isn't finished).
+    on_cleanup(move || {
+        drop_stroke();
+        save_now();
+    });
 
     // Falling back from the GPU mid-edit: the server image may be stale, so refresh it.
     Effect::new(move |prev: Option<bool>| {
@@ -725,68 +764,93 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let shown = photo_size.get_untracked().0 * k * dpr;
         full.map_or(gestures::MAX_SCALE, |f| f / shown.max(1.0))
     };
+    // The size of what's shown when it's fitted in a box (all of the photo while
+    // cropping).
+    let fitted_size = move |(bw, bh): (f64, f64)| {
+        let cropping = app.crop_mode.get_untracked();
+        let [l, t, r, b] = if cropping {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            crop_view::edges(&shown_crop.get_untracked())
+        };
+        let pad = 2.0 * if cropping { TOUCH_CROP_PAD } else { TOUCH_PAD };
+        let (w, h) = photo_size.get_untracked();
+        let (w, h) = ((r - l) * w, (b - t) * h);
+        let k = ((bw - pad).max(1.0) / w).min((bh - pad).max(1.0) / h);
+        (w * k, h * k)
+    };
+    // The box changed shape (turned, the tray opened): a magnified photo stays within it.
+    Effect::new(move |_| {
+        let b = box_size.get();
+        let v = shift.get_untracked();
+        let settled = v.settled(b, fitted_size(b));
+        if settled != v {
+            shift.set(settled);
+        }
+    });
     // From the 100% view to the same place magnified by the frame, where tools work.
     let leave_full = move || {
-        let Some((u, v)) = zoom.get_untracked() else {
+        let Some(center) = zoom.get_untracked() else {
             return;
         };
+        // (What's in the middle there: near an edge it isn't quite what was tapped.)
+        let full = info
+            .with_untracked(|i| {
+                i.as_ref()
+                    .map(|d| (d.full_width as f64, d.full_height as f64))
+            })
+            .unwrap_or((1.0, 1.0));
+        let (u, v) = crate::zoom_view::shown_center(
+            center,
+            box_size.get_untracked(),
+            full,
+            &shown_crop.get_untracked(),
+        );
         zoom.set(None);
         shift.set(ViewShift::FIT);
         let (w, h) = photo_size.get_untracked();
         let (f, (bw, bh)) = (framing.get_untracked(), box_size.get_untracked());
         let scale = full_scale().clamp(1.0, 12.0);
         let (x, y) = (f.ox + u * w * f.k - bw / 2.0, f.oy + v * h * f.k - bh / 2.0);
-        shift.set(ViewShift {
+        let there = ViewShift {
             scale,
             x: -x * scale,
             y: -y * scale,
-        });
+        };
+        shift.set(there.settled((bw, bh), fitted_size((bw, bh))));
     };
     // Whether the last pointer on the photo was a finger or pen (its clicks are the
     // gestures' business).
     let by_touch = StoredValue::new(false);
     let photo_actions = move || {
         let mut a = Actions::new(shift);
-        a.content = Rc::new(move |(bw, bh)| {
-            let [l, t, r, b] = crop_view::edges(&shown_crop.get_untracked());
-            let (w, h) = photo_size.get_untracked();
-            let (w, h) = ((r - l) * w, (b - t) * h);
-            let k = ((bw - 2.0 * TOUCH_PAD) / w).min((bh - 2.0 * TOUCH_PAD) / h);
-            (w * k, h * k)
-        });
+        a.content = Rc::new(fitted_size);
         a.max_scale = Rc::new(move || full_scale().clamp(gestures::MAX_SCALE, 12.0));
         a.tool = Rc::new(|t| t.closest(gestures::TOOL_LAYERS).ok().flatten().is_some());
         a.stroke = Rc::new(move |on| {
             if on {
-                stroke.set_value(Some(settings.get_untracked()));
+                let id = info.with_untracked(|i| i.as_ref().map(|d| d.id));
+                stroke.set_value(id.map(|id| (id, settings.get_untracked())));
             } else if stroke.try_update_value(Option::take).flatten().is_some() {
                 // (Lets the save that waited for it go ahead.)
                 settings.notify();
             }
         });
-        a.stroke_cancelled = Rc::new(move |_| {
-            crop_draft.set(None);
-            if let Some(before) = stroke.get_value()
-                && settings.with_untracked(|s| *s != before)
-            {
-                settings.set(before);
-            }
-            spot_ui
-                .selected
-                .update(|i| *i = i.filter(|i| settings.with_untracked(|s| *i < s.spots.len())));
-            mask_ui
-                .selected
-                .update(|i| *i = i.filter(|i| settings.with_untracked(|s| *i < s.masks.len())));
-        });
+        a.stroke_cancelled = Rc::new(move |_| drop_stroke());
         a.pinch = Rc::new(move |_| {
             // Out of the 100% view: carry on from the same place.
             if zoom.get_untracked().is_some() {
                 leave_full();
             }
         });
+        // (Letting go gives back what the Before button says.)
+        let button = Rc::new(Cell::new(false));
         a.hold = Rc::new(move |on| {
-            if zoom.get_untracked().is_none() {
-                app.before.set(on);
+            if on && zoom.try_get_untracked().flatten().is_none() {
+                button.set(app.before.get_untracked());
+                app.before.set(true);
+            } else if !on {
+                app.before.set(button.replace(false));
             }
         });
         a.double_tap = Rc::new(move |(x, y)| {
@@ -960,8 +1024,14 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let (n, command) = app.develop_command.get();
         if prev.is_some_and(|p| p != n) {
             match command {
-                DevelopCommand::Undo => undo(),
-                DevelopCommand::Redo => redo(),
+                DevelopCommand::Undo => {
+                    drop_stroke();
+                    undo()
+                }
+                DevelopCommand::Redo => {
+                    drop_stroke();
+                    redo()
+                }
                 DevelopCommand::ToggleCrop => toggle_crop(),
                 DevelopCommand::ToggleSpots => toggle_spots(),
                 DevelopCommand::DeleteSpot => {
@@ -989,6 +1059,17 @@ pub fn DevelopView(app: App) -> impl IntoView {
         n
     });
 
+    // Another section: a stroke of the last one's tool ends with it.
+    Effect::new(move |_| {
+        app.section.track();
+        drop_stroke();
+        // ...and its controls show from the top.
+        if touch.get_untracked()
+            && let Some(p) = panel.get_untracked()
+        {
+            p.set_scroll_top(0);
+        }
+    });
     develop_touch::sync_tools(app, toggle_crop, toggle_spots, move || {
         mask_ui.selected.set(None);
         mask_ui.drawing.set(None);
@@ -1051,7 +1132,6 @@ pub fn DevelopView(app: App) -> impl IntoView {
         ),
     };
 
-    let panel = NodeRef::<leptos::html::Aside>::new();
     crate::touch_slider::use_touch_sliders(panel, Some(app.sliding));
 
     let slider = move |label: &'static str,
@@ -1466,6 +1546,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                         class:on=move || syncing.get()
                         on:click=move |_| syncing.update(|s| *s = !*s)>
                         {move || match sync_targets().len() {
+                            0 if touch.get() => "Sync: select photos in the grid first".to_owned(),
                             0 => "Sync…".to_owned(),
                             n => format!("Sync to {n}…"),
                         }}

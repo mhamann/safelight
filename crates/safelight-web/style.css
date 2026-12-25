@@ -640,17 +640,20 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 /* One photo */
 .touch-loupe { position: absolute; inset: 0; background: #000; overflow: hidden; }
 .loupe-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+/* The bars don't cover the photo; hiding them gives it the whole screen. */
+.touch-loupe:not(.bare) .loupe-stage { top: calc(var(--bar) + var(--safe-t)); bottom: calc(58px + var(--safe-b)); }
+.touch-loupe:not(.bare):not(:has(.cull-bar)) .loupe-stage { bottom: 0; }
 .loupe-slide { position: absolute; inset: 0; display: grid; transition: transform 0.22s ease-out; will-change: transform; }
 .loupe-stage.following .loupe-slide { transition: none; }
 .loupe-slide:not(.current) { padding: 0 6px; }
 .loupe-slide video { width: 100%; height: 100%; object-fit: contain; touch-action: auto; }
 .touch-loupe .loupe-frame, .touch-loupe .loupe-frame img { pointer-events: none; min-height: 0; }
 .touch-loupe .touch-bar, .touch-loupe .cull-bar {
-  position: absolute; left: 0; right: 0; background: #1b1b1dd9; border: 0;
-  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); transition: opacity 0.15s;
+  position: absolute; left: 0; right: 0; background: #101011; border: 0; transition: opacity 0.15s;
 }
 .touch-loupe .touch-bar { top: 0; }
 .touch-loupe .cull-bar { bottom: 0; }
+.touch.side.phone .cull-bar button { height: 46px; }
 .touch-loupe.bare .touch-bar, .touch-loupe.bare .cull-bar { opacity: 0; pointer-events: none; }
 .cull-bar {
   flex: none; display: flex; align-items: center; justify-content: space-between; background: var(--panel);
@@ -662,7 +665,7 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 .cull-stars { display: flex; }
 .cull-stars button { font-size: 27px; min-width: 44px; color: #6a6a72; }
 .cull-stars button.on { color: var(--accent); }
-.tablet .touch-loupe .cull-bar { left: 50%; right: auto; bottom: calc(14px + var(--safe-b)); transform: translateX(-50%); padding: 4px 12px; gap: 18px; border-radius: 18px; }
+.tablet .touch-loupe .cull-bar, .side .touch-loupe .cull-bar { justify-content: center; gap: 24px; }
 .main > .cull-bar { justify-content: space-around; }
 .candidate-bar { display: flex; align-items: center; justify-content: space-between; background: var(--panel); border-top: 1px solid var(--line); padding: 0 8px; }
 .candidate-bar button { height: 44px; padding: 0 14px; color: var(--accent); }
@@ -680,6 +683,8 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 
 /* The filmstrip: tablets show it as remembered; a phone calls it up over the controls. */
 .touch .filmstrip-bar { height: 28px; }
+.touch .filmstrip-scroll { scrollbar-width: none; }
+.touch .filmstrip-scroll::-webkit-scrollbar { display: none; }
 .touch.phone .filmstrip { display: none; }
 .touch.phone.strip-open .filmstrip {
   display: block; position: absolute; left: 0; right: 0; bottom: 0; z-index: 8;
@@ -719,6 +724,7 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
   flex: 1 0 60px; height: var(--rail); display: flex; flex-direction: column; align-items: center;
   justify-content: center; gap: 3px; color: #a0a0a8; font-size: 11px; position: relative;
 }
+.touch.phone:not(.side) .rail button { flex: 0 0 calc((100vw - var(--safe-l) - var(--safe-r)) / 6.5); }  /* half of the next one shows */
 .rail button.on { color: var(--text); }
 .rail button.open { color: var(--accent); }
 .edit-dot { position: absolute; top: 7px; left: calc(50% + 12px); width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
@@ -753,10 +759,12 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
   font-size: 14px; letter-spacing: 0; text-transform: none; color: var(--text); pointer-events: none;
 }
 .touch .dev-section > summary .mini-group { pointer-events: auto; overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+.touch .dev-section > summary:has(.people-pick) { font-size: 0; }  /* (The rail says Masks.) */
 .touch .dev-section > summary .mini { font-size: 13px; flex: none; max-width: 130px; }
 .touch .dev-profile, .touch .dev-check { min-height: 44px; margin: 0 16px; font-size: 14px; }
 .touch .dev-profile select { max-width: none; height: 38px; }
 .touch .dev-check input { width: 22px; height: 22px; accent-color: var(--accent); }
+.touch .dev-check input, .touch .group-check input { flex: none; }
 .touch .dev-check .value { font-size: 12px; }
 .touch .dev-hint { font-size: 13px; color: #a0a0a8; margin: 4px 16px; }
 .touch .crop-actions, .touch .brush-options, .touch .develop-actions { padding: 6px 16px; gap: 8px; }
@@ -788,6 +796,9 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 .touch .curve-tabs button { height: 40px; flex: 1 0 44px; font-size: 13px; border-radius: 8px; }
 .touch .curve-tabs .curve-reset { margin: 0; flex-basis: 100%; }
 .touch .curve-tabs .touch-only { flex-basis: 100%; }
+.touch .curve-svg { overflow: visible; }
+.touch .curve-editor { padding-left: 22px; }
+.touch .curve-tabs button:not(:disabled) { color: var(--text); }
 .touch .curve-point { r: 6px; }
 .curve-point.picked { fill: var(--accent); }
 .touch .parametric { padding-bottom: 8px; }
@@ -798,7 +809,8 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 .touch .mixer .curve-tabs { padding: 0 16px; }
 .touch .mask-color { padding-right: 16px; }
 
-.histogram-chip { position: absolute; top: 8px; right: max(8px, var(--safe-r)); z-index: 5; padding: 0; border-radius: 8px; overflow: hidden; opacity: 0.88; }
+.histogram-chip { position: absolute; top: 8px; right: max(8px, var(--safe-r)); z-index: 5; padding: 0; border-radius: 8px; overflow: hidden; background: #161616; box-shadow: 0 0 0 1px #fff3; }
+.touch.side .histogram-chip { right: 8px; }
 .histogram-chip .histogram { margin: 0; width: 104px; }
 .histogram-chip .histogram canvas { height: 46px; }
 .histogram-chip.large .histogram { width: 208px; }
@@ -830,7 +842,8 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
   flex-direction: column; overflow: hidden auto; border-top: 0; border-left: 1px solid var(--line); touch-action: pan-y;
   width: calc(60px + var(--safe-r)); padding: 0 var(--safe-r) var(--safe-b) 0;
 }
-.touch.side .rail button { flex: 0 1 56px; min-height: 48px; }
+.touch.side .rail { justify-content: flex-start; }
+.touch.side .rail button { flex: 0 1 56px; min-height: 44px; }
 .touch.side .develop-image { margin-left: var(--safe-l); }
 .touch.side .dev-slider { grid-template-columns: 82px minmax(0, 1fr) 46px; column-gap: 8px; padding: 0 12px; }
 .touch.side.tablet .curve-editor { grid-template-columns: minmax(0, 1fr); gap: 10px; }
@@ -855,7 +868,8 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 .touch.tablet:not(.side) .mask-controls > :not(.dev-slider),
 .touch.tablet:not(.side) .mixer > :not(.dev-slider) { grid-column: 1 / -1; }
 .touch.tablet:not(.side) .dev-slider { height: 48px; }
-.touch.tablet .rail { justify-content: safe center; }
+.touch.tablet:not(.side) .curve-editor { grid-template-columns: auto minmax(0, 340px); }
+.touch.tablet:not(.side) .rail { justify-content: safe center; }
 .touch.tablet:not(.side) .rail button { flex: 0 1 68px; }
 .touch.tablet.side .develop-panel .dev-slider { height: 46px; }
 
@@ -865,11 +879,15 @@ html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
 .touch .nav-item { min-height: 44px; font-size: 15px; }
 .touch .twisty { padding: 12px 10px; font-size: 16px; }
 .touch .inspector .star { font-size: 28px; width: 44px; height: 44px; }
-.touch .inspector .flag-btn { width: 44px; height: 44px; font-size: 20px; }
+.touch .inspector .flag-btn { width: 44px; height: 44px; font-size: 20px; color: #a0a0a8; }
+.touch .inspector .flag-btn.on { color: var(--pick); }
+.touch .inspector .flag-btn.reject.on { color: var(--reject); }
 .touch .label-row { gap: 14px; }
-.touch .label-btn { width: 30px; height: 30px; }
+.touch .label-btn { width: 36px; height: 36px; opacity: 0.7; }
+.touch .label-btn.on { opacity: 1; }
 .touch .export-btn { min-height: 40px; padding: 9px 14px; font-size: 14px; }
 .touch .modal button, .touch .modal select { min-height: 44px; }
+.touch.phone .import-options label > select { display: block; width: 100%; max-width: none; margin: 4px 0; }
 .touch .modal { max-height: calc(100dvh - 24px - var(--safe-t) - var(--safe-b)); }
 
 .touch :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

@@ -116,6 +116,8 @@ pub struct App {
     pub sliding: RwSignal<Option<String>>,
     /// Touch grid: taps pick photos instead of opening them.
     pub selecting: RwSignal<bool>,
+    /// Touch grid: the search box is open.
+    pub searching: RwSignal<bool>,
     /// Touch photo view: the bars show.
     pub chrome: RwSignal<bool>,
     /// Go to the next photo after picking or rejecting one (remembered).
@@ -160,6 +162,7 @@ impl App {
             strip_open: RwSignal::new(false),
             sliding: RwSignal::new(None),
             selecting: RwSignal::new(false),
+            searching: RwSignal::new(false),
             chrome: RwSignal::new(true),
             auto_advance: RwSignal::new(stored(AUTO_ADVANCE_KEY).as_deref() == Some("on")),
             notice: RwSignal::new(None),

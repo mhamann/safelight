@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use leptos::prelude::{ArcRwSignal, Update};
 use safelight_core::PhotoId;
 use safelight_gpu::{Renderer, Source, wgpu};
 use safelight_pipeline::DevelopSettings;
@@ -26,6 +27,13 @@ struct Shared {
 
 thread_local! {
     static SHARED: RefCell<Option<Rc<Shared>>> = const { RefCell::new(None) };
+    static LOST: ArcRwSignal<u32> = ArcRwSignal::new(0);
+}
+
+/// Goes up each time the browser takes the GPU away (phones do, from an app left in the
+/// background): canvases made before then draw nothing, and need making again.
+pub fn lost() -> ArcRwSignal<u32> {
+    LOST.with(Clone::clone)
 }
 
 /// Whether the browser exposes WebGPU at all (`navigator.gpu`).
@@ -60,6 +68,15 @@ async fn shared() -> Result<Rc<Shared>, String> {
         })
         .await
         .map_err(|e| format!("WebGPU device: {e}"))?;
+    device.set_device_lost_callback(|reason, message| {
+        // (Destroyed: we let go of it ourselves.)
+        if reason == wgpu::DeviceLostReason::Destroyed {
+            return;
+        }
+        web_sys::console::warn_1(&format!("the GPU was taken away: {message}").into());
+        SHARED.with(|cell| *cell.borrow_mut() = None);
+        lost().update(|n| *n += 1);
+    });
     let s = Rc::new(Shared {
         instance,
         adapter,

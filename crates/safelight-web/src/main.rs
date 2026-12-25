@@ -212,6 +212,12 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
         app.strip_open.set(false);
         app.chrome.set(true);
     });
+    // The desktop has no picking mode (it has modifier keys).
+    Effect::new(move |_| {
+        if !touch.get() {
+            app.selecting.set(false);
+        }
+    });
     view! {
         <div class="app" class:loupe-mode=move || app.view.get() == View::Loupe
             class:develop-mode=move || app.view.get() == View::Develop
@@ -496,6 +502,11 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
             } else {
                 app.view.set(View::Grid);
             }
+        }
+        "Slash" if app.form.get_untracked().touch => {
+            // (An iPad's keyboard.)
+            app.view.set(View::Grid);
+            app.searching.set(true);
         }
         "Slash" => {
             if let Some(el) = search_box.get_untracked() {

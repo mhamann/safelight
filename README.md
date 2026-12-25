@@ -84,6 +84,19 @@ switch photos, ⌘-click to add photos to the selection (for Sync), wheel to scr
 to hide it. Develop preloads the photos on either side, so stepping through a shoot
 with ←/→ stays quick.
 
+## On a phone or tablet
+
+Open the same address (on an iPhone or iPad: Share → Add to Home Screen). Touch screens get
+their own layout:
+
+- **Grid:** tap a photo to open it, long-press (or Select) to pick several.
+- **A photo:** swipe for the next one, pinch or double-tap to zoom, tap to hide the bars.
+- **Develop:** pick a section from the row of buttons and drag its sliders sideways (tap the
+  open section's button to give the photo the room). Double-tap a slider to reset it. On the photo: two
+  fingers zoom and move it, a double tap shows 100%, holding shows it before the edit.
+
+On a tablet with a keyboard and trackpad, Library → Desktop layout switches to the desktop's.
+
 ## Other computers and phones
 
 A computer elsewhere (Mac, Windows or Linux) can lend its memory cards, drives and
