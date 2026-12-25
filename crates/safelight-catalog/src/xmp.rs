@@ -419,14 +419,9 @@ impl Catalog {
 }
 
 /// Read and apply the sidecar beside a newly cataloged file, if any.
-pub(crate) fn take_in(tx: &Connection, photo_id: PhotoId, file: &Path) -> Result<()> {
-    let Some(path) = sidecar_path(file) else {
-        return Ok(());
-    };
-    let Ok(xml) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    apply_sidecar(tx, photo_id, &parse(&xml))
+/// Take in a new photo's sidecar, given its text.
+pub(crate) fn take_in_text(tx: &Connection, photo_id: PhotoId, xml: &str) -> Result<()> {
+    apply_sidecar(tx, photo_id, &parse(xml))
 }
 
 #[cfg(test)]

@@ -1,0 +1,156 @@
+//! Folders kept in the library where they are, on a paired computer: the agent lists
+//! and reads the files there (hash, metadata, previews, XMP sidecar), and the catalog's
+//! usual scan reconciles them (new, changed, moved, duplicate, missing) here. Scans run
+//! when such a folder is added, on Rescan, and whenever the computer connects.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use safelight_catalog::{CatalogError, FileSource, Reading, ScanOptions, ScanReport};
+use safelight_core::ListedFile;
+use safelight_protocol::Response;
+use safelight_protocol::agent::{AgentCall, AgentReply};
+
+use crate::AppState;
+
+/// Files read per call (the agent reads them in parallel).
+const BATCH: usize = 8;
+const LIST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const READ_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// A root's files, on paired computer `agent` at `root` (as it spells the path).
+pub(crate) struct AgentFiles {
+    pub state: Arc<AppState>,
+    pub agent: i64,
+    pub root: String,
+    pub handle: tokio::runtime::Handle,
+}
+
+impl FileSource for AgentFiles {
+    fn list(
+        &self,
+        _excluded: &[PathBuf],
+        report: &mut ScanReport,
+    ) -> safelight_catalog::Result<Vec<ListedFile>> {
+        let call = AgentCall::ListRoot {
+            root: self.root.clone(),
+        };
+        let reply =
+            self.handle.block_on(
+                self.state
+                    .call_agent_with(self.agent, call, LIST_TIMEOUT, None),
+            );
+        match reply {
+            Ok(AgentReply::Listed { files, problems }) => {
+                report.warnings.extend(
+                    problems
+                        .into_iter()
+                        .map(|(path, why)| (PathBuf::from(path), why)),
+                );
+                Ok(files)
+            }
+            Ok(_) => Err(CatalogError::Invalid(
+                "unexpected answer from that computer".into(),
+            )),
+            Err(e) => {
+                tracing::warn!("listing {} on agent {}: {e}", self.root, self.agent);
+                Err(CatalogError::RootUnavailable(PathBuf::from(&self.root)))
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        files: Vec<(ListedFile, Option<[u8; 32]>)>,
+        _known: &HashSet<[u8; 32]>,
+        opts: &ScanOptions,
+        done: &(dyn Fn(ListedFile, Reading) + Sync),
+        cancel: &AtomicBool,
+    ) {
+        let raw_previews = match opts.raw_previews {
+            safelight_catalog::RawPreviews::Embedded => "embedded",
+            safelight_catalog::RawPreviews::WhenSmall => "when-small",
+            safelight_catalog::RawPreviews::Always => "always",
+        };
+        for batch in files.chunks(BATCH) {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let call = AgentCall::ReadFiles {
+                root: self.root.clone(),
+                files: batch.to_vec(),
+                preview_edges: opts.preview_edges.clone(),
+                jpeg_quality: opts.jpeg_quality,
+                raw_previews: raw_previews.into(),
+            };
+            let reply = self.handle.block_on(self.state.call_agent_with(
+                self.agent,
+                call,
+                READ_TIMEOUT,
+                None,
+            ));
+            match reply {
+                Ok(AgentReply::Readings(readings)) if readings.len() == batch.len() => {
+                    for ((file, _), reading) in batch.iter().zip(readings) {
+                        done(file.clone(), reading);
+                    }
+                }
+                other => {
+                    let why = match other {
+                        Err(e) => e,
+                        Ok(_) => "unexpected answer from that computer".into(),
+                    };
+                    for (file, _) in batch {
+                        done(file.clone(), Err(why.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AppState {
+    /// `AddAgentFolder`.
+    pub(crate) async fn add_agent_folder(
+        self: &Arc<Self>,
+        agent: i64,
+        path: String,
+    ) -> Result<Response, String> {
+        if !self.agents.is_online(agent) {
+            return Err("that computer isn't connected".into());
+        }
+        // Check it's there and shared before it joins the library.
+        self.call_agent(
+            agent,
+            AgentCall::Browse {
+                path: Some(path.clone()),
+            },
+        )
+        .await?;
+        let root = self.write(move |c| c.add_agent_root(agent, &path)).await?;
+        self.emit(safelight_protocol::Event::LibraryChanged);
+        self.start_rescan_of(Some(vec![root.path]))
+    }
+
+    /// A computer connected: catch up on its folders in the library.
+    pub(crate) async fn rescan_agent_roots(self: &Arc<Self>, agent: i64) {
+        let roots: Vec<PathBuf> = match self.read(|c| c.roots()).await {
+            Ok(roots) => roots
+                .into_iter()
+                .filter(|r| r.agent == Some(agent))
+                .map(|r| r.path)
+                .collect(),
+            Err(_) => return,
+        };
+        if roots.is_empty() {
+            return;
+        }
+        // (A scan or import already running: the next Rescan or connection catches up.)
+        if let Err(e) = self.start_rescan_of(Some(roots)) {
+            tracing::info!("not rescanning agent {agent}'s folders now: {e}");
+        }
+    }
+}

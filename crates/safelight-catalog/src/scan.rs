@@ -20,7 +20,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension, params};
-use safelight_core::{MediaKind, PhotoMetadata};
+use safelight_core::{FileReading, ListedFile, MediaKind, PhotoMetadata};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{Catalog, CatalogError, Result, fts, join_file_path, now, path_to_str, preview_path};
@@ -135,33 +135,116 @@ struct Existing {
 }
 
 enum Job {
-    New(Found),
-    Changed(Found, Existing),
+    New(ListedFile),
+    Changed(ListedFile, Existing),
 }
 
 impl Job {
-    fn found(&self) -> &Found {
+    fn file(&self) -> &ListedFile {
         match self {
             Job::New(f) | Job::Changed(f, _) => f,
         }
     }
 }
 
-/// What a worker learned about a file.
-enum Outcome {
-    /// Content identical to what the catalog has (only mtime changed, or a known hash).
-    KnownContent { hash: [u8; 32] },
-    Probed {
-        hash: [u8; 32],
-        metadata: Box<PhotoMetadata>,
-        previews: Vec<(u32, Vec<u8>)>,
-        preview_edge: Option<u32>,
-    },
-}
-
 struct Processed {
     job: Job,
-    result: std::result::Result<(Outcome, Vec<String>), String>,
+    result: std::result::Result<(FileReading, Vec<String>), String>,
+}
+
+/// A file's reading, or why it couldn't be read, with warnings.
+pub type Reading = std::result::Result<(FileReading, Vec<String>), String>;
+
+/// Where a root's files are and how they're read: on this computer's disks
+/// ([`LocalFiles`]), or on another computer, through its agent.
+pub trait FileSource: Sync {
+    /// Every photo and video below the root, outside `excluded`.
+    fn list(&self, excluded: &[PathBuf], report: &mut ScanReport) -> Result<Vec<ListedFile>>;
+
+    /// Read `files`, each with the hash it must have to count as unchanged (`None`: a
+    /// file new to the catalog, unchanged if its hash is in `known`). `done` gets each
+    /// file's reading as it's ready, in any order and from any thread. Stop early when
+    /// `cancel` is set.
+    fn read(
+        &self,
+        files: Vec<(ListedFile, Option<[u8; 32]>)>,
+        known: &HashSet<[u8; 32]>,
+        opts: &ScanOptions,
+        done: &(dyn Fn(ListedFile, Reading) + Sync),
+        cancel: &AtomicBool,
+    );
+}
+
+/// A root on this computer.
+pub struct LocalFiles {
+    pub root: PathBuf,
+}
+
+impl FileSource for LocalFiles {
+    fn list(&self, excluded: &[PathBuf], report: &mut ScanReport) -> Result<Vec<ListedFile>> {
+        if !self.root.is_dir() {
+            return Err(CatalogError::RootUnavailable(self.root.clone()));
+        }
+        Ok(discover(&self.root, excluded, report)
+            .into_iter()
+            .map(|f| f.listed())
+            .collect())
+    }
+
+    fn read(
+        &self,
+        files: Vec<(ListedFile, Option<[u8; 32]>)>,
+        known: &HashSet<[u8; 32]>,
+        opts: &ScanOptions,
+        done: &(dyn Fn(ListedFile, Reading) + Sync),
+        cancel: &AtomicBool,
+    ) {
+        files.into_par_iter().for_each(|(file, expect)| {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = read_file(&self.root, &file, expect, known, opts);
+            done(file, result);
+        });
+    }
+}
+
+impl Found {
+    pub(crate) fn listed(&self) -> ListedFile {
+        ListedFile {
+            rel_dir: self.rel_dir.clone(),
+            name: self.name.clone(),
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            kind: self.kind,
+        }
+    }
+}
+
+/// `root/rel_dir/name`.
+pub fn listed_path(root: &Path, file: &ListedFile) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for part in file.rel_dir.split('/').filter(|p| !p.is_empty()) {
+        p.push(part);
+    }
+    p.join(&file.name)
+}
+
+/// Every photo and video below `root` (what an agent reports for a root of its own):
+/// the files, then `(path, why)` for warnings and failures.
+pub fn list_files(root: &Path) -> (Vec<ListedFile>, Vec<(String, String)>) {
+    let mut report = ScanReport::default();
+    let files = discover(root, &[], &mut report)
+        .into_iter()
+        .map(|f| f.listed())
+        .collect();
+    let problems = report
+        .warnings
+        .into_iter()
+        .chain(report.failed)
+        .map(|(p, e)| (p.display().to_string(), e))
+        .collect();
+    (files, problems)
 }
 
 impl Catalog {
@@ -180,6 +263,20 @@ impl Catalog {
         if !root.path.is_dir() {
             return Err(CatalogError::RootUnavailable(root.path));
         }
+        let files = LocalFiles {
+            root: root.path.clone(),
+        };
+        self.scan_with(&root, &files, opts, progress)
+    }
+
+    /// Scan `root`, its files reached through `source`.
+    pub fn scan_with(
+        &mut self,
+        root: &crate::RootInfo,
+        source: &dyn FileSource,
+        opts: &ScanOptions,
+        progress: &mut dyn FnMut(ScanEvent),
+    ) -> Result<ScanReport> {
         let started = Instant::now();
         let mut report = ScanReport {
             root: root.path.clone(),
@@ -187,7 +284,7 @@ impl Catalog {
         };
 
         let excluded = self.excluded_folders()?;
-        let found = discover(&root.path, &excluded, &mut report);
+        let found = source.list(&excluded, &mut report)?;
         let existing = load_existing(&self.conn, root.id)?;
         let seen: HashSet<(String, String)> = found
             .iter()
@@ -233,27 +330,48 @@ impl Catalog {
                 .collect()
         };
 
+        // What each file needs to be to count as unchanged; the jobs wait here for
+        // their readings.
+        let requests: Vec<(ListedFile, Option<[u8; 32]>)> = jobs
+            .iter()
+            .map(|j| match j {
+                Job::New(f) => (f.clone(), None),
+                Job::Changed(f, e) => (f.clone(), e.hash.as_slice().try_into().ok()),
+            })
+            .collect();
+        let waiting: std::sync::Mutex<HashMap<(String, String), Job>> = std::sync::Mutex::new(
+            jobs.into_iter()
+                .map(|j| ((j.file().rel_dir.clone(), j.file().name.clone()), j))
+                .collect(),
+        );
+
         let cancel = AtomicBool::new(false);
         let (sender, receiver) = crossbeam_channel::bounded::<Processed>(16);
         let previews_dir = self.previews_dir.clone();
-        let root_id = root.id;
+        let (root_id, root_path) = (root.id, root.path.clone());
         let conn = &mut self.conn;
         let write_result: Result<()> = std::thread::scope(|s| {
             let known = &known_hashes;
             let cancel = &cancel;
+            let waiting = &waiting;
             s.spawn(move || {
-                jobs.into_par_iter().for_each_with(sender, |tx, job| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
+                let done = |file: ListedFile, result: Reading| {
+                    let job = waiting
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(file.rel_dir.clone(), file.name.clone()));
+                    if let Some(job) = job {
+                        let _ = sender.send(Processed { job, result });
                     }
-                    let result = process(&job, known, opts);
-                    let _ = tx.send(Processed { job, result });
-                });
+                };
+                source.read(requests, known, opts, &done, cancel);
+                drop(sender);
             });
 
             let outcome = write_all(
                 conn,
                 root_id,
+                &root_path,
                 &previews_dir,
                 receiver,
                 &mut report,
@@ -380,47 +498,53 @@ fn load_existing(conn: &Connection, root_id: i64) -> Result<HashMap<(String, Str
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Worker side: read once, hash, and (only if the content is new) decode + render previews.
-fn process(
-    job: &Job,
+/// Read one file once: hash it, and (only if the content is new) read its metadata,
+/// render previews and pick up its XMP sidecar. `expect`: the hash it must have to be
+/// unchanged; `None` for a file new to the catalog (unchanged if its hash is `known`).
+pub fn read_file(
+    root: &Path,
+    file: &ListedFile,
+    expect: Option<[u8; 32]>,
     known: &HashSet<[u8; 32]>,
     opts: &ScanOptions,
-) -> std::result::Result<(Outcome, Vec<String>), String> {
-    let found = job.found();
+) -> Reading {
+    let abs = listed_path(root, file);
     // Videos can be gigabytes: hash them from disk, never hold them in memory.
-    let (data, hash) = if found.kind.is_video() {
+    let (data, hash) = if file.kind.is_video() {
         let mut hasher = blake3::Hasher::new();
         hasher
-            .update_mmap_rayon(&found.abs)
+            .update_mmap_rayon(&abs)
             .map_err(|e| format!("read: {e}"))?;
         (Arc::new(Vec::new()), *hasher.finalize().as_bytes())
     } else {
-        let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
+        let data = Arc::new(fs::read(&abs).map_err(|e| format!("read: {e}"))?);
         let hash = *blake3::hash(&data).as_bytes();
         (data, hash)
     };
 
-    let unchanged = match job {
-        Job::Changed(_, e) => e.hash == hash,
-        Job::New(_) => known.contains(&hash),
+    let unchanged = match expect {
+        Some(e) => e == hash,
+        None => known.contains(&hash),
     };
     if unchanged {
-        return Ok((Outcome::KnownContent { hash }, Vec::new()));
+        return Ok((FileReading::Unchanged { hash }, Vec::new()));
     }
 
     let made = make_previews(
-        &found.abs,
-        found.kind,
+        &abs,
+        file.kind,
         data,
         opts,
         &safelight_pipeline::DevelopSettings::default(),
     )?;
+    let sidecar = crate::xmp::sidecar_path(&abs).and_then(|p| fs::read_to_string(p).ok());
     Ok((
-        Outcome::Probed {
+        FileReading::Read {
             hash,
             metadata: Box::new(made.metadata),
             previews: made.previews,
             preview_edge: made.preview_edge,
+            sidecar,
         },
         made.warnings,
     ))
@@ -661,6 +785,7 @@ impl Catalog {
 fn write_all(
     conn: &mut Connection,
     root_id: i64,
+    root_path: &Path,
     previews_dir: &Path,
     receiver: crossbeam_channel::Receiver<Processed>,
     report: &mut ScanReport,
@@ -671,17 +796,18 @@ fn write_all(
     let mut tx = conn.transaction()?;
     let mut pending = 0;
     for Processed { job, result } in receiver {
-        let path = job.found().abs.clone();
+        let path = listed_path(root_path, job.file());
         match result {
             Err(e) => report.failed.push((path.clone(), e)),
             Ok((outcome, warnings)) => {
-                report.bytes_read += job.found().size;
+                report.bytes_read += job.file().size;
                 for w in warnings {
                     report.warnings.push((path.clone(), w));
                 }
                 apply(
                     &tx,
                     root_id,
+                    &path,
                     previews_dir,
                     &mut folders,
                     job,
@@ -702,17 +828,19 @@ fn write_all(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply(
     tx: &Connection,
     root_id: i64,
+    path: &Path,
     previews_dir: &Path,
     folders: &mut HashMap<String, i64>,
     job: Job,
-    outcome: Outcome,
+    outcome: FileReading,
     report: &mut ScanReport,
 ) -> Result<()> {
     match (job, outcome) {
-        (Job::Changed(f, e), Outcome::KnownContent { .. }) => {
+        (Job::Changed(f, e), FileReading::Unchanged { .. }) => {
             // Touched but identical.
             tx.execute(
                 "UPDATE files SET size = ?1, mtime_ns = ?2, missing = 0 WHERE id = ?3",
@@ -722,11 +850,12 @@ fn apply(
         }
         (
             Job::Changed(f, e),
-            Outcome::Probed {
+            FileReading::Read {
                 hash,
                 metadata,
                 previews,
                 preview_edge,
+                ..
             },
         ) => {
             tx.execute(
@@ -741,7 +870,7 @@ fn apply(
         }
         (Job::New(f), outcome) => {
             let hash = match &outcome {
-                Outcome::KnownContent { hash } | Outcome::Probed { hash, .. } => *hash,
+                FileReading::Unchanged { hash } | FileReading::Read { hash, .. } => *hash,
             };
             let folder_id = ensure_folder(tx, folders, root_id, &f.rel_dir)?;
 
@@ -760,17 +889,18 @@ fn apply(
                 return Ok(());
             }
 
-            let Outcome::Probed {
+            let FileReading::Read {
                 metadata,
                 previews,
                 preview_edge,
+                sidecar,
                 ..
             } = outcome
             else {
                 // Hash was known when the worker looked, but the file row is gone now
                 // (e.g. removed mid-scan). Rare; the next scan will pick it up.
                 report.warnings.push((
-                    f.abs.clone(),
+                    path.to_path_buf(),
                     "content changed during scan; rescan to import".into(),
                 ));
                 return Ok(());
@@ -780,7 +910,9 @@ fn apply(
             write_previews(previews_dir, photo_id, &previews)?;
             bump_preview_rev(tx, photo_id, &previews)?;
             // Its XMP sidecar's rating, keywords... (and Camera Raw settings).
-            crate::xmp::take_in(tx, photo_id, &f.abs)?;
+            if let Some(xml) = &sidecar {
+                crate::xmp::take_in_text(tx, photo_id, xml)?;
+            }
             fts::refresh(tx, photo_id)?;
             report.added += 1;
         }
@@ -846,7 +978,7 @@ fn insert_file(
     tx: &Connection,
     photo_id: i64,
     folder_id: i64,
-    f: &Found,
+    f: &ListedFile,
     hash: &[u8; 32],
 ) -> Result<()> {
     tx.execute(
@@ -1100,5 +1232,96 @@ mod tests {
         cat.add_root(tmp.path().join("a")).unwrap();
         assert!(cat.add_root(tmp.path().join("a/b")).is_err());
         assert!(cat.add_root(tmp.path()).is_err());
+    }
+
+    /// Files reached some other way (as through an agent): here, a folder whose path
+    /// the catalog never sees.
+    struct Elsewhere(PathBuf);
+
+    impl FileSource for Elsewhere {
+        fn list(&self, excluded: &[PathBuf], report: &mut ScanReport) -> Result<Vec<ListedFile>> {
+            LocalFiles {
+                root: self.0.clone(),
+            }
+            .list(excluded, report)
+        }
+
+        fn read(
+            &self,
+            files: Vec<(ListedFile, Option<[u8; 32]>)>,
+            _known: &HashSet<[u8; 32]>,
+            opts: &ScanOptions,
+            done: &(dyn Fn(ListedFile, Reading) + Sync),
+            _cancel: &AtomicBool,
+        ) {
+            // Like an agent: no known hashes there.
+            for (f, expect) in files {
+                let r = read_file(&self.0, &f, expect, &HashSet::new(), opts);
+                done(f, r);
+            }
+        }
+    }
+
+    #[test]
+    fn folders_on_another_computer_scan_like_local_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let there = tmp.path().join("laptop/Pictures");
+        write_jpeg(&there.join("2026/a.jpg"), 1);
+        write_jpeg(&there.join("2026/b.jpg"), 2);
+        std::fs::write(
+            there.join("2026/b.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+
+        let root = cat.add_agent_root(7, "C:\\Users\\ana\\Pictures\\").unwrap();
+        assert_eq!(root.agent, Some(7));
+        assert!(!root.available, "only the server knows when it's connected");
+        assert_eq!(root.path, PathBuf::from("agent:7:C:\\Users\\ana\\Pictures"));
+        assert!(
+            cat.add_agent_root(7, "C:\\Users\\ana\\Pictures\\2026")
+                .is_err()
+        );
+        assert!(cat.add_agent_root(7, "C:\\Users").is_err());
+        assert_eq!(
+            cat.add_agent_root(7, "C:\\Users\\ana\\Pictures")
+                .unwrap()
+                .id,
+            root.id
+        );
+        // Another computer's same-named folder is its own root.
+        assert_ne!(
+            cat.add_agent_root(8, "C:\\Users\\ana\\Pictures")
+                .unwrap()
+                .id,
+            root.id
+        );
+
+        let source = Elsewhere(there.clone());
+        let report = cat
+            .scan_with(&root, &source, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(report.added, 2);
+        let folders = cat.folders().unwrap();
+        assert!(
+            folders
+                .iter()
+                .any(|f| f.root_path == "agent:7:C:\\Users\\ana\\Pictures" && f.rel_path == "2026")
+        );
+        let rated = cat
+            .grid(&safelight_core::PhotoFilter {
+                rating: Some(safelight_core::RatingFilter::AtLeast(4)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rated.len(), 1, "the sidecar came along");
+
+        // Unchanged files aren't read again; a deleted one goes missing.
+        std::fs::remove_file(there.join("2026/a.jpg")).unwrap();
+        let again = cat
+            .scan_with(&root, &source, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!((again.added, again.unchanged, again.missing), (0, 1, 1));
     }
 }

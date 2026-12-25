@@ -7,6 +7,7 @@
 //! commit in batches, so edits interleave with a running scan instead of waiting for it.
 //! All catalog work runs on Tokio's blocking pool.
 
+mod agent_scan;
 mod agents;
 pub mod auth;
 mod develop;
@@ -415,7 +416,7 @@ impl AppState {
         self.scanning.load(Ordering::SeqCst)
     }
 
-    fn rescan_blocking(&self, only: Option<&[PathBuf]>) -> CatResult<Event> {
+    fn rescan_blocking(self: &Arc<Self>, only: Option<&[PathBuf]>) -> CatResult<Event> {
         // Own connection: commits in batches, so edits from clients interleave.
         let mut cat = Catalog::open(&self.catalog_path)?;
         let (mut added, mut updated, mut moved, mut missing, mut failed) = (0, 0, 0, 0, 0);
@@ -423,37 +424,68 @@ impl AppState {
             if only.is_some_and(|o| !o.contains(&root.path)) {
                 continue;
             }
-            if !root.available {
-                tracing::warn!("skipping offline root {}", root.path.display());
-                continue;
-            }
+            let remote = match root.agent {
+                Some(agent) if self.agents.is_online(agent) => {
+                    let there = safelight_catalog::parse_agent_root(&root.path.to_string_lossy())
+                        .map(|(_, p)| p)
+                        .unwrap_or_default();
+                    Some(agent_scan::AgentFiles {
+                        state: self.clone(),
+                        agent,
+                        root: there,
+                        handle: tokio::runtime::Handle::current(),
+                    })
+                }
+                Some(_) => {
+                    tracing::info!(
+                        "skipping {} (its computer isn't connected)",
+                        root.path.display()
+                    );
+                    continue;
+                }
+                None if !root.available => {
+                    tracing::warn!("skipping offline root {}", root.path.display());
+                    continue;
+                }
+                None => None,
+            };
             let name = root.path.display().to_string();
             let (mut done, mut total, mut last) = (0u64, 0u64, Instant::now());
-            let report = cat.scan(
-                &root.path,
-                &ScanOptions::default(),
-                &mut |event| match event {
-                    ScanEvent::Discovered { to_process, .. } => {
-                        total = to_process;
+            let mut progress = |event: ScanEvent| match event {
+                ScanEvent::Discovered { to_process, .. } => {
+                    total = to_process;
+                    self.emit(Event::ScanProgress {
+                        root: name.clone(),
+                        done,
+                        total,
+                    });
+                }
+                ScanEvent::Processed { .. } => {
+                    done += 1;
+                    if done == total || last.elapsed() > Duration::from_millis(100) {
+                        last = Instant::now();
                         self.emit(Event::ScanProgress {
                             root: name.clone(),
                             done,
                             total,
                         });
                     }
-                    ScanEvent::Processed { .. } => {
-                        done += 1;
-                        if done == total || last.elapsed() > Duration::from_millis(100) {
-                            last = Instant::now();
-                            self.emit(Event::ScanProgress {
-                                root: name.clone(),
-                                done,
-                                total,
-                            });
-                        }
-                    }
-                },
-            )?;
+                }
+            };
+            let scanned = match &remote {
+                Some(files) => cat.scan_with(&root, files, &ScanOptions::default(), &mut progress),
+                None => cat.scan(&root.path, &ScanOptions::default(), &mut progress),
+            };
+            let report = match scanned {
+                Ok(r) => r,
+                // A computer that went away mid-scan: the others still get scanned.
+                Err(e) if remote.is_some() => {
+                    tracing::warn!("scanning {name}: {e}");
+                    failed += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             tracing::info!(
                 "scanned {}: {} new, {} updated, {} moved, {} missing in {} ms",
                 name,
@@ -567,9 +599,11 @@ async fn handle(
                     total: c.count(&PhotoFilter::default())?,
                     picks: stats.picks,
                     rejects,
+                    // (Import destinations: this server's folders only.)
                     roots: c
                         .roots()?
                         .into_iter()
+                        .filter(|r| r.agent.is_none())
                         .map(|r| r.path.display().to_string())
                         .collect(),
                     folders: c.folders()?,
@@ -682,6 +716,7 @@ async fn handle(
             })
         }
         Request::ForgetAgent { id } => state.forget_agent(id).await,
+        Request::AddAgentFolder { agent, path } => state.add_agent_folder(agent, path).await,
         Request::PlanUpload {
             files,
             destination,

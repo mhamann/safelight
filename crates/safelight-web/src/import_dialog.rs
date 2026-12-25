@@ -375,6 +375,27 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                             format!("{here}Imports this folder and everything inside it.{note}")
                         }))}
                     </span>
+                    <Show when=move || agent().is_some() && source().is_some()>
+                        <button
+                            title="Catalog these photos where they are on that computer: previews and metadata come over, the files stay. It's rescanned whenever the computer connects."
+                            disabled=move || busy.get()
+                            on:click=move |_| {
+                                let (Some(id), Some(path)) = (agent(), source()) else { return };
+                                busy.set(true);
+                                error.set(None);
+                                leptos::task::spawn_local(async move {
+                                    match api::request(Request::AddAgentFolder { agent: id, path }).await {
+                                        Ok(_) => {
+                                            app.scan_status.set(Some("Adding the folder…".into()));
+                                            app.import_open.set(false);
+                                        }
+                                        Err(e) => { let _ = error.try_set(Some(e)); }
+                                    }
+                                    let _ = busy.try_set(false);
+                                });
+                            }
+                        >"Add without copying"</button>
+                    </Show>
                     <Show when=move || from.get() == From::Device && busy.get() && job.with(Option::is_some)>
                         <button on:click=move |_| stop.set(true)>"Stop"</button>
                     </Show>

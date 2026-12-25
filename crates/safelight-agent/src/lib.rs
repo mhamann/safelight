@@ -363,7 +363,59 @@ async fn answer(
         AgentCall::Send { job, folder, files } => send_files(&config, &job, &folder, files)
             .await
             .map_err(|e| format!("{e:#}")),
+        AgentCall::ListRoot { root } => {
+            let root = shared_folder(&places, &root)?;
+            tokio::task::spawn_blocking(move || {
+                let (files, problems) = safelight_catalog::list_files(&root);
+                AgentReply::Listed { files, problems }
+            })
+            .await
+            .map_err(|e| e.to_string())
+        }
+        AgentCall::ReadFiles {
+            root,
+            files,
+            preview_edges,
+            jpeg_quality,
+            raw_previews,
+        } => {
+            let root = shared_folder(&places, &root)?;
+            let opts = safelight_catalog::ScanOptions {
+                preview_edges,
+                jpeg_quality,
+                force: false,
+                raw_previews: raw_previews.parse().unwrap_or_default(),
+            };
+            tokio::task::spawn_blocking(move || {
+                use rayon::prelude::*;
+                let none = std::collections::HashSet::new();
+                let readings = files
+                    .par_iter()
+                    .map(|(file, expect)| {
+                        // Links may not lead out of what's shared.
+                        let real = canonical(&safelight_catalog::listed_path(&root, file))
+                            .map_err(|e| format!("{}: {e}", file.name))?;
+                        if !places.permits(&real) {
+                            return Err("links outside the shared folders".to_owned());
+                        }
+                        safelight_catalog::read_file(&root, file, *expect, &none, &opts)
+                    })
+                    .collect();
+                AgentReply::Readings(readings)
+            })
+            .await
+            .map_err(|e| e.to_string())
+        }
     }
+}
+
+/// `folder` (canonical), if the server may read it.
+fn shared_folder(places: &Places, folder: &str) -> Result<PathBuf, String> {
+    let path = canonical(Path::new(folder)).map_err(|e| format!("{folder}: {e}"))?;
+    if !places.permits(&path) {
+        return Err(format!("{} isn't shared", path.display()));
+    }
+    Ok(path)
 }
 
 /// Upload `files` (below `folder`) for import `job` on `/agent/upload`.

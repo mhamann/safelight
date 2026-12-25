@@ -19,7 +19,7 @@ pub mod agent;
 pub use agent::AgentInfo;
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 39;
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -239,6 +239,13 @@ pub enum Request {
     /// Give up on an upload, discarding what arrived.
     CancelUpload {
         job: String,
+    },
+    /// Keep `path`, a folder on paired computer `agent`, in the library where it is:
+    /// its photos are read there (previews, metadata) and cataloged here, and rescanned
+    /// whenever it connects. Answered with `ScanStarted`.
+    AddAgentFolder {
+        agent: i64,
+        path: String,
     },
     /// Paired computers. Answered with `Agents`.
     Agents,

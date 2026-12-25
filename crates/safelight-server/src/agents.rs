@@ -447,6 +447,9 @@ async fn agent_session(
     }
     tracing::info!("computer {:?} (agent {id}) connected", agent.name);
     state.emit(Event::AgentsChanged);
+    // Catch up on its folders kept in the library (once it has said hello).
+    let catch_up = state.clone();
+    tokio::spawn(async move { catch_up.rescan_agent_roots(id).await });
 
     let (mut sink, mut stream) = socket.split();
     let writer = tokio::spawn(async move {

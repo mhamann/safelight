@@ -1588,11 +1588,39 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       issued). **Not yet checked:** joining with a real auth key (needs one from your
       tailnet), and anything on a real Windows PC.
 
+### Slice AS: folders kept on another computer ✅
+
+- [x] **Add without copying** (Import dialog, From a computer): the folder joins the
+      library where it is (`AddAgentFolder`). Its root is recorded as
+      `agent:<id>:<path there>` (no schema change, never mistaken for a local path);
+      `RootInfo.agent` says which computer.
+- [x] **The scanner takes a file source** (`FileSource`: list, read): `LocalFiles` for
+      this computer's disks, `AgentFiles` in the server for a computer's, so moves,
+      duplicates, changes, missing files and sidecars reconcile exactly as for local
+      folders. The agent lists the folder and reads files 8 at a time in parallel
+      (`ListRoot`, `ReadFiles`: hash, and unless unchanged, metadata, previews at the
+      server's sizes, the XMP sidecar); previews are made there, so only small JPEGs
+      travel. Links that lead outside what's shared are refused per file.
+- [x] Scanned when added, on Rescan, and whenever the computer connects (catching up
+      on what changed while it was away). A computer that's away is skipped, its
+      photos stay browsable and are never marked missing for it.
+- [x] App: the sidebar names such folders "Pictures on Studio PC", files show which
+      computer they're on, and they're neither import destinations nor excludable
+      (yet). CLI `scan` leaves them to the server; `roots` marks them.
+- [x] Tests: scanning a folder through another source (sidecar rating taken in,
+      unchanged files not re-read, a deleted one goes missing, nested roots refused
+      per computer); end to end, an unshared folder is refused, a shared one is
+      cataloged with previews served here, it's in the sidebar but not among import
+      destinations, and a photo added there arrives on Rescan. Checked in the browser.
+- Protocol 40, agent protocol 3.
+- Next: Develop, export and merges for these photos need the original (fetched on
+  demand), and edits' previews are re-rendered from it.
+
 ### Later in this stage
 
-- Index photos where they are (agent-owned roots, previews and metadata made on the
-  agent, "offline" distinct from "missing"), then originals fetched on demand into a
-  size-capped cache, editing proxies cached for photos opened.
+- Originals on demand: fetched from the computer into a size-capped cache when
+  Develop, export or a merge needs them; editing proxies cached for photos opened.
+- An agent-side file watcher; excluding folders on a computer; XMP written back there.
 
 ## Findings log
 

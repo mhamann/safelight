@@ -40,7 +40,10 @@ pub use export::{ExportFormat, ExportOptions, Exported};
 pub use import::{ImportOptions, ImportReport, RemotePlan, Survey, survey};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
 pub use safelight_core as core;
-pub use scan::{RawPreviews, RebuildReport, ScanEvent, ScanOptions, ScanReport};
+pub use scan::{
+    FileSource, LocalFiles, RawPreviews, Reading, RebuildReport, ScanEvent, ScanOptions,
+    ScanReport, list_files, listed_path, read_file,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
@@ -78,7 +81,11 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct RootInfo {
     pub id: i64,
+    /// On this computer; for a paired computer's folder, `agent:<id>:<path there>`
+    /// (see [`agent_root`]).
     pub path: PathBuf,
+    /// The paired computer the folder is on (`None`: this one).
+    pub agent: Option<i64>,
     pub photo_count: u64,
     pub file_count: u64,
     pub missing_count: u64,
@@ -189,6 +196,51 @@ impl Catalog {
             .ok_or_else(|| CatalogError::NotFound(format!("root {id}")))
     }
 
+    /// Register a folder on paired computer `agent` (`path` as that computer spells
+    /// it). Its photos are read there and cataloged here; nested roots are refused.
+    pub fn add_agent_root(&mut self, agent: i64, path: &str) -> Result<RootInfo> {
+        let path = path.trim_end_matches(['/', '\\']);
+        if path.is_empty() {
+            return Err(CatalogError::Invalid("no folder".into()));
+        }
+        let within = |inner: &str, outer: &str| {
+            inner == outer
+                || inner
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.starts_with(['/', '\\']))
+        };
+        for root in self.roots()? {
+            let Some((_, there)) = root
+                .path
+                .to_str()
+                .and_then(parse_agent_root)
+                .filter(|(id, _)| *id == agent)
+            else {
+                continue;
+            };
+            if there == path {
+                return Ok(root);
+            }
+            if within(path, &there) {
+                return Err(CatalogError::Invalid(format!(
+                    "{path} is inside {there}, already in the library"
+                )));
+            }
+            if within(&there, path) {
+                return Err(CatalogError::Invalid(format!(
+                    "{path} contains {there}, already in the library; remove that first"
+                )));
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO roots (path, added_at) VALUES (?1, ?2)",
+            params![agent_root(agent, path), Utc::now().to_rfc3339()],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.root(id)?
+            .ok_or_else(|| CatalogError::NotFound(format!("root {id}")))
+    }
+
     pub fn roots(&self) -> Result<Vec<RootInfo>> {
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.path, r.last_scan_at,
@@ -198,10 +250,15 @@ impl Catalog {
              FROM roots r ORDER BY r.path",
         )?;
         let rows = stmt.query_map([], |row| {
-            let path = PathBuf::from(row.get::<_, String>(1)?);
+            let raw: String = row.get(1)?;
+            let agent = parse_agent_root(&raw).map(|(id, _)| id);
+            let path = PathBuf::from(raw);
             Ok(RootInfo {
                 id: row.get(0)?,
-                available: path.is_dir(),
+                // (A paired computer's folders are reachable when it's connected,
+                // which the server knows.)
+                available: agent.is_none() && path.is_dir(),
+                agent,
                 path,
                 last_scan_at: row.get(2)?,
                 photo_count: row.get(3)?,
@@ -345,6 +402,18 @@ pub(crate) fn remove_previews(dir: &Path, photo_id: i64) {
             }
         }
     }
+}
+
+/// How a folder on paired computer `agent` is recorded as a root.
+pub fn agent_root(agent: i64, path: &str) -> String {
+    format!("agent:{agent}:{path}")
+}
+
+/// `(agent, path there)` for a root recorded by [`agent_root`].
+pub fn parse_agent_root(root: &str) -> Option<(i64, String)> {
+    let rest = root.strip_prefix("agent:")?;
+    let (id, path) = rest.split_once(':')?;
+    Some((id.parse().ok()?, path.to_owned()))
 }
 
 pub(crate) fn path_to_str(path: &Path) -> Result<&str> {

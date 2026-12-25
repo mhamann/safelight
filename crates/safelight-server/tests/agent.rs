@@ -171,7 +171,25 @@ async fn paired_agent(
     let path = dir.join("agent.json");
     config.save(&path).unwrap();
     tokio::spawn(async move { safelight_agent::run(&path).await });
-    event(ws, |e| *e == Event::AgentsChanged).await;
+    // (Pairing itself announces a change too: wait until it's actually connected.)
+    for n in 0.. {
+        send(ws, 901 + n, Request::Agents).await;
+        let online = loop {
+            if let ServerMessage::Response { id, body } = next(ws).await
+                && id == 901 + n
+            {
+                let Ok(Response::Agents(list)) = body else {
+                    panic!("{body:?}")
+                };
+                break list.iter().any(|a| a.id == config.agent_id && a.online);
+            }
+        };
+        if online {
+            break;
+        }
+        assert!(n < 100, "the agent never connected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     config.agent_id
 }
 
@@ -305,4 +323,104 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computers_folder_stays_there_and_is_cataloged_here() {
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = tmp.path().join("catalog.sqlite");
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start(&catalog).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &token).await;
+
+    let pictures = tmp.path().join("laptop/Pictures");
+    write_jpeg(&pictures.join("2026/a.jpg"), 1);
+    write_jpeg(&pictures.join("2026/b.jpg"), 2);
+    let laptop = tmp.path().join("laptop");
+    let id = paired_agent(addr, &mut ws, &laptop, &pictures).await;
+    let there = pictures.canonicalize().unwrap().display().to_string();
+
+    // Not shared: refused.
+    send(
+        &mut ws,
+        1,
+        Request::AddAgentFolder {
+            agent: id,
+            path: tmp.path().display().to_string(),
+        },
+    )
+    .await;
+    let e = answer(&mut ws, 1).await.unwrap_err();
+    assert!(e.contains("isn't shared"), "{e}");
+
+    send(
+        &mut ws,
+        2,
+        Request::AddAgentFolder {
+            agent: id,
+            path: there.clone(),
+        },
+    )
+    .await;
+    assert_eq!(response(&mut ws, 2).await, Response::ScanStarted);
+    let finished = event(&mut ws, |e| matches!(e, Event::ScanFinished { .. })).await;
+    assert!(
+        matches!(
+            finished,
+            Event::ScanFinished {
+                added: 2,
+                failed: 0,
+                ..
+            }
+        ),
+        "{finished:?}"
+    );
+
+    // Its photos are in the grid with previews made over there; its folder is in the
+    // sidebar, but not among import destinations.
+    send(
+        &mut ws,
+        3,
+        Request::Grid {
+            filter: Default::default(),
+        },
+    )
+    .await;
+    let Response::Grid { items } = response(&mut ws, 3).await else {
+        panic!()
+    };
+    assert_eq!(items.len(), 2);
+    let (status, _, jpeg) = get_raw(
+        addr,
+        &format!("/preview/{}/512", items[0].id),
+        &[("Cookie", &cookie(&token))],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    send(&mut ws, 4, Request::Sidebar).await;
+    let Response::Sidebar(sidebar) = response(&mut ws, 4).await else {
+        panic!()
+    };
+    assert!(sidebar.roots.is_empty(), "{:?}", sidebar.roots);
+    let root_path = format!("agent:{id}:{there}");
+    assert!(
+        sidebar
+            .folders
+            .iter()
+            .any(|f| f.root_path == root_path && f.rel_path == "2026"),
+        "{:?}",
+        sidebar.folders
+    );
+
+    // A photo added there while connected shows up on Rescan.
+    write_jpeg(&pictures.join("2026/c.jpg"), 3);
+    send(&mut ws, 5, Request::Rescan).await;
+    assert_eq!(response(&mut ws, 5).await, Response::ScanStarted);
+    let finished = event(&mut ws, |e| matches!(e, Event::ScanFinished { .. })).await;
+    assert!(
+        matches!(finished, Event::ScanFinished { added: 1, .. }),
+        "{finished:?}"
+    );
 }

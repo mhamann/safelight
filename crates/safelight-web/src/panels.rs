@@ -13,6 +13,16 @@ use crate::util::{base_name, format_bytes, format_time};
 #[component]
 pub fn Sidebar(app: App) -> impl IntoView {
     let folder_toggles = RwSignal::new(HashSet::<String>::new());
+    // Folders kept on other computers are labeled with the computer's name.
+    Effect::new(move |_| {
+        let remote = app.sidebar.with(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.folders.iter().any(|f| f.root_path.starts_with("agent:")))
+        });
+        if remote && app.agents.with_untracked(Option::is_none) {
+            app.load_agents();
+        }
+    });
     let item = move |label: &'static str, source: Source, count: Option<u64>| {
         let s2 = source.clone();
         view! {
@@ -47,7 +57,7 @@ pub fn Sidebar(app: App) -> impl IntoView {
                     </section>
                     <section>
                         <h3>"Folders"</h3>
-                        <ul>{sb.as_ref().map(|s| folder_items(app, &s.folders, folder_toggles))}</ul>
+                        <ul>{sb.as_ref().map(|s| folder_items(app, &s.folders, folder_toggles, &app.agents.get().unwrap_or_default()))}</ul>
                     </section>
                     <section>
                         <h3>"Collections"</h3>
@@ -268,10 +278,51 @@ fn exclude_folder(app: App, path: String) {
     });
 }
 
+/// A library root's label: its folder name, and for a folder kept on another computer,
+/// that computer's name too (`agent:<id>:<path there>`).
+pub fn root_label(root: &str, agents: &[safelight_protocol::AgentInfo]) -> String {
+    let last = |p: &str| {
+        p.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(p)
+            .to_owned()
+    };
+    let Some((id, there)) = root
+        .strip_prefix("agent:")
+        .and_then(|r| r.split_once(':'))
+        .and_then(|(id, p)| Some((id.parse::<i64>().ok()?, p)))
+    else {
+        return last(root);
+    };
+    let computer = agents
+        .iter()
+        .find(|a| a.id == id)
+        .map_or("Another computer", |a| a.name.as_str());
+    format!("{} on {computer}", last(there))
+}
+
+/// A file's path, saying which computer it's on when it isn't this server.
+fn file_label(path: &str, agents: &[safelight_protocol::AgentInfo]) -> String {
+    let Some((id, there)) = path
+        .strip_prefix("agent:")
+        .and_then(|r| r.split_once(':'))
+        .and_then(|(id, p)| Some((id.parse::<i64>().ok()?, p)))
+    else {
+        return path.to_owned();
+    };
+    let computer = agents
+        .iter()
+        .find(|a| a.id == id)
+        .map_or("another computer", |a| a.name.as_str());
+    format!("{there} (on {computer})")
+}
+
 fn folder_items(
     app: App,
     folders: &[FolderInfo],
     toggled: RwSignal<HashSet<String>>,
+    agents: &[safelight_protocol::AgentInfo],
 ) -> impl IntoView + use<> {
     // Roots and their direct children start expanded; deeper branches start collapsed.
     let toggled_now = toggled.get();
@@ -293,6 +344,12 @@ fn folder_items(
             let source = Source::Folder(node.path.clone());
             let s2 = source.clone();
             let excluded_path = node.path.clone();
+            let remote = node.path.starts_with("agent:");
+            let name = if node.depth == 0 {
+                root_label(&node.path, agents)
+            } else {
+                node.name.clone()
+            };
             let key = node.path.clone();
             let twisty = node.has_children.then(|| {
                 view! {
@@ -320,13 +377,15 @@ fn folder_items(
                     on:click=move |_| app.source.set(source.clone())
                 >
                     <span class="twisty-slot">{twisty}</span>
-                    <span class="nav-label">{node.name.clone()}</span>
+                    <span class="nav-label">{name}</span>
                     <span class="count">{node.count}</span>
-                    <button class="nav-action" title="Leave this folder out of the library"
-                        on:click=move |ev| {
-                            ev.stop_propagation();
-                            exclude_folder(app, excluded_path.clone());
-                        }>"⊘"</button>
+                    {(!remote).then(|| view! {
+                        <button class="nav-action" title="Leave this folder out of the library"
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                exclude_folder(app, excluded_path.clone());
+                            }>"⊘"</button>
+                    })}
                 </li>
             })
         })
@@ -557,7 +616,7 @@ pub fn Inspector(app: App) -> impl IntoView {
                     <ul class="files">
                         {d.files.iter().map(|f| view! {
                             <li class:missing=f.missing title=f.path.clone()>
-                                <span class="path">{f.path.clone()}</span>
+                                <span class="path">{file_label(&f.path, &app.agents.get_untracked().unwrap_or_default())}</span>
                                 <span class="size">{format_bytes(f.size)}{f.missing.then_some(" · missing")}</span>
                             </li>
                         }).collect_view()}
@@ -595,6 +654,28 @@ pub fn Inspector(app: App) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roots_on_other_computers_say_which() {
+        let agents = vec![safelight_protocol::AgentInfo {
+            id: 3,
+            name: "Studio PC".into(),
+            platform: None,
+            version: None,
+            online: true,
+            last_seen_at: None,
+            shared: vec![],
+        }];
+        assert_eq!(root_label("/Users/me/Pictures", &agents), "Pictures");
+        assert_eq!(
+            root_label("agent:3:C:\\Users\\ana\\Photos", &agents),
+            "Photos on Studio PC"
+        );
+        assert_eq!(
+            root_label("agent:9:/home/x/Pics/", &agents),
+            "Pics on Another computer"
+        );
+    }
 
     fn folder(rel: &str, n: u64) -> FolderInfo {
         FolderInfo {

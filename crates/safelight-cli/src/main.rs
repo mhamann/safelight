@@ -1113,7 +1113,12 @@ fn run(cli: Cli) -> Result<()> {
             previews,
         } => {
             let paths = if paths.is_empty() {
-                cat.roots()?.into_iter().map(|r| r.path).collect()
+                // (Folders on paired computers are scanned by the server, through them.)
+                cat.roots()?
+                    .into_iter()
+                    .filter(|r| r.agent.is_none())
+                    .map(|r| r.path)
+                    .collect()
             } else {
                 paths
             };
@@ -1139,7 +1144,11 @@ fn run(cli: Cli) -> Result<()> {
                     } else {
                         String::new()
                     },
-                    if r.available { "" } else { "  [OFFLINE]" },
+                    match r.agent {
+                        Some(_) => "  [on a paired computer]",
+                        None if r.available => "",
+                        None => "  [OFFLINE]",
+                    },
                     r.last_scan_at.as_deref().unwrap_or("never"),
                 );
             }

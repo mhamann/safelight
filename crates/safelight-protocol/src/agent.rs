@@ -15,10 +15,10 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use safelight_core::{DirListing, SourceFile};
+pub use safelight_core::{DirListing, FileReading, ListedFile, SourceFile};
 
 /// Bump on any incompatible change below.
-pub const AGENT_PROTOCOL: u32 = 2;
+pub const AGENT_PROTOCOL: u32 = 3;
 
 /// First frame on `/agent/pair`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +104,20 @@ pub enum AgentCall {
         folder: String,
         files: Vec<String>,
     },
+    /// Every photo and video below `root`, a folder kept in the library where it is.
+    /// Answered with `Listed`.
+    ListRoot { root: String },
+    /// Read these files below `root` for the catalog: hash, and unless the hash is the
+    /// one given, metadata, previews (at `preview_edges`) and the XMP sidecar.
+    /// Answered with `Readings`, in the same order.
+    ReadFiles {
+        root: String,
+        files: Vec<(ListedFile, Option<[u8; 32]>)>,
+        preview_edges: Vec<u32>,
+        jpeg_quality: u8,
+        /// `embedded`, `when-small` or `always`.
+        raw_previews: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +133,12 @@ pub enum AgentReply {
         stored: u64,
         failed: Vec<(String, String)>,
     },
+    Listed {
+        files: Vec<ListedFile>,
+        /// `(path, why)` for what couldn't be looked at.
+        problems: Vec<(String, String)>,
+    },
+    Readings(Vec<Result<(FileReading, Vec<String>), String>>),
 }
 
 /// Agent → server on `/agent/upload`: `Begin`, then per file `File` and (after the

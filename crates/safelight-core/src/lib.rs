@@ -469,6 +469,33 @@ pub struct PhotoFilter {
     pub offset: Option<u32>,
 }
 
+/// A photo or video found in a library folder (below its root).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedFile {
+    /// `''` for the root itself, `/`-separated.
+    pub rel_dir: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub kind: MediaKind,
+}
+
+/// What reading a file for the catalog learned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FileReading {
+    /// The content is what the catalog already has (`expect`ed or known).
+    Unchanged { hash: [u8; 32] },
+    Read {
+        hash: [u8; 32],
+        metadata: Box<PhotoMetadata>,
+        /// `(long edge, JPEG)`.
+        previews: Vec<(u32, Vec<u8>)>,
+        preview_edge: Option<u32>,
+        /// Its XMP sidecar's text, if it has one.
+        sidecar: Option<String>,
+    },
+}
+
 /// A photo or video in a folder on another computer, as its agent found it (to plan an
 /// import without moving anything yet).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
