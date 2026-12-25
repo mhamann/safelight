@@ -99,6 +99,11 @@ impl Agents {
         lock(&self.conns).get(&id).cloned()
     }
 
+    /// The connected computers.
+    pub(crate) fn all_online(&self) -> Vec<i64> {
+        lock(&self.conns).keys().copied().collect()
+    }
+
     pub(crate) fn is_online(&self, id: i64) -> bool {
         lock(&self.conns).contains_key(&id)
     }
@@ -456,7 +461,10 @@ async fn agent_session(
     state.emit(Event::AgentsChanged);
     // Catch up on its folders kept in the library (once it has said hello).
     let catch_up = state.clone();
-    tokio::spawn(async move { catch_up.rescan_agent_roots(id).await });
+    tokio::spawn(async move {
+        catch_up.write_waiting_sidecars(id).await;
+        catch_up.rescan_agent_roots(id).await;
+    });
 
     let (mut sink, mut stream) = socket.split();
     let writer = tokio::spawn(async move {

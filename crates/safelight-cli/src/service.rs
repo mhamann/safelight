@@ -12,7 +12,11 @@ use anyhow::{Context, Result, bail};
 /// What runs in the background.
 pub enum Role {
     /// `safelight serve`: this catalog on `addr`.
-    Server { catalog: PathBuf, addr: SocketAddr },
+    Server {
+        catalog: PathBuf,
+        addr: SocketAddr,
+        write_xmp: bool,
+    },
     /// `safelight agent run` with this agent configuration.
     Agent { config: PathBuf },
 }
@@ -85,13 +89,22 @@ impl Spec {
     fn args(&self) -> Vec<String> {
         let mut args = vec![self.exe.display().to_string()];
         match &self.role {
-            Role::Server { catalog, addr } => args.extend([
-                "--catalog".into(),
-                catalog.display().to_string(),
-                "serve".into(),
-                "--addr".into(),
-                addr.to_string(),
-            ]),
+            Role::Server {
+                catalog,
+                addr,
+                write_xmp,
+            } => {
+                args.extend([
+                    "--catalog".into(),
+                    catalog.display().to_string(),
+                    "serve".into(),
+                    "--addr".into(),
+                    addr.to_string(),
+                ]);
+                if *write_xmp {
+                    args.push("--write-xmp".into());
+                }
+            }
             Role::Agent { config } => args.extend([
                 "agent".into(),
                 "--config".into(),
@@ -403,6 +416,7 @@ mod tests {
             role: Role::Server {
                 catalog: "/Users/me/Library/Application Support/Safelight/catalog.sqlite".into(),
                 addr: "127.0.0.1:7420".parse().unwrap(),
+                write_xmp: false,
             },
         }
     }

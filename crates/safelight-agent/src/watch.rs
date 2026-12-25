@@ -34,14 +34,19 @@ impl Roots {
     }
 }
 
-/// Whether a change at `path` in `root` can matter: not hidden, and not in one of the
-/// `excluded` folders.
+/// Whether a change at `path` in `root` can matter: not hidden, not in one of the
+/// `excluded` folders, and not a sidecar (read only when its photo is new; Safelight
+/// writes them itself).
 fn relevant(path: &Path, root: &Path, excluded: &[PathBuf]) -> bool {
-    !path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    let sidecar = path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("xmp") || x.eq_ignore_ascii_case("safelight-tmp"));
+    !sidecar
+        && !path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
         && !excluded.iter().any(|e| path.starts_with(e))
 }
 
@@ -155,6 +160,8 @@ mod tests {
         assert!(relevant(&root.join("2026/a.jpg"), root, &[]));
         assert!(!relevant(&root.join("2026/.a.jpg.part"), root, &[]));
         assert!(!relevant(&root.join(".thumbs/a.jpg"), root, &[]));
+        assert!(!relevant(&root.join("2026/a.xmp"), root, &[]));
+        assert!(!relevant(&root.join("2026/a.xmp.safelight-tmp"), root, &[]));
         let excluded = [root.join("cache")];
         assert!(!relevant(&root.join("cache/a.jpg"), root, &excluded));
         assert!(relevant(&root.join("cached/a.jpg"), root, &excluded));

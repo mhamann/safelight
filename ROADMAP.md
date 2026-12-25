@@ -1660,9 +1660,30 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       rescan leaves them out, including brings them back, files are untouched.
 - Agent protocol 5.
 
+### Slice AW: XMP sidecars on another computer ✅
+
+- [x] With `serve --write-xmp`, ratings, labels, keywords, titles and captions of photos
+      kept on another computer go into the sidecars beside them there. The agent merges
+      them into what the sidecar already says (`xmp::write_beside`, the code local
+      photos use), so nothing else in it is lost.
+- [x] **Opt-in on that computer:** `safelight agent allow-xmp` (`--off` to stop). An agent
+      is read-only until then, and even so only writes beside a photo or video whose
+      folder, links resolved, is shared.
+- [x] **Nothing is lost while it's away:** photos to write wait in `pending_sidecars`
+      (migration 12) and are written when the computer connects; a photo changed again
+      during a write stays waiting; ones that can't be written (a drive unplugged) are
+      tried again next time. `safelight write-xmp` queues such photos for the server.
+- [x] The agent's folder watcher ignores sidecars, so writing them causes no rescans.
+- [x] `safelight service install --write-xmp` (there was no way to turn it on for the
+      service before).
+- [x] Tests: waiting and generations; the agent refuses anything but photos in shared
+      folders (`..` and links included); end to end, nothing is written until allowed,
+      then at once, and a rating made while the computer is away arrives when it's back.
+- Agent protocol 6.
+
 ### Later in this stage
 
-- XMP written back there; a Windows service rather
+- A Windows service rather
   than a logon entry; trying it on a real Windows PC and with a real Tailscale key.
 
 ## Findings log

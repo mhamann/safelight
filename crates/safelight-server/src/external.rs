@@ -24,10 +24,11 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 pub fn spawn(state: Arc<AppState>) {
+    let runtime = tokio::runtime::Handle::current();
     let spawned = std::thread::Builder::new()
         .name("safelight-external".into())
         .spawn(move || {
-            if let Err(e) = run(&state) {
+            if let Err(e) = run(&state, &runtime) {
                 tracing::warn!("watching the catalog for outside changes stopped: {e}");
             }
         });
@@ -36,11 +37,12 @@ pub fn spawn(state: Arc<AppState>) {
     }
 }
 
-fn run(state: &Arc<AppState>) -> anyhow::Result<()> {
+fn run(state: &Arc<AppState>, runtime: &tokio::runtime::Handle) -> anyhow::Result<()> {
     let catalog = Catalog::open(&state.catalog_path)?;
     let mut version = catalog.data_version()?;
     let (_, mut since) = catalog.changed_since(None)?;
     let mut signature = catalog.structure_signature()?;
+    let mut sidecars = catalog.sidecars_mark()?;
     loop {
         std::thread::sleep(EVERY);
         let now = catalog.data_version()?;
@@ -61,6 +63,12 @@ fn run(state: &Arc<AppState>) -> anyhow::Result<()> {
                 // patch items in place.)
                 state.emit(Event::PhotosChanged(items));
             }
+        }
+        // (`safelight write-xmp` leaves sidecars for other computers to this server.)
+        let mark = catalog.sidecars_mark()?;
+        if mark != std::mem::replace(&mut sidecars, mark) && mark.0 > 0 {
+            let state = state.clone();
+            runtime.spawn(async move { state.write_all_waiting_sidecars().await });
         }
         let next = catalog.structure_signature()?;
         if next != signature {

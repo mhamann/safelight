@@ -618,3 +618,83 @@ async fn a_folder_on_a_computer_can_be_left_out_and_brought_back() {
         "{finished:?}"
     );
 }
+
+/// Wait until `file` contains `text`.
+async fn wait_for_text(file: &std::path::Path, text: &str) {
+    for _ in 0..200 {
+        if std::fs::read_to_string(file).is_ok_and(|x| x.contains(text)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "{} never said {text}: {:?}",
+        file.display(),
+        std::fs::read_to_string(file)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sidecars_are_written_beside_photos_on_a_computer_that_allows_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = tmp.path().join("catalog.sqlite");
+    add_user(&catalog, "matt", "correct horse battery");
+    let addr = start_with(&catalog, |s| s.set_write_xmp(true)).await;
+    let token = login(addr, "matt", "correct horse battery").await;
+    let mut ws = connect(addr, &token).await;
+
+    let laptop = tmp.path().join("laptop");
+    let pictures = laptop.join("Pictures");
+    write_jpeg(&pictures.join("a.jpg"), 1);
+    let (id, agent) = paired_agent_task(addr, &mut ws, &laptop, &pictures).await;
+    let add = Request::AddAgentFolder {
+        agent: id,
+        path: pictures.canonicalize().unwrap().display().to_string(),
+    };
+    send(&mut ws, 1, add).await;
+    response(&mut ws, 1).await;
+    event(&mut ws, |e| matches!(e, Event::ScanFinished { .. })).await;
+    let grid = Request::Grid {
+        filter: Default::default(),
+    };
+    send(&mut ws, 2, grid).await;
+    let Response::Grid { items } = response(&mut ws, 2).await else {
+        panic!()
+    };
+    let photo = items[0].id;
+    let rate = |rating| Request::SetRating {
+        ids: vec![photo],
+        rating,
+    };
+    let sidecar = pictures.join("a.xmp");
+
+    // Not allowed there: nothing is written, but the change is remembered.
+    send(&mut ws, 3, rate(3)).await;
+    response(&mut ws, 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!sidecar.exists());
+
+    // Allowed: the next change writes what's waiting, at once.
+    let config_path = laptop.join("agent.json");
+    let mut config = Config::load(&config_path).unwrap();
+    config.write_xmp = true;
+    config.save(&config_path).unwrap();
+    send(&mut ws, 4, rate(4)).await;
+    response(&mut ws, 4).await;
+    wait_for_text(&sidecar, "xmp:Rating=\"4\"").await;
+
+    // Rated while the computer is away: written when it's back.
+    agent.abort();
+    let _ = agent.await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&mut ws, 5, rate(5)).await;
+    response(&mut ws, 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        std::fs::read_to_string(&sidecar)
+            .unwrap()
+            .contains("xmp:Rating=\"4\"")
+    );
+    tokio::spawn(async move { safelight_agent::run(&config_path).await });
+    wait_for_text(&sidecar, "xmp:Rating=\"5\"").await;
+}

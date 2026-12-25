@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
+pub use safelight_core::Organizing;
 use safelight_core::{ColorLabel, PhotoId};
 
 use crate::lightroom_develop::unescape;
@@ -205,16 +206,6 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// What Safelight writes into a sidecar.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Organizing {
-    pub rating: u8,
-    pub label: Option<ColorLabel>,
-    pub keywords: Vec<String>,
-    pub title: Option<String>,
-    pub caption: Option<String>,
-}
-
 const NAMESPACES: [(&str, &str); 4] = [
     ("xmp", "http://ns.adobe.com/xap/1.0/"),
     ("dc", "http://purl.org/dc/elements/1.1/"),
@@ -373,7 +364,113 @@ pub fn render(existing: Option<&str>, o: &Organizing) -> String {
     xml
 }
 
+/// Write `o` into the sidecar beside `file` (created if there's none), keeping what
+/// else is in it.
+pub fn write_beside(file: &Path, o: &Organizing) -> std::io::Result<PathBuf> {
+    let path = sidecar_path(file).unwrap_or_else(|| file.with_extension("xmp"));
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(x) => Some(x),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Unreadable isn't the same as absent: don't replace what's there.
+        Err(e) => return Err(e),
+    };
+    let xml = render(existing.as_deref(), o);
+    if existing.as_deref() != Some(xml.as_str()) {
+        let tmp = path.with_extension("xmp.safelight-tmp");
+        std::fs::write(&tmp, &xml)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(path)
+}
+
+/// A sidecar waiting to be written on a paired computer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingSidecar {
+    pub photo: PhotoId,
+    pub generation: i64,
+    /// The photo's file, as that computer spells it.
+    pub path: String,
+    pub content: Organizing,
+}
+
 impl Catalog {
+    /// Note that these photos' sidecars are to be written on the paired computers they
+    /// are kept on. Photos with no file on one are skipped. Returns how many were noted.
+    pub fn queue_sidecars(&mut self, ids: &[PhotoId]) -> Result<u64> {
+        let mut noted = 0;
+        for &id in ids {
+            let kept = self
+                .photo(id)?
+                .files
+                .iter()
+                .any(|f| !f.missing && crate::parse_agent_root(&f.path).is_some());
+            if kept {
+                self.conn.execute(
+                    "INSERT INTO pending_sidecars (photo_id) VALUES (?1)
+                     ON CONFLICT (photo_id) DO UPDATE SET generation = generation + 1",
+                    [id],
+                )?;
+                noted += 1;
+            }
+        }
+        Ok(noted)
+    }
+
+    /// `(how many wait, a number that changes when more do)`.
+    pub fn sidecars_mark(&self) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT count(*), coalesce(sum(generation), 0) FROM pending_sidecars",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Up to `limit` sidecars waiting to be written on computer `agent`, of photos with
+    /// ids above `after`, by id.
+    pub fn sidecars_waiting(
+        &self,
+        agent: i64,
+        after: PhotoId,
+        limit: usize,
+    ) -> Result<Vec<WaitingSidecar>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT photo_id, generation FROM pending_sidecars WHERE photo_id > ?1 ORDER BY photo_id",
+        )?;
+        let mut rows = stmt.query([after])?;
+        let mut out = Vec::new();
+        while out.len() < limit
+            && let Some(row) = rows.next()?
+        {
+            let (photo, generation) = (row.get(0)?, row.get(1)?);
+            let path = self
+                .photo(photo)?
+                .files
+                .iter()
+                .filter(|f| !f.missing)
+                .filter_map(|f| crate::parse_agent_root(&f.path))
+                .find(|(a, _)| *a == agent)
+                .map(|(_, p)| p);
+            if let Some(path) = path {
+                out.push(WaitingSidecar {
+                    photo,
+                    generation,
+                    path,
+                    content: self.organizing(photo)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// A waiting sidecar was written (stays waiting if the photo changed since).
+    pub fn sidecar_written(&mut self, photo: PhotoId, generation: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_sidecars WHERE photo_id = ?1 AND generation = ?2",
+            params![photo, generation],
+        )?;
+        Ok(())
+    }
+
     /// What Safelight would write into a photo's sidecar.
     pub fn organizing(&self, id: PhotoId) -> Result<Organizing> {
         let d = self.photo(id)?;
@@ -387,10 +484,10 @@ impl Catalog {
     }
 
     /// Write a photo's rating, label, keywords, title and caption into the XMP
-    /// sidecar beside its (first present) file, keeping what else is in it.
+    /// sidecar beside its (first present) file, keeping what else is in it. (For files
+    /// kept on other computers, see [`Self::queue_sidecars`].)
     pub fn write_sidecar(&self, id: PhotoId) -> Result<PathBuf> {
         let d = self.photo(id)?;
-        // (Sidecars beside files kept on other computers aren't written yet.)
         let file = d
             .files
             .iter()
@@ -398,16 +495,7 @@ impl Catalog {
             .ok_or_else(|| {
                 CatalogError::NotFound(format!("photo {id}: no copy on this computer"))
             })?;
-        let file = Path::new(&file.path);
-        let path = sidecar_path(file).unwrap_or_else(|| file.with_extension("xmp"));
-        let existing = std::fs::read_to_string(&path).ok();
-        let xml = render(existing.as_deref(), &self.organizing(id)?);
-        if existing.as_deref() != Some(xml.as_str()) {
-            let tmp = path.with_extension("xmp.safelight-tmp");
-            std::fs::write(&tmp, &xml)?;
-            std::fs::rename(&tmp, &path)?;
-        }
-        Ok(path)
+        Ok(write_beside(Path::new(&file.path), &self.organizing(id)?)?)
     }
 
     /// The sidecar a cataloged photo had when it came in, read again (for tests and
@@ -422,7 +510,6 @@ impl Catalog {
     }
 }
 
-/// Read and apply the sidecar beside a newly cataloged file, if any.
 /// Take in a new photo's sidecar, given its text.
 pub(crate) fn take_in_text(tx: &Connection, photo_id: PhotoId, xml: &str) -> Result<()> {
     apply_sidecar(tx, photo_id, &parse(xml))
@@ -533,5 +620,42 @@ mod tests {
             12.0,
             "Lightroom's develop kept"
         );
+    }
+
+    #[test]
+    fn sidecars_for_another_computer_wait_until_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let there = tmp.path().join("laptop");
+        write_jpeg(&there.join("a.jpg"), 1);
+        write_jpeg(&there.join("b.jpg"), 2);
+        let local = tmp.path().join("here");
+        write_jpeg(&local.join("c.jpg"), 3);
+        let mut cat = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+        cat.scan(&local, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        let root = cat.add_agent_root(7, "/there").unwrap();
+        let files = crate::LocalFiles { root: there };
+        cat.scan_with(&root, &files, &ScanOptions::default(), &mut |_| {})
+            .unwrap();
+        let ids: Vec<i64> = cat
+            .query(&Default::default())
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(cat.queue_sidecars(&ids).unwrap(), 2, "not the local one");
+        assert!(cat.sidecars_waiting(8, 0, 10).unwrap().is_empty());
+        let first = cat.sidecars_waiting(7, 0, 1).unwrap().remove(0);
+        assert!(first.path.starts_with("/there/"), "{}", first.path);
+        assert_eq!(cat.sidecars_waiting(7, first.photo, 10).unwrap().len(), 1);
+
+        // Changed again while the first state was being written: it stays waiting.
+        cat.set_rating(&[first.photo], 5).unwrap();
+        cat.queue_sidecars(&[first.photo]).unwrap();
+        cat.sidecar_written(first.photo, first.generation).unwrap();
+        let again = cat.sidecars_waiting(7, 0, 1).unwrap().remove(0);
+        assert_eq!((again.photo, again.content.rating), (first.photo, 5));
+        cat.sidecar_written(again.photo, again.generation).unwrap();
+        assert_eq!(cat.sidecars_waiting(7, 0, 10).unwrap().len(), 1);
     }
 }

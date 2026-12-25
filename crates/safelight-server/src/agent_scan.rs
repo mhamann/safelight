@@ -20,6 +20,9 @@ use crate::AppState;
 const BATCH: usize = 8;
 const LIST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Sidecars written per call.
+const SIDECAR_BATCH: usize = 100;
+const SIDECAR_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// A root's files, on paired computer `agent` at `root` (as it spells the path).
 pub(crate) struct AgentFiles {
@@ -206,6 +209,77 @@ impl AppState {
         // (A scan or import already running: the next Rescan or connection catches up.)
         if let Err(e) = self.start_rescan_of(Some(roots)) {
             tracing::info!("not rescanning agent {agent}'s folders now: {e}");
+        }
+    }
+
+    /// Photos kept on other computers changed: write their XMP sidecars there, now for
+    /// computers that are connected, else when they connect.
+    pub(crate) async fn queue_sidecars(self: &Arc<Self>, ids: Vec<safelight_core::PhotoId>) {
+        match self.write(move |c| c.queue_sidecars(&ids)).await {
+            Ok(0) => {}
+            Ok(_) => self.write_all_waiting_sidecars().await,
+            Err(e) => tracing::warn!("noting XMP sidecars to write: {e}"),
+        }
+    }
+
+    pub(crate) async fn write_all_waiting_sidecars(self: &Arc<Self>) {
+        for agent in self.agents.all_online() {
+            self.write_waiting_sidecars(agent).await;
+        }
+    }
+
+    /// Have computer `agent` write the sidecars waiting for it. Ones it can't write (a
+    /// drive that's unplugged...) stay waiting for the next time.
+    pub(crate) async fn write_waiting_sidecars(self: &Arc<Self>, agent: i64) {
+        let _turn = self.sidecars.lock().await;
+        let mut after = 0;
+        loop {
+            let waiting = match self
+                .read(move |c| c.sidecars_waiting(agent, after, SIDECAR_BATCH))
+                .await
+            {
+                Ok(w) if w.is_empty() => return,
+                Ok(w) => w,
+                Err(e) => return tracing::warn!("reading waiting XMP sidecars: {e}"),
+            };
+            after = waiting.last().map_or(after, |w| w.photo);
+            let files = waiting
+                .iter()
+                .map(|w| (w.path.clone(), w.content.clone()))
+                .collect();
+            let results = match self
+                .call_agent_with(
+                    agent,
+                    AgentCall::WriteSidecars { files },
+                    SIDECAR_TIMEOUT,
+                    None,
+                )
+                .await
+            {
+                Ok(AgentReply::SidecarsWritten(r)) if r.len() == waiting.len() => r,
+                Ok(_) => return tracing::warn!("agent {agent}: unexpected answer"),
+                Err(e) => {
+                    return tracing::warn!("agent {agent}: XMP sidecars not written yet: {e}");
+                }
+            };
+            let mut written = Vec::new();
+            for (w, r) in waiting.iter().zip(results) {
+                match r {
+                    Ok(()) => written.push((w.photo, w.generation)),
+                    Err(e) => tracing::warn!("agent {agent}: XMP sidecar not written yet: {e}"),
+                }
+            }
+            let noted = self
+                .write(move |c| {
+                    for (photo, generation) in written {
+                        c.sidecar_written(photo, generation)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(e) = noted {
+                return tracing::warn!("noting XMP sidecars written: {e}");
+            }
         }
     }
 }

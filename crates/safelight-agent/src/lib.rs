@@ -41,6 +41,10 @@ pub struct Config {
     /// Reach the server through a Tailscale node of the agent's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<Tailnet>,
+    /// Let the server write XMP sidecars beside photos in shared folders. Otherwise
+    /// it can only read here.
+    #[serde(default)]
+    pub write_xmp: bool,
 }
 
 /// `~/Library/Application Support/app.safelight.Safelight/agent.json`,
@@ -53,11 +57,15 @@ pub fn default_config_path() -> anyhow::Result<PathBuf> {
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| {
-            format!(
-                "{} not found: pair this computer first (`safelight agent pair <server>`)",
-                path.display()
-            )
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "{} not found: pair this computer first (`safelight agent pair <server>`)",
+                    path.display()
+                )
+            } else {
+                anyhow::Error::new(e).context(format!("reading {}", path.display()))
+            }
         })?;
         serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
     }
@@ -205,6 +213,7 @@ pub async fn pair(
                     name,
                     shared: Vec::new(),
                     tailnet,
+                    write_xmp: false,
                 });
             }
             PairReply::Refused(why) => bail!("{why}"),
@@ -384,6 +393,24 @@ async fn answer(
             })
             .map_err(|e| e.to_string())
         }
+        AgentCall::WriteSidecars { files } => {
+            if !config.write_xmp {
+                return Err(
+                    "it doesn't let Safelight write XMP sidecars (allow that there with `safelight agent allow-xmp`)"
+                        .into(),
+                );
+            }
+            tokio::task::spawn_blocking(move || {
+                AgentReply::SidecarsWritten(
+                    files
+                        .iter()
+                        .map(|(path, content)| write_sidecar(&places, path, content))
+                        .collect(),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+        }
         // (Handled as it arrives, in the connection loop.)
         AgentCall::Watch { .. } => Ok(AgentReply::Watching),
         AgentCall::Send { job, folder, files } => send_files(&config, &job, &folder, files)
@@ -433,6 +460,32 @@ async fn answer(
             .map_err(|e| e.to_string())
         }
     }
+}
+
+/// Write the sidecar beside the photo at `path`, which must be a photo or video in a
+/// shared folder.
+fn write_sidecar(
+    places: &Places,
+    path: &str,
+    content: &safelight_protocol::agent::Organizing,
+) -> Result<(), String> {
+    let given = Path::new(path);
+    let kind = given
+        .extension()
+        .and_then(|x| x.to_str())
+        .and_then(safelight_catalog::core::MediaKind::from_extension);
+    let (Some(_), Some(dir), Some(name)) = (kind, given.parent(), given.file_name()) else {
+        return Err(format!("{path} isn't a photo"));
+    };
+    // The folder it's written in, links resolved, is what has to be shared.
+    let dir = shared_folder(places, &dir.display().to_string())?;
+    let file = dir.join(name);
+    if !file.is_file() {
+        return Err(format!("{path} isn't there"));
+    }
+    safelight_catalog::xmp::write_beside(&file, content)
+        .map(|_| ())
+        .map_err(|e| format!("{path}: {e}"))
 }
 
 /// `folder` (canonical), if the server may read it.
@@ -600,6 +653,7 @@ mod tests {
             name: "PC".into(),
             shared: vec![],
             tailnet: None,
+            write_xmp: false,
         };
         assert!(config.share(tmp.path()).unwrap());
         assert!(!config.share(tmp.path()).unwrap());
@@ -616,5 +670,39 @@ mod tests {
         let mut back = back;
         assert!(back.unshare(tmp.path()));
         assert!(back.shared.is_empty());
+    }
+
+    #[test]
+    fn sidecars_are_only_written_beside_shared_photos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shared, private) = (tmp.path().join("shared"), tmp.path().join("private"));
+        for d in [&shared, &private] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("a.jpg"), b"x").unwrap();
+            std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        }
+        let places = Places {
+            shared: vec![shared.clone()],
+            restricted: true,
+            ..Default::default()
+        };
+        let content = safelight_protocol::agent::Organizing {
+            rating: 4,
+            ..Default::default()
+        };
+        let write = |p: PathBuf| write_sidecar(&places, &p.display().to_string(), &content);
+        write(shared.join("a.jpg")).unwrap();
+        let xml = std::fs::read_to_string(shared.join("a.xmp")).unwrap();
+        assert!(xml.contains("xmp:Rating=\"4\""), "{xml}");
+        assert!(write(shared.join("notes.txt")).is_err());
+        assert!(write(shared.join("gone.jpg")).is_err());
+        assert!(write(private.join("a.jpg")).is_err());
+        assert!(write(shared.join("../private/a.jpg")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&private, shared.join("link")).unwrap();
+            assert!(write(shared.join("link/a.jpg")).is_err());
+        }
+        assert!(!private.join("a.xmp").exists());
     }
 }

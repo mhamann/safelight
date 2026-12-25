@@ -283,6 +283,10 @@ enum ServiceCmd {
         /// Listen address (see `serve`).
         #[arg(long, default_value = "127.0.0.1:7420")]
         addr: std::net::SocketAddr,
+        /// Write ratings, labels, keywords, titles and captions into XMP sidecars (see
+        /// `serve --write-xmp`).
+        #[arg(long, conflicts_with = "agent")]
+        write_xmp: bool,
         /// The agent (`safelight agent run`) rather than the server.
         #[arg(long)]
         agent: bool,
@@ -340,6 +344,14 @@ enum AgentCmd {
     Share { folder: PathBuf },
     /// Stop sharing a folder.
     Unshare { folder: PathBuf },
+    /// Let the server write XMP sidecars (ratings, labels, keywords, titles, captions)
+    /// beside photos in this computer's shared folders and drives. Until then it can
+    /// only read here. (The server writes them when run with `--write-xmp`.)
+    AllowXmp {
+        /// Stop allowing it.
+        #[arg(long)]
+        off: bool,
+    },
     /// Pairing, shared folders and the background service.
     Status,
     /// Forget the pairing here (remove the computer in Safelight's Devices too).
@@ -767,6 +779,7 @@ fn agent(args: AgentArgs) -> Result<()> {
             // Re-pairing keeps what was shared.
             if let Some(previous) = previous {
                 config.shared = previous.shared;
+                config.write_xmp = previous.write_xmp;
             }
             config.save(&path)?;
             println!(
@@ -778,6 +791,19 @@ fn agent(args: AgentArgs) -> Result<()> {
         AgentCmd::Run { .. } => {
             safelight_agent::Config::load(&path)?;
             runtime()?.block_on(safelight_agent::run(&path))?;
+        }
+        AgentCmd::AllowXmp { off } => {
+            let mut config = safelight_agent::Config::load(&path)?;
+            config.write_xmp = !off;
+            config.save(&path)?;
+            println!(
+                "{}",
+                if off {
+                    "Safelight can only read on this computer."
+                } else {
+                    "Safelight may write XMP sidecars beside photos in shared folders and on removable drives."
+                }
+            );
         }
         AgentCmd::Share { folder } => {
             let mut config = safelight_agent::Config::load(&path)?;
@@ -811,6 +837,14 @@ fn agent(args: AgentArgs) -> Result<()> {
                 );
             }
             println!("Settings: {}", path.display());
+            println!(
+                "XMP sidecars: {}",
+                if config.write_xmp {
+                    "the server may write them"
+                } else {
+                    "not written here (`safelight agent allow-xmp`)"
+                }
+            );
             if config.shared.is_empty() {
                 println!("Shared folders: none (memory cards and external drives only)");
             } else {
@@ -888,6 +922,7 @@ fn run(cli: Cli) -> Result<()> {
         let message = match action {
             ServiceCmd::Install {
                 addr,
+                write_xmp,
                 agent,
                 agent_config,
             } => {
@@ -903,6 +938,7 @@ fn run(cli: Cli) -> Result<()> {
                     service::Role::Server {
                         catalog: std::path::absolute(&catalog_path)?,
                         addr: *addr,
+                        write_xmp: *write_xmp,
                     }
                 };
                 service::install(&service::Spec {
@@ -1486,8 +1522,13 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 resolve_all(&cat, &targets)?
             };
-            let (mut written, mut failed) = (0, 0);
+            let (mut written, mut failed, mut elsewhere) = (0, 0, 0);
             for id in ids {
+                // Kept on a paired computer: the server has it written there.
+                if !cat.has_local_file(id)? && cat.queue_sidecars(&[id])? > 0 {
+                    elsewhere += 1;
+                    continue;
+                }
                 match cat.write_sidecar(id) {
                     Ok(_) => written += 1,
                     Err(e) => {
@@ -1497,6 +1538,11 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             println!("wrote {written} sidecars ({failed} failed)");
+            if elsewhere > 0 {
+                println!(
+                    "{elsewhere} more are for photos kept on paired computers: the server has them written there once those are connected"
+                );
+            }
         }
         Command::Excluded => {
             for p in cat.excluded_folders()? {

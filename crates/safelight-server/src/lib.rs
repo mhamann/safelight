@@ -105,6 +105,8 @@ pub struct AppState {
     agents: agents::Agents,
     /// The last survey of a folder on a paired computer (Preview, then Import).
     survey_cache: remote_import::SurveyCache,
+    /// One computer's waiting XMP sidecars are written at a time.
+    sidecars: tokio::sync::Mutex<()>,
     /// Disk budget for originals fetched from paired computers.
     originals_cap: std::sync::atomic::AtomicU64,
 }
@@ -149,6 +151,7 @@ impl AppState {
             cancel: AtomicBool::new(false),
             agents: Default::default(),
             survey_cache: Default::default(),
+            sidecars: Default::default(),
             originals_cap: std::sync::atomic::AtomicU64::new(originals::DEFAULT_CAP_BYTES),
         });
         // Photos kept on paired computers: their originals come through this server.
@@ -163,6 +166,11 @@ impl AppState {
             );
         }
         Ok(state)
+    }
+
+    /// See [`ServerConfig::write_xmp`].
+    pub fn set_write_xmp(&self, on: bool) {
+        self.write_xmp.store(on, Ordering::Relaxed);
     }
 
     /// Cap the editing-proxy cache (default 4 GB, about 500 photos).
@@ -378,14 +386,24 @@ impl AppState {
         if self.write_xmp.load(Ordering::Relaxed) {
             let ids: Vec<PhotoId> = items.iter().map(|i| i.id).collect();
             let state = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let cat = state.readers[0]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for id in ids {
-                    if let Err(e) = cat.write_sidecar(id) {
-                        tracing::warn!("photo {id}: writing its XMP sidecar: {e}");
-                    }
+            tokio::spawn(async move {
+                let kept_elsewhere = state
+                    .read(move |cat| {
+                        let mut kept_elsewhere = Vec::new();
+                        for id in ids {
+                            if !cat.has_local_file(id)? {
+                                kept_elsewhere.push(id);
+                            } else if let Err(e) = cat.write_sidecar(id) {
+                                tracing::warn!("photo {id}: writing its XMP sidecar: {e}");
+                            }
+                        }
+                        Ok(kept_elsewhere)
+                    })
+                    .await;
+                match kept_elsewhere {
+                    Ok(ids) if !ids.is_empty() => state.queue_sidecars(ids).await,
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("writing XMP sidecars: {e}"),
                 }
             });
         }
@@ -1211,7 +1229,7 @@ pub async fn serve_on(
         tracing::warn!("web app not found; serving the API only");
     }
     state.auth.set_local_token(config.local_token.as_deref());
-    state.write_xmp.store(config.write_xmp, Ordering::Relaxed);
+    state.set_write_xmp(config.write_xmp);
     let app = router(state, config.web_dir.as_deref());
     tracing::info!("Safelight listening on http://{}", listener.local_addr()?);
     axum::serve(

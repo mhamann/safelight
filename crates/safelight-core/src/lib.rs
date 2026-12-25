@@ -469,6 +469,17 @@ pub struct PhotoFilter {
     pub offset: Option<u32>,
 }
 
+/// What Safelight writes into a photo's XMP sidecar.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Organizing {
+    pub rating: u8,
+    pub label: Option<ColorLabel>,
+    /// Keyword paths (`People/Ana`).
+    pub keywords: Vec<String>,
+    pub title: Option<String>,
+    pub caption: Option<String>,
+}
+
 /// A photo or video found in a library folder (below its root).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListedFile {

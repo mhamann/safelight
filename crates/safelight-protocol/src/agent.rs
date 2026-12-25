@@ -15,10 +15,10 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use safelight_core::{DirListing, FileReading, ListedFile, SourceFile};
+pub use safelight_core::{DirListing, FileReading, ListedFile, Organizing, SourceFile};
 
 /// Bump on any incompatible change below.
-pub const AGENT_PROTOCOL: u32 = 5;
+pub const AGENT_PROTOCOL: u32 = 6;
 
 /// First frame on `/agent/pair`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +119,10 @@ pub enum AgentCall {
     /// Watch these folders kept in the library (replacing any watched before) and say
     /// `Changed` when files change in one. Answered with `Watching`.
     Watch { roots: Vec<KeptRoot> },
+    /// Write these photos' ratings, labels, keywords, titles and captions into the XMP
+    /// sidecars beside them (refused unless the computer's owner allowed it). Answered
+    /// with `SidecarsWritten`, in the same order.
+    WriteSidecars { files: Vec<(String, Organizing)> },
     /// Every photo and video in a folder kept in the library where it is. Answered
     /// with `Listed`.
     ListRoot(KeptRoot),
@@ -155,6 +159,7 @@ pub enum AgentReply {
     },
     Readings(Vec<Result<(FileReading, Vec<String>), String>>),
     Watching,
+    SidecarsWritten(Vec<Result<(), String>>),
 }
 
 /// Agent → server on `/agent/upload`: `Begin`, then per file `File` and (after the
