@@ -237,7 +237,20 @@ mod windows {
         format!("conhost.exe --headless {}", args.join(" "))
     }
 
+    #[cfg(not(windows))]
+    pub fn install(_: &Spec) -> Result<String> {
+        bail!("not Windows")
+    }
+
+    #[cfg(windows)]
     pub fn install(spec: &Spec) -> Result<String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if crate::win_service::state()?.is_some() {
+            bail!(
+                "the agent is installed as a Windows service; update it with `safelight service install --agent --at-boot`, or remove it first with `safelight service uninstall --agent`"
+            );
+        }
         let log = log_path()?;
         std::fs::create_dir_all(log.parent().expect("has a parent"))?;
         let line = command_line(spec, &log);
@@ -246,8 +259,15 @@ mod windows {
         ]))?;
         // Stop a running one, then start the new one now rather than at next logon.
         stop();
-        Command::new("cmd")
-            .args(["/C", &format!("start \"\" /B {line}")])
+        let args = spec.args();
+        Command::new(&args[0])
+            .args(&args[1..])
+            .arg("--log-file")
+            .arg(&log)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .context("starting the agent")?;
         Ok(format!(
@@ -256,27 +276,43 @@ mod windows {
         ))
     }
 
-    /// End running agents (`safelight.exe agent ... run`), leaving other safelight
-    /// processes alone.
+    /// End running agents (`safelight.exe agent ... run`), leaving the Windows service
+    /// and other safelight processes alone.
     fn stop() {
         let _ = Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
                 "Get-CimInstance Win32_Process -Filter \"Name='safelight.exe'\" | \
-                 Where-Object { $_.CommandLine -match ' agent ' -and $_.CommandLine -match ' run' } | \
+                 Where-Object { $_.CommandLine -match ' agent ' -and $_.CommandLine -match ' run' -and $_.CommandLine -notmatch ' --service' } | \
                  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
             ])
             .output();
     }
 
-    pub fn uninstall() -> Result<String> {
+    /// Remove the logon entry and end the agent it started.
+    pub fn remove() {
         let _ = run(Command::new("reg").args(["delete", RUN_KEY, "/v", VALUE, "/f"]));
         stop();
-        Ok("removed the Safelight agent service".into())
+    }
+
+    pub fn uninstall() -> Result<String> {
+        #[cfg(windows)]
+        if let Some(message) = crate::win_service::uninstall()? {
+            return Ok(message);
+        }
+        remove();
+        Ok("removed the Safelight agent's logon entry".into())
     }
 
     pub fn status() -> Result<String> {
+        #[cfg(windows)]
+        if let Some(state) = crate::win_service::state()? {
+            return Ok(format!(
+                "installed as a Windows service; {}",
+                format!("{state:?}").to_lowercase()
+            ));
+        }
         match run(Command::new("reg").args(["query", RUN_KEY, "/v", VALUE])) {
             Ok(_) => Ok(format!(
                 "installed: starts when you log in (log: {})",
@@ -285,6 +321,22 @@ mod windows {
             Err(_) => Ok("not installed (`safelight service install --agent`)".into()),
         }
     }
+}
+
+/// Remove the agent's logon entry (its Windows service replaces it).
+#[cfg(windows)]
+pub fn remove_logon_entry() {
+    windows::remove();
+}
+
+/// Install the agent as a Windows service, which starts with the computer.
+pub fn install_at_boot(spec: &Spec) -> Result<String> {
+    #[cfg(windows)]
+    if let Role::Agent { config } = &spec.role {
+        return crate::win_service::install(&spec.exe, config);
+    }
+    let _ = spec;
+    bail!("--at-boot is for the agent on Windows (elsewhere it starts when you log in)")
 }
 
 pub fn install(spec: &Spec) -> Result<String> {

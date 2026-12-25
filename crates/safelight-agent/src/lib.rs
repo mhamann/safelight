@@ -47,9 +47,27 @@ pub struct Config {
     pub write_xmp: bool,
 }
 
+/// Where the agent keeps its settings when it's a Windows service (only administrators
+/// can open it). `None` elsewhere.
+pub fn service_config_dir() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    Some(PathBuf::from(std::env::var_os("ProgramData")?).join("Safelight"))
+}
+
+/// The agent's settings on this computer: the Windows service's if that's installed,
+/// else this user's.
+pub fn default_config_path() -> anyhow::Result<PathBuf> {
+    match service_config_dir().filter(|d| d.is_dir()) {
+        Some(dir) => Ok(dir.join("agent.json")),
+        None => user_config_path(),
+    }
+}
+
 /// `~/Library/Application Support/app.safelight.Safelight/agent.json`,
 /// `%APPDATA%\safelight\Safelight\config\agent.json`, `~/.config/safelight/agent.json`.
-pub fn default_config_path() -> anyhow::Result<PathBuf> {
+pub fn user_config_path() -> anyhow::Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("app", "safelight", "Safelight")
         .context("no home folder to keep the agent's settings in")?;
     Ok(dirs.config_dir().join("agent.json"))
@@ -64,7 +82,12 @@ impl Config {
                     path.display()
                 )
             } else {
-                anyhow::Error::new(e).context(format!("reading {}", path.display()))
+                let hint = if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+                    " (the agent runs as a Windows service: use an administrator terminal)"
+                } else {
+                    ""
+                };
+                anyhow::Error::new(e).context(format!("reading {}{hint}", path.display()))
             }
         })?;
         serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))

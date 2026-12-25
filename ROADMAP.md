@@ -1681,10 +1681,35 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       then at once, and a rating made while the computer is away arrives when it's back.
 - Agent protocol 6.
 
+### Slice AX: the agent as a Windows service ✅
+
+- [x] `safelight service install --agent --at-boot` (administrator terminal): a real
+      service, `SafelightAgent`, that starts with Windows whether or not anyone logs
+      in, is restarted after a crash (5 s, 30 s, 60 s), and stops with an error, not
+      a restart loop, when the server has removed the computer. Without `--at-boot`
+      it's still the logon entry, which needs no administrator.
+- [x] It runs as LocalSystem, so nothing an ordinary program can change decides what it
+      runs or shares: the program is copied to `%ProgramFiles%\Safelight`, settings
+      and tailnet keys move to `%ProgramData%\Safelight` (administrators and SYSTEM
+      only), and `safelight agent share` etc. use those from an administrator
+      terminal. Uninstalling gives them back to the user, still paired. A first
+      install that fails leaves the previous setup as it was.
+- [x] Fixed in the logon entry: the program's path was recorded in `\\?\` form, and
+      starting it at once went through `cmd` with quoting it doesn't understand.
+- [x] Fixed: whether a cataloged file is gone was checked on the server's disk, so
+      identical copies on another computer swapped places every scan, and importing a
+      kept photo took over its entry.
+- [x] **Run under Wine 11** (the actual `safelight.exe` against a server on the Mac):
+      pairing, browsing (unshared folders refused), keeping a folder, watching,
+      exclusions, sidecars, import, originals on demand; the logon entry; the service's
+      install, start, stop, update, refusal and uninstall. Wine doesn't enforce file
+      permissions, restart crashed services or report changes in subfolders on macOS,
+      so those three are unverified until it runs on a real Windows PC.
+
 ### Later in this stage
 
-- A Windows service rather
-  than a logon entry; trying it on a real Windows PC and with a real Tailscale key.
+- Trying it on a real Windows PC, with a real Tailscale key, and uploading from a real
+  iPhone.
 
 ## Findings log
 

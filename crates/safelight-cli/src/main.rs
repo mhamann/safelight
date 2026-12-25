@@ -8,6 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 mod mcp;
 mod service;
+#[cfg(windows)]
+mod win_service;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -290,6 +292,11 @@ enum ServiceCmd {
         /// The agent (`safelight agent run`) rather than the server.
         #[arg(long)]
         agent: bool,
+        /// Windows, agent only: a real Windows service, running from startup whether or
+        /// not anyone logs in (needs an administrator terminal). Without this, the
+        /// agent starts when you log in.
+        #[arg(long, requires = "agent")]
+        at_boot: bool,
         /// Agent settings (see `safelight agent --config`).
         #[arg(long, env = "SAFELIGHT_AGENT_CONFIG")]
         agent_config: Option<PathBuf>,
@@ -338,6 +345,9 @@ enum AgentCmd {
         /// Log here instead of to the terminal.
         #[arg(long)]
         log_file: Option<PathBuf>,
+        /// Started by Windows as a service.
+        #[arg(long, hide = true)]
+        service: bool,
     },
     /// Let the server list and import from a folder (removable drives and memory
     /// cards always may be).
@@ -502,9 +512,11 @@ fn main() -> ExitCode {
     };
     let log_file = match &cli.command {
         Command::Agent(AgentArgs {
-            action: AgentCmd::Run {
-                log_file: Some(path),
-            },
+            action:
+                AgentCmd::Run {
+                    log_file: Some(path),
+                    ..
+                },
             ..
         }) => Some(path.clone()),
         _ => None,
@@ -788,6 +800,8 @@ fn agent(args: AgentArgs) -> Result<()> {
                 path.display()
             );
         }
+        #[cfg(windows)]
+        AgentCmd::Run { service: true, .. } => win_service::run(path)?,
         AgentCmd::Run { .. } => {
             safelight_agent::Config::load(&path)?;
             runtime()?.block_on(safelight_agent::run(&path))?;
@@ -924,6 +938,7 @@ fn run(cli: Cli) -> Result<()> {
                 addr,
                 write_xmp,
                 agent,
+                at_boot,
                 agent_config,
             } => {
                 let role = if *agent {
@@ -941,10 +956,15 @@ fn run(cli: Cli) -> Result<()> {
                         write_xmp: *write_xmp,
                     }
                 };
-                service::install(&service::Spec {
-                    exe: std::env::current_exe()?.canonicalize()?,
+                let spec = service::Spec {
+                    exe: safelight_catalog::browse::canonical(&std::env::current_exe()?)?,
                     role,
-                })?
+                };
+                if *at_boot {
+                    service::install_at_boot(&spec)?
+                } else {
+                    service::install(&spec)?
+                }
             }
             ServiceCmd::Uninstall { agent } => service::uninstall(which(*agent))?,
             ServiceCmd::Status { agent } => service::status(which(*agent))?,

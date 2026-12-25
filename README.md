@@ -96,9 +96,18 @@ safelight agent pair https://studio.tail1234.ts.net:8443   # shows a code
 Enter the code in Safelight under Devices → Add a computer. Then
 `safelight agent share ~/Pictures/Trip` for folders (cards and external drives are always
 offered, nothing else is), and keep it connected with `safelight agent run`, or in the
-background with `safelight service install --agent` (a logon entry on Windows). In the
+background with `safelight service install --agent` (on Windows that starts it when you
+log in; add `--at-boot`, in an administrator terminal, for a Windows service that runs
+from startup). In the
 Import dialog, "From" now lists that computer: browse it, Preview, Import. Only photos
 the library doesn't have are copied over, resumably and checked by hash.
+
+"Add without copying" instead keeps a folder's photos on that computer: previews and
+metadata come over, originals are fetched when needed, and "⊘" in the sidebar leaves a
+subfolder out. Safelight only reads there unless you run `safelight agent allow-xmp`; then,
+if the server runs with `--write-xmp` (`safelight service install --write-xmp`), ratings,
+labels, keywords, titles and captions are also written into XMP sidecars beside those
+photos.
 
 **Without putting that computer on your tailnet:** give it an auth key instead, and the
 agent joins with a Tailscale node of its own (no Tailscale app needed; this uses the
