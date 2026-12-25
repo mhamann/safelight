@@ -1569,10 +1569,24 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
   converts them to JPEG.
 - Protocol 39.
 
-### Slice AR: joining with a Tailscale auth key
+### Slice AR: joining with a Tailscale auth key ✅
 
-- [ ] So a computer needn't be on the whole tailnet: a tagged auth key and ACLs that let
-      it reach only the Safelight server (and/or an embedded tailnet node in the agent).
+- [x] `safelight agent pair <server> --tailscale-key tskey-auth-…` (or `TS_AUTHKEY`):
+      the agent joins the tailnet with a node of its own, embedded with Tailscale's
+      experimental pure-Rust `tailscale` crate (0.8, feature `tailnet`, on by default).
+      No Tailscale app on that computer, and only the agent's traffic uses the node.
+      The node's keys live beside `agent.json` (`tailnet-keys.json`), so the auth key
+      is needed once; re-pairing without a key keeps the node.
+- [x] The server is found by its tailnet name (`peer_by_name` on the `…ts.net` host;
+      embedded nodes have no MagicDNS), the TCP connection is made over the tailnet and
+      TLS (Tailscale Serve's certificate) and the WebSocket ride on top. All agent
+      connections now go through one path (`connect::open`), direct or tailnet.
+- [x] Limiting it to the Safelight server is the tailnet policy's job: a tagged key
+      and a grant from the tag to the server's port (README).
+- [x] Builds for macOS and Windows (a full `safelight.exe` links with mingw).
+      Checked: direct HTTPS to the live server through Tailscale Serve (pairing code
+      issued). **Not yet checked:** joining with a real auth key (needs one from your
+      tailnet), and anything on a real Windows PC.
 
 ### Later in this stage
 

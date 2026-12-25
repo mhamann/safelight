@@ -16,9 +16,16 @@ safelight-catalog = { version = "0.1.0", path = "../safelight-catalog" }
 safelight-protocol = { version = "0.1.0", path = "../safelight-protocol" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+# Experimental (pre-1.0) Rust Tailscale: an embedded tailnet node (see `connect`).
+tailscale = { version = "0.8.1", default-features = false, optional = true }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1.45"
+
+[features]
+default = ["tailnet"]
+# Join a tailnet with an auth key, without the Tailscale app installed.
+tailnet = ["dep:tailscale"]
 
 [dev-dependencies]
 tempfile = "3.27.0"

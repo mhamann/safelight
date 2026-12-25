@@ -320,6 +320,14 @@ enum AgentCmd {
         /// What Safelight calls this computer (default: its name).
         #[arg(long)]
         name: Option<String>,
+        /// Join the tailnet with this auth key, as a node of the agent's own: this
+        /// computer needn't run Tailscale (or be on the rest of your tailnet). Make a
+        /// tagged key and an ACL that lets that tag reach only the Safelight server.
+        #[arg(long, env = "TS_AUTHKEY", hide_env_values = true)]
+        tailscale_key: Option<String>,
+        /// The node's name on the tailnet (default: `safelight-<computer name>`).
+        #[arg(long, requires = "tailscale_key")]
+        tailscale_hostname: Option<String>,
     },
     /// Stay connected, reconnecting as needed (what the service runs).
     Run {
@@ -712,12 +720,43 @@ fn agent(args: AgentArgs) -> Result<()> {
     };
     let runtime = || tokio::runtime::Runtime::new().context("starting the async runtime");
     match args.action {
-        AgentCmd::Pair { server, name } => {
+        AgentCmd::Pair {
+            server,
+            name,
+            tailscale_key,
+            tailscale_hostname,
+        } => {
             let name = name.unwrap_or_else(safelight_agent::default_name);
             let previous = safelight_agent::Config::load(&path).ok();
+            // A new key joins anew; without one, re-pairing keeps an earlier node.
+            let tailnet = match tailscale_key {
+                Some(key) => {
+                    let hostname = tailscale_hostname.unwrap_or_else(|| {
+                        let slug: String = name
+                            .to_lowercase()
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                            .collect();
+                        format!("safelight-{}", slug.trim_matches('-'))
+                    });
+                    let key_file = path
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .join("tailnet-keys.json");
+                    // Fresh identity for a fresh key.
+                    let _ = std::fs::remove_file(&key_file);
+                    println!("Joining the tailnet as {hostname}…");
+                    Some((safelight_agent::Tailnet { key_file, hostname }, Some(key)))
+                }
+                None => previous
+                    .as_ref()
+                    .and_then(|p| p.tailnet.clone())
+                    .map(|t| (t, None)),
+            };
             let mut config = runtime()?.block_on(safelight_agent::pair(
                 &server,
                 &name,
+                tailnet,
                 |code, expires_s| {
                     println!(
                         "In Safelight, open Devices → Add a computer and enter:\n\n    {code}\n\n(Good for {} minutes.) Waiting…",
@@ -764,6 +803,13 @@ fn agent(args: AgentArgs) -> Result<()> {
         AgentCmd::Status => {
             let config = safelight_agent::Config::load(&path)?;
             println!("Paired with {} as {:?}", config.server, config.name);
+            if let Some(t) = &config.tailnet {
+                println!(
+                    "Reaches it through its own tailnet node, {} (keys: {})",
+                    t.hostname,
+                    t.key_file.display()
+                );
+            }
             println!("Settings: {}", path.display());
             if config.shared.is_empty() {
                 println!("Shared folders: none (memory cards and external drives only)");

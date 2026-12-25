@@ -5,7 +5,8 @@
 //! The agent dials out (it works behind NAT and firewalls) and keeps one WebSocket open,
 //! reconnecting with backoff. The server can only list removable volumes and folders
 //! shared here (`safelight agent share`), never the rest of the disk. See
-//! `safelight_protocol::agent` for the messages.
+//! `safelight_protocol::agent` for the messages, and [`connect`] for how the server is
+//! reached (directly, or through a Tailscale node of the agent's own).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,7 +21,9 @@ use safelight_protocol::agent::{
 use safelight_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+pub mod connect;
+pub use connect::Tailnet;
 
 /// What pairing leaves behind: where the server is and how to prove who we are.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +37,9 @@ pub struct Config {
     /// Folders the server may list (removable volumes always may be).
     #[serde(default)]
     pub shared: Vec<PathBuf>,
+    /// Reach the server through a Tailscale node of the agent's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<Tailnet>,
 }
 
 /// `~/Library/Application Support/app.safelight.Safelight/agent.json`,
@@ -151,15 +157,25 @@ fn tls_ready() {
 }
 
 /// Pair with `server`: `show_code` gets the code to enter in Safelight (and how many
-/// seconds it's good for); returns once someone has.
+/// seconds it's good for); returns once someone has. With `tailnet`, the agent first
+/// joins the tailnet itself (with the auth key, if given) and reaches the server that
+/// way from then on.
 pub async fn pair(
     server: &str,
     name: &str,
+    tailnet: Option<(Tailnet, Option<String>)>,
     mut show_code: impl FnMut(&str, u32),
 ) -> anyhow::Result<Config> {
     tls_ready();
     let url = socket_url(server, "pair")?;
-    let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str())
+    let tailnet = match tailnet {
+        Some((t, key)) => {
+            connect::join(&t, key).await?;
+            Some(t)
+        }
+        None => None,
+    };
+    let mut ws = connect::open(&url, None, tailnet.as_ref())
         .await
         .with_context(|| format!("connecting to {url}"))?;
     let hello = PairRequest {
@@ -187,6 +203,7 @@ pub async fn pair(
                     agent_id,
                     name,
                     shared: Vec::new(),
+                    tailnet,
                 });
             }
             PairReply::Refused(why) => bail!("{why}"),
@@ -217,12 +234,8 @@ async fn serve_inner(config_path: &Path, on_welcome: impl FnOnce(&str)) -> anyho
     tls_ready();
     let config = Config::load(config_path)?;
     let url = socket_url(&config.server, "ws")?;
-    let mut request = url.as_str().into_client_request()?;
-    request
-        .headers_mut()
-        .insert("Authorization", format!("Bearer {}", config.token).parse()?);
-    let (ws, _) = match tokio_tungstenite::connect_async(request).await {
-        Ok(ok) => ok,
+    let ws = match connect::open(&url, Some(&config.token), config.tailnet.as_ref()).await {
+        Ok(ws) => ws,
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 401 => {
             return Ok(Ended::Refused(
                 "the server doesn't know this computer (was it removed?); pair it again".into(),
@@ -367,11 +380,7 @@ async fn send_files(
         bail!("{} isn't shared", folder.display());
     }
     let url = socket_url(&config.server, "upload")?;
-    let mut request = url.as_str().into_client_request()?;
-    request
-        .headers_mut()
-        .insert("Authorization", format!("Bearer {}", config.token).parse()?);
-    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+    let mut ws = connect::open(&url, Some(&config.token), config.tailnet.as_ref())
         .await
         .with_context(|| format!("connecting to {url}"))?;
     let send = |up: &UploadUp| Message::Binary(encode(up).into());
@@ -512,6 +521,7 @@ mod tests {
             agent_id: 3,
             name: "PC".into(),
             shared: vec![],
+            tailnet: None,
         };
         assert!(config.share(tmp.path()).unwrap());
         assert!(!config.share(tmp.path()).unwrap());

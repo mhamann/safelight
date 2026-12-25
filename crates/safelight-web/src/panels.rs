@@ -791,7 +791,9 @@ fn Computers(app: App) -> impl IntoView {
                 <p class="muted pair-note">
                     "On the other computer (Mac, Windows or Linux), run "
                     <code>{format!("safelight agent pair {origin}")}</code>
-                    " and enter the code it shows."
+                    " and enter the code it shows. Not on your tailnet? Add "
+                    <code>"--tailscale-key tskey-auth-…"</code>
+                    " and it joins with a node of its own."
                 </p>
             </Show>
         </section>

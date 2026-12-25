@@ -34,7 +34,7 @@ async fn pair_browse_and_unpair_a_computer() {
     let pairing = tokio::spawn({
         let server = server.clone();
         async move {
-            safelight_agent::pair(&server, "Studio PC", move |code, expires| {
+            safelight_agent::pair(&server, "Studio PC", None, move |code, expires| {
                 assert!(expires >= 60);
                 let _ = code_tx.send(code.to_owned());
             })
@@ -158,7 +158,7 @@ async fn paired_agent(
     let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = format!("http://{addr}");
     let pairing = tokio::spawn(async move {
-        safelight_agent::pair(&server, "Laptop", move |code, _| {
+        safelight_agent::pair(&server, "Laptop", None, move |code, _| {
             let _ = code_tx.send(code.to_owned());
         })
         .await

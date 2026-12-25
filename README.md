@@ -84,6 +84,47 @@ switch photos, ⌘-click to add photos to the selection (for Sync), wheel to scr
 to hide it. Develop preloads the photos on either side, so stepping through a shoot
 with ←/→ stays quick.
 
+## Other computers and phones
+
+A computer elsewhere (Mac, Windows or Linux) can lend its memory cards, drives and
+folders to the library. On it, run:
+
+```sh
+safelight agent pair https://studio.tail1234.ts.net:8443   # shows a code
+```
+
+Enter the code in Safelight under Devices → Add a computer. Then
+`safelight agent share ~/Pictures/Trip` for folders (cards and external drives are always
+offered, nothing else is), and keep it connected with `safelight agent run`, or in the
+background with `safelight service install --agent` (a logon entry on Windows). In the
+Import dialog, "From" now lists that computer: browse it, Preview, Import. Only photos
+the library doesn't have are copied over, resumably and checked by hash.
+
+**Without putting that computer on your tailnet:** give it an auth key instead, and the
+agent joins with a Tailscale node of its own (no Tailscale app needed; this uses the
+experimental `tailscale` Rust crate):
+
+```sh
+safelight agent pair https://studio.tail1234.ts.net:8443 --tailscale-key tskey-auth-…
+```
+
+Make the key in the Tailscale admin console (Settings → Keys) with a tag, say
+`tag:safelight-agent`, and limit the tag in your policy file to the Safelight server's
+port, e.g.:
+
+```json
+"tagOwners": { "tag:safelight-agent": ["autogroup:admin"] },
+"grants": [
+  { "src": ["tag:safelight-agent"], "dst": ["studio"], "ip": ["tcp:8443"] }
+]
+```
+
+(If your policy still has the default allow-everything rule, the tag can reach
+everything; replace that rule with your own grants first.)
+
+On a phone, Import → From → "This device (upload)" picks photos from the camera roll;
+again only what the library lacks is uploaded.
+
 ## Layout
 
 | Crate | Purpose |
@@ -97,6 +138,7 @@ with ←/→ stays quick.
 | `safelight-protocol` | Wire types shared by server and browser (postcard over WebSocket) |
 | `safelight-server` | axum server: WebSocket API, preview HTTP, live sync, background scans |
 | `safelight-web` | Leptos/WASM web app (built with trunk) |
+| `safelight-agent` | `safelight agent`: connects another computer to the server (pairing, browsing, uploads; optionally its own tailnet node) |
 | `safelight-cli` | The `safelight` command, including `safelight serve` |
 
 ## Development
