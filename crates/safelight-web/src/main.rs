@@ -7,17 +7,23 @@ mod crop_view;
 mod cull;
 mod detect;
 mod develop_panels;
+mod develop_touch;
 mod develop_view;
 mod filmstrip;
+mod form;
+mod gestures;
 mod gpu;
 mod grid;
 mod histogram_view;
+mod icons;
 mod import_dialog;
 mod loupe;
 mod masks_view;
 mod panels;
+mod shell;
 mod spots_view;
 mod state;
+mod touch_loupe;
 mod touch_slider;
 mod upload;
 mod util;
@@ -25,7 +31,7 @@ mod zoom_view;
 
 use leptos::html::Input;
 use leptos::prelude::*;
-use safelight_core::{ColorLabel, Flag, SortOrder};
+use safelight_core::{ColorLabel, Flag};
 use web_sys::KeyboardEvent;
 
 use crate::api::Status;
@@ -188,35 +194,47 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
         handle_key(app, &ev, search_box);
     });
     on_cleanup(move || keys.remove());
+    let devices_open = RwSignal::new(false);
     // A phone's drawer closes once something in it is picked (a folder, a view).
     Effect::new(move |_| {
         app.source.track();
         app.view.track();
+        app.import_open.track();
+        devices_open.track();
         app.drawer.set(None);
     });
 
-    let devices_open = RwSignal::new(false);
-    // Search applies after a short pause in typing.
-    let search_text = RwSignal::new(String::new());
-    let search_ticket = RwSignal::new(0u32);
-    let on_search = move |ev| {
-        let text = event_target_value(&ev);
-        search_text.set(text.clone());
-        let ticket = search_ticket.get_untracked().wrapping_add(1);
-        search_ticket.set(ticket);
-        util::set_timeout(120, move || {
-            if search_ticket.get_untracked() == ticket {
-                app.search.set(text);
-            }
-        });
-    };
-
+    let touch = Memo::new(move |_| app.form.get().touch);
+    let sign_out_label = format!("Sign out {username}");
+    // Another view: the called-up filmstrip goes, a hidden bar comes back.
+    Effect::new(move |_| {
+        app.view.track();
+        app.strip_open.set(false);
+        app.chrome.set(true);
+    });
     view! {
         <div class="app" class:loupe-mode=move || app.view.get() == View::Loupe
             class:develop-mode=move || app.view.get() == View::Develop
             class:drawer-sidebar=move || app.drawer.get() == Some(state::Drawer::Sidebar)
-            class:drawer-inspector=move || app.drawer.get() == Some(state::Drawer::Inspector)>
-            <Sidebar app=app />
+            class:drawer-inspector=move || app.drawer.get() == Some(state::Drawer::Inspector)
+            class:touch=move || app.form.get().touch
+            class:phone=move || app.form.get().phone
+            class:tablet=move || app.form.get().touch && !app.form.get().phone
+            class:side=move || app.form.get().side
+            class:drawers=move || app.form.get().drawers
+            class:grid-mode=move || app.view.get() == View::Grid
+            class:strip-open=move || app.strip_open.get()
+            class:selecting=move || app.selecting.get()>
+            <Sidebar app=app>
+                // (The status bar has these where there's room for one.)
+                <div class="drawer-account">
+                    <button on:click=move |_| devices_open.set(true)>"Devices"</button>
+                    <Show when=move || app.form.get().touch && !app.form.get().phone>
+                        <button on:click=move |_| { app.drawer.set(None); form::force_desktop(true) }>"Desktop layout"</button>
+                    </Show>
+                    <button on:click=sign_out>{sign_out_label.clone()}</button>
+                </div>
+            </Sidebar>
             // Phones: a tap outside an open drawer closes it.
             <div class="drawer-backdrop" on:click=move |_| app.drawer.set(None)></div>
             <main class="main">
@@ -237,55 +255,12 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                         <button class:on=move || app.view.get() == View::Develop title="Develop (D)"
                             on:click=move |_| app.view.set(View::Develop)>"◐"</button>
                     </div>
-                    <input
-                        class="search"
-                        type="search"
-                        placeholder="Search  (/)"
-                        node_ref=search_box
-                        prop:value=move || search_text.get()
-                        on:input=on_search
-                    />
-                    <div class="rating-filter" title="Minimum rating">
-                        {(1..=5u8).map(|n| view! {
-                            <button
-                                class:on=move || { app.min_rating.get() >= n }
-                                on:click=move |_| app.min_rating.update(|r| *r = if *r == n { 0 } else { n })
-                            >"★"</button>
-                        }).collect_view()}
-                    </div>
-                    <select
-                        on:change=move |ev| {
-                            app.sort.set(match event_target_value(&ev).as_str() {
-                                "time" => SortOrder::CaptureTime,
-                                "name" => SortOrder::FileName,
-                                "rating" => SortOrder::Rating,
-                                "imported" => SortOrder::ImportOrder,
-                                _ => SortOrder::CaptureTimeDesc,
-                            })
-                        }
-                    >
-                        <option value="time-desc" selected>"Newest first"</option>
-                        <option value="time">"Oldest first"</option>
-                        <option value="name">"File name"</option>
-                        <option value="rating">"Rating"</option>
-                        <option value="imported">"Import order"</option>
-                    </select>
+                    <shell::SearchBox app=app node_ref=search_box placeholder="Search  (/)" />
+                    <shell::RatingFilter app=app />
+                    <shell::SortSelect app=app />
                     <button class="mini-btn" title="Save this view (where you are, the search and the rating filter) as a smart collection: it keeps showing whatever matches"
                         on:click=move |_| save_smart_collection(app)>"Save view…"</button>
-                    <input
-                        class="size"
-                        type="range"
-                        min="100"
-                        max="420"
-                        step="10"
-                        title="Thumbnail size"
-                        prop:value=move || app.thumb.get().to_string()
-                        on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse() {
-                                app.thumb.set(v);
-                            }
-                        }
-                    />
+                    <shell::ThumbSize app=app min=100 max=420 />
                     <span class="spacer"></span>
                     <button class="phone-only drawer-btn" title="Info"
                         on:click=move |_| app.drawer.update(|d| {
@@ -299,9 +274,16 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                         }}
                     </span>
                 </header>
+                <Show when=move || touch.get() && app.view.get() == View::Grid>
+                    <shell::GridBar app=app save_view=Callback::new(move |()| save_smart_collection(app)) />
+                </Show>
+                <Show when=move || touch.get() && matches!(app.view.get(), View::Compare | View::Survey)>
+                    <shell::PhotoBar app=app />
+                </Show>
                 <div class="content">
                     {move || match app.view.get() {
                         View::Grid => view! { <Grid app=app /> }.into_any(),
+                        View::Loupe if touch.get() => view! { <touch_loupe::TouchLoupe app=app /> }.into_any(),
                         View::Loupe => view! { <Loupe app=app /> }.into_any(),
                         View::Compare => view! { <cull::Compare app=app /> }.into_any(),
                         View::Survey => view! { <cull::Survey app=app /> }.into_any(),
@@ -317,6 +299,20 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                 <Show when=move || app.view.get() != View::Grid>
                     <filmstrip::Filmstrip app=app />
                 </Show>
+                <Show when=move || touch.get() && matches!(app.view.get(), View::Compare | View::Survey)>
+                    <Show when=move || app.view.get() == View::Compare>
+                        <div class="candidate-bar">
+                            <button on:click=move |_| step_candidate(app, -1)>"‹ Previous"</button>
+                            <span>"Compare with"</span>
+                            <button on:click=move |_| step_candidate(app, 1)>"Next ›"</button>
+                        </div>
+                    </Show>
+                    <shell::CullBar app=app />
+                </Show>
+                <Show when=move || touch.get() && app.view.get() == View::Grid && app.selecting.get()>
+                    <shell::SelectionBar app=app />
+                </Show>
+                <shell::NoticeView app=app />
                 <footer class="statusbar">
                     <span class=move || format!("conn {:?}", app.connection.get()).to_lowercase()>
                         {move || match app.connection.get() {
@@ -340,6 +336,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                     <button class="signout" title="Sign out" on:click=sign_out>
                         {username.clone()} " · Sign out"
                     </button>
+                    <Show when=move || { app.form.track(); form::desktop_forced() }>
+                        <button class="signout" on:click=move |_| form::force_desktop(false)>"Touch layout"</button>
+                    </Show>
                     <span class="hint">"P pick · X reject · U unflag · 0–5 rate · 6–9 label · ⇧ to advance · G/E/D views · R crop · F6 filmstrip · \\ before/after"</span>
                 </footer>
             </main>
@@ -354,6 +353,17 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
             </Show>
         </div>
     }
+}
+
+/// Compare: put the next (or previous) photo beside the active one.
+fn step_candidate(app: App, d: isize) {
+    let focus = app.focus.get_untracked();
+    let from = app.compare_with.get_untracked().or(focus).unwrap_or(0);
+    let mut next = cull::step(&app, from, d);
+    if next.is_some() && next == focus {
+        next = next.and_then(|n| cull::step(&app, n, d));
+    }
+    app.compare_with.set(next.filter(|n| Some(*n) != focus));
 }
 
 fn read_hash() -> Option<(View, safelight_core::PhotoId)> {
@@ -424,14 +434,7 @@ fn handle_key(app: App, ev: &KeyboardEvent, search_box: NodeRef<Input>) {
     match ev.code().as_str() {
         // Compare: the arrows step the candidate.
         "ArrowRight" | "ArrowLeft" if view == View::Compare => {
-            let d = if ev.code() == "ArrowRight" { 1 } else { -1 };
-            let focus = app.focus.get_untracked();
-            let from = app.compare_with.get_untracked().or(focus).unwrap_or(0);
-            let mut next = cull::step(&app, from, d);
-            if next.is_some() && next == focus {
-                next = next.and_then(|n| cull::step(&app, n, d));
-            }
-            app.compare_with.set(next.filter(|n| Some(*n) != focus));
+            step_candidate(app, if ev.code() == "ArrowRight" { 1 } else { -1 });
         }
         // Survey: the arrows move among the surveyed photos.
         "ArrowRight" | "ArrowLeft" | "ArrowDown" | "ArrowUp" if view == View::Survey => {

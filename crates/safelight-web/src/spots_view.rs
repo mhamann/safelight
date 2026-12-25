@@ -176,6 +176,11 @@ pub fn SpotOverlay(
         }
     };
 
+    let on_cancel = move |_: web_sys::PointerEvent| {
+        drag.set_value(None);
+        ui.cursor.set(None);
+    };
+
     let circles = move || {
         let selected = ui.selected.get();
         settings
@@ -197,6 +202,9 @@ pub fn SpotOverlay(
                             <line class="spot-link" x1=d.0 + ux * r y1=d.1 + uy * r
                                 x2=src.0 - ux * r y2=src.1 - uy * r />
                         })}
+                        // (Small spots still take a finger.)
+                        <circle class="spot-hit src" data-spot=format!("src:{i}") cx=src.0 cy=src.1 r=r.max(14.0) />
+                        <circle class="spot-hit" data-spot=format!("dest:{i}") cx=d.0 cy=d.1 r=r.max(20.0) />
                         <circle class="spot-src" data-spot=format!("src:{i}") cx=src.0 cy=src.1 r=r />
                         <circle class="spot-dest" data-spot=format!("dest:{i}") cx=d.0 cy=d.1 r=r />
                     </g>
@@ -209,6 +217,7 @@ pub fn SpotOverlay(
         <div class="mask-layer drawing spot-layer" node_ref=root
             on:pointerleave=move |_| ui.cursor.set(None)
             on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
+            on:pointercancel=on_cancel
             on:click=|ev| ev.stop_propagation()>
             <svg class="mask-svg">
                 {circles}
@@ -231,6 +240,7 @@ pub fn SpotsPanel(
     last_label: RwSignal<String>,
     active: RwSignal<bool>,
     toggle: Callback<()>,
+    touch: Memo<bool>,
 ) -> impl IntoView {
     let count = move || settings.with(|s| s.spots.len());
     let selected = move || {
@@ -257,7 +267,7 @@ pub fn SpotsPanel(
             <div class="dev-slider">
                 <label><span>{label}</span>
                     <span class="value">{move || format!("{:.0}", get(&ui, selected()))}</span></label>
-                <input type="range" min="1" max=max step="1"
+                <input type="range" min="1" max=max step="1" aria-label=label
                     prop:value=move || get(&ui, selected()).to_string()
                     on:input=move |ev| {
                         if let Ok(v) = event_target_value(&ev).parse::<f32>() {
@@ -278,11 +288,11 @@ pub fn SpotsPanel(
         }
     };
     view! {
-        <details class="dev-section" open=move || { count() > 0 || active.get() }>
+        <details class="dev-section" open=move || { touch.get() || count() > 0 || active.get() }>
             <summary>
                 "Spot removal"
                 <span class="mini-group">
-                    <button class="mini" class:on=move || active.get()
+                    <button class="mini not-touch" class:on=move || active.get()
                         title="Click blemishes to heal them (Q)"
                         on:click=move |ev| { ev.prevent_default(); toggle.run(()) }>
                         {move || if active.get() { "Done" } else { "Heal (Q)" }}
@@ -290,10 +300,19 @@ pub fn SpotsPanel(
                 </span>
             </summary>
             <Show when=move || active.get()>
-                <p class="dev-hint">"Click a spot to remove it. Drag a circle to move it, or the source to pick where it's copied from. Delete removes the selected spot."</p>
+                <p class="dev-hint touch-only">"Tap a blemish. Drag its circle, or the one it's copied from, to adjust; two fingers zoom."</p>
+                <p class="dev-hint not-touch">"Click a spot to remove it. Drag a circle to move it, or the source to pick where it's copied from. Delete removes the selected spot."</p>
                 <div class="brush-options">
                     {mode_button(SpotMode::Heal, "Heal")}
                     {mode_button(SpotMode::Clone, "Clone")}
+                    <button class="touch-only" disabled=move || selected().is_none()
+                        on:click=move |_| {
+                            if let Some(i) = ui.selected.get_untracked() {
+                                last_label.set("Delete spot".into());
+                                ui.selected.set(None);
+                                settings.update(|s| if i < s.spots.len() { s.spots.remove(i); });
+                            }
+                        }>"Delete"</button>
                 </div>
                 {slider("Size", 150.0,
                     |ui, s| s.map_or(ui.radius.get(), |s| s.radius) * 1000.0,

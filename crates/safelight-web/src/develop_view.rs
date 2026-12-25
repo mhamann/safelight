@@ -25,6 +25,8 @@ use wasm_bindgen::closure::Closure;
 use crate::api;
 use crate::crop_view::{self, CropOverlay, Framing};
 use crate::develop_panels::{GroupForm, HistoryPanel, PhotoHistory, PresetsPanel, load_history};
+use crate::develop_touch::{self, Rail, Section, TopBar};
+use crate::gestures::{self, Actions, ViewShift};
 use crate::gpu::{self, CanvasRenderer};
 use crate::histogram_view::HistogramView;
 use crate::masks_view::{MaskOverlay, MaskUi, MasksPanel};
@@ -44,8 +46,13 @@ const SAVE_MS: i32 = 700;
 const MIN_KELVIN: f32 = 2000.0;
 const MAX_KELVIN: f32 = 12000.0;
 const RENDERER_KEY: &str = "safelight.renderer";
-/// Padding around the photo in the image box (CSS px).
+/// Padding around the photo in the image box (CSS px)...
 const IMAGE_PAD: f64 = 16.0;
+/// ...on touch screens, where room is short...
+const TOUCH_PAD: f64 = 8.0;
+/// ...except while cropping: the corners stay clear of the screen's edge, where a swipe
+/// means something to the system.
+const TOUCH_CROP_PAD: f64 = 26.0;
 
 /// Which renderer draws the image.
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +245,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let _ = app.spot_mode.try_set(false);
     });
     let aspect = RwSignal::new(None::<f64>);
+    // Fingers: how far the photo is magnified in its box (0: fitted), and whether a
+    // tool's stroke is under way, with the edit as it was before it.
+    let shift = RwSignal::new(ViewShift::FIT);
+    let stroke = StoredValue::new(None::<DevelopSettings>);
+    let touch = Memo::new(move |_| app.form.get().touch);
     let image_ref = NodeRef::<leptos::html::Div>::new();
     let box_size = crate::util::observe_size(image_ref);
     let sync_status = RwSignal::new(None::<String>);
@@ -521,7 +533,10 @@ pub fn DevelopView(app: App) -> impl IntoView {
         let ticket = save_ticket.get_untracked().wrapping_add(1);
         save_ticket.set(ticket);
         crate::util::set_timeout(SAVE_MS, move || {
-            if save_ticket.try_get_untracked() == Some(ticket) {
+            // (A stroke under way isn't an edit yet: a second finger may call it off.
+            // Its end saves it.)
+            if save_ticket.try_get_untracked() == Some(ticket) && stroke.with_value(Option::is_none)
+            {
                 save_now();
             }
         });
@@ -636,21 +651,29 @@ pub fn DevelopView(app: App) -> impl IntoView {
     });
     let framing = Signal::derive(move || {
         let (bw, bh) = box_size.get();
+        let pad = match (touch.get(), app.crop_mode.get()) {
+            (false, _) => IMAGE_PAD,
+            (true, false) => TOUCH_PAD,
+            (true, true) => TOUCH_CROP_PAD,
+        };
         let view = if app.crop_mode.get() {
             [0.0, 0.0, 1.0, 1.0]
         } else {
             crop_view::edges(&shown_crop.get())
         };
         let mut f = Framing::fit(
-            (
-                (bw - 2.0 * IMAGE_PAD).max(1.0),
-                (bh - 2.0 * IMAGE_PAD).max(1.0),
-            ),
+            ((bw - 2.0 * pad).max(1.0), (bh - 2.0 * pad).max(1.0)),
             photo_size.get(),
             view,
         );
-        f.ox += IMAGE_PAD;
-        f.oy += IMAGE_PAD;
+        f.ox += pad;
+        f.oy += pad;
+        // Magnified about the middle of the box: everything drawn on the photo (masks,
+        // spots) follows, since it's placed by this.
+        let v = shift.get();
+        f.k *= v.scale;
+        f.ox = bw / 2.0 + (f.ox - bw / 2.0) * v.scale + v.x;
+        f.oy = bh / 2.0 + (f.oy - bh / 2.0) * v.scale + v.y;
         f
     });
     let window_style = move || {
@@ -683,9 +706,123 @@ pub fn DevelopView(app: App) -> impl IntoView {
         )
     };
 
+    // The point of the photo (fractions, in the crop's frame) at a place in the box, if
+    // the crop keeps it.
+    let photo_point = move |x: f64, y: f64| {
+        let (u, v) = framing
+            .get_untracked()
+            .frame_at(photo_size.get_untracked(), x, y);
+        let c = shown_crop.get_untracked();
+        ((c.left as f64..=c.right as f64).contains(&u)
+            && (c.top as f64..=c.bottom as f64).contains(&v))
+        .then_some((u, v))
+    };
+    // How much 100% magnifies the fitted photo.
+    let full_scale = move || {
+        let k = framing.get_untracked().k / shift.get_untracked().scale;
+        let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
+        let full = info.with_untracked(|i| i.as_ref().map(|d| d.full_width as f64));
+        let shown = photo_size.get_untracked().0 * k * dpr;
+        full.map_or(gestures::MAX_SCALE, |f| f / shown.max(1.0))
+    };
+    // From the 100% view to the same place magnified by the frame, where tools work.
+    let leave_full = move || {
+        let Some((u, v)) = zoom.get_untracked() else {
+            return;
+        };
+        zoom.set(None);
+        shift.set(ViewShift::FIT);
+        let (w, h) = photo_size.get_untracked();
+        let (f, (bw, bh)) = (framing.get_untracked(), box_size.get_untracked());
+        let scale = full_scale().clamp(1.0, 12.0);
+        let (x, y) = (f.ox + u * w * f.k - bw / 2.0, f.oy + v * h * f.k - bh / 2.0);
+        shift.set(ViewShift {
+            scale,
+            x: -x * scale,
+            y: -y * scale,
+        });
+    };
+    // Whether the last pointer on the photo was a finger or pen (its clicks are the
+    // gestures' business).
+    let by_touch = StoredValue::new(false);
+    let photo_actions = move || {
+        let mut a = Actions::new(shift);
+        a.content = Rc::new(move |(bw, bh)| {
+            let [l, t, r, b] = crop_view::edges(&shown_crop.get_untracked());
+            let (w, h) = photo_size.get_untracked();
+            let (w, h) = ((r - l) * w, (b - t) * h);
+            let k = ((bw - 2.0 * TOUCH_PAD) / w).min((bh - 2.0 * TOUCH_PAD) / h);
+            (w * k, h * k)
+        });
+        a.max_scale = Rc::new(move || full_scale().clamp(gestures::MAX_SCALE, 12.0));
+        a.tool = Rc::new(|t| t.closest(gestures::TOOL_LAYERS).ok().flatten().is_some());
+        a.stroke = Rc::new(move |on| {
+            if on {
+                stroke.set_value(Some(settings.get_untracked()));
+            } else if stroke.try_update_value(Option::take).flatten().is_some() {
+                // (Lets the save that waited for it go ahead.)
+                settings.notify();
+            }
+        });
+        a.stroke_cancelled = Rc::new(move |_| {
+            crop_draft.set(None);
+            if let Some(before) = stroke.get_value()
+                && settings.with_untracked(|s| *s != before)
+            {
+                settings.set(before);
+            }
+            spot_ui
+                .selected
+                .update(|i| *i = i.filter(|i| settings.with_untracked(|s| *i < s.spots.len())));
+            mask_ui
+                .selected
+                .update(|i| *i = i.filter(|i| settings.with_untracked(|s| *i < s.masks.len())));
+        });
+        a.pinch = Rc::new(move |_| {
+            // Out of the 100% view: carry on from the same place.
+            if zoom.get_untracked().is_some() {
+                leave_full();
+            }
+        });
+        a.hold = Rc::new(move |on| {
+            if zoom.get_untracked().is_none() {
+                app.before.set(on);
+            }
+        });
+        a.double_tap = Rc::new(move |(x, y)| {
+            if app.crop_mode.get_untracked() {
+                return;
+            }
+            if zoom.get_untracked().is_some() || shift.get_untracked().zoomed() {
+                zoom.set(None);
+                shift.set(ViewShift::FIT);
+                return;
+            }
+            let (bw, bh) = box_size.get_untracked();
+            if let Some(p) = photo_point(x + bw / 2.0, y + bh / 2.0) {
+                zoom.set(Some(p));
+            }
+        });
+        a
+    };
+    let photo_listeners = StoredValue::new_local(crate::touch_slider::Listeners::new());
+    Effect::new(move |_| {
+        if let Some(el) = image_ref.get() {
+            let el: web_sys::Element = el.unchecked_into();
+            photo_listeners.set_value(gestures::install(&el, photo_actions()));
+        }
+    });
+    // Another photo, or cropping: the whole photo.
+    Effect::new(move |_| {
+        photo.track();
+        app.crop_mode.track();
+        shift.set(ViewShift::FIT);
+    });
+
     // Click the photo to see that spot at 100%.
     let zoom_at = move |ev: web_sys::MouseEvent| {
-        if zoom.get_untracked().is_some()
+        if by_touch.get_value()
+            || zoom.get_untracked().is_some()
             || app.crop_mode.get_untracked()
             || app.spot_mode.get_untracked()
             || mask_ui.active()
@@ -700,16 +837,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
         };
         let r = el.get_bounding_client_rect();
         // Zoom centers on the clicked point, in the crop's frame.
-        let (u, v) = framing.get_untracked().frame_at(
-            photo_size.get_untracked(),
+        if let Some(p) = photo_point(
             ev.client_x() as f64 - r.left(),
             ev.client_y() as f64 - r.top(),
-        );
-        let c = shown_crop.get_untracked();
-        if (c.left as f64..=c.right as f64).contains(&u)
-            && (c.top as f64..=c.bottom as f64).contains(&v)
-        {
-            zoom.set(Some((u, v)));
+        ) {
+            zoom.set(Some(p));
         }
     };
 
@@ -759,6 +891,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
     let toggle_spots = move || {
         let on = !app.spot_mode.get_untracked();
         if on {
+            // Repairs are made close up: stay there (on touch screens, where the tool
+            // works magnified).
+            if touch.get_untracked() {
+                leave_full();
+            }
             zoom.set(None);
             if app.crop_mode.get_untracked() {
                 app.crop_mode.set(false);
@@ -852,6 +989,30 @@ pub fn DevelopView(app: App) -> impl IntoView {
         n
     });
 
+    develop_touch::sync_tools(app, toggle_crop, toggle_spots, move || {
+        mask_ui.selected.set(None);
+        mask_ui.drawing.set(None);
+    });
+    // Masks work magnified too, not in the 100% view.
+    Effect::new(move |_| {
+        if app.section.get() == Section::Masks && touch.get_untracked() {
+            leave_full();
+        }
+    });
+    // Turn the crop on its side (4 × 5 ⇄ 5 × 4).
+    let swap_aspect = move || {
+        let (w, h) = photo_size.get_untracked();
+        let crop = settings.with_untracked(|s| s.crop);
+        let now = aspect.get_untracked().unwrap_or_else(|| {
+            (crop.right - crop.left) as f64 * w / ((crop.bottom - crop.top) as f64 * h)
+        });
+        aspect.set(aspect.get_untracked().map(|_| 1.0 / now));
+        set_crop(
+            "Crop aspect",
+            crop_view::with_aspect(&crop, 1.0 / now, w, h),
+        );
+    };
+
     let toggle_gpu = move |_| {
         let on = matches!(gpu_state.get_untracked(), Gpu::Off);
         set_gpu_preferred(on);
@@ -891,7 +1052,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
     };
 
     let panel = NodeRef::<leptos::html::Aside>::new();
-    crate::touch_slider::use_touch_sliders(panel);
+    crate::touch_slider::use_touch_sliders(panel, Some(app.sliding));
 
     let slider = move |label: &'static str,
                        min: f32,
@@ -914,6 +1075,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 </label>
                 <input
                     type="range"
+                    aria-label=label
                     min=min
                     max=max
                     step=step
@@ -951,8 +1113,12 @@ pub fn DevelopView(app: App) -> impl IntoView {
     };
 
     view! {
-        <div class="develop">
+        <div class=develop_touch::tray_class(app)>
+            <Show when=move || touch.get()>
+                <TopBar app=app can_undo=Signal::derive(can_undo) can_redo=Signal::derive(can_redo) />
+            </Show>
             <div class="develop-image" node_ref=image_ref
+                on:pointerdown=move |ev: web_sys::PointerEvent| by_touch.set_value(ev.pointer_type() != "mouse")
                 class:zoomable=move || zoom.with(Option::is_none) && !app.crop_mode.get()
                 on:click=zoom_at>
                 <div class="photo-window" style=window_style>
@@ -1011,17 +1177,28 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 <Show when=move || info.with(Option::is_none)>
                     <div class="develop-loading">"Loading…"</div>
                 </Show>
+                // (Not over the crop's handles.)
+                <Show when=move || touch.get() && !app.crop_mode.get()>
+                    <develop_touch::HistogramChip histogram=histogram />
+                </Show>
             </div>
+            <Show when=move || touch.get()>
+                <Rail app=app settings=settings />
+                <develop_touch::SlidePill app=app />
+            </Show>
             <aside class="develop-panel" node_ref=panel>
-                <HistogramView histogram=histogram />
+                <Show when=move || !touch.get()>
+                    <HistogramView histogram=histogram />
+                </Show>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Crop>
                 <h3>"Crop"
-                    <button class="mini" title="Crop & straighten (R)" class:on=move || app.crop_mode.get()
+                    <button class="mini not-touch" title="Crop & straighten (R)" class:on=move || app.crop_mode.get()
                         on:click=move |_| toggle_crop()>
                         {move || if app.crop_mode.get() { "Done" } else { "Edit" }}
                     </button>
                 </h3>
                 <Show when=move || app.crop_mode.get()>
-                    <div class="dev-slider">
+                    <div class="dev-slider" data-fine="0.3">
                         <label title="Double-click to reset"
                             on:dblclick=move |_| straighten(0.0)>
                             <span>"Straighten"</span>
@@ -1045,6 +1222,12 @@ pub fn DevelopView(app: App) -> impl IntoView {
                             <option value="3:2">"2 : 3"</option>
                             <option value="16:9">"16 : 9"</option>
                         </select>
+                        <button class="touch-only" aria-label="Turn the crop on its side"
+                            on:click=move |_| swap_aspect()>{move || {
+                                let c = shown_crop.get();
+                                let (w, h) = info.with(|i| i.as_ref().map_or((0.0, 0.0), |d| (d.full_width as f32, d.full_height as f32)));
+                                format!("{:.0} × {:.0} ⇄", (c.right - c.left) * w, (c.bottom - c.top) * h)
+                            }}</button>
                         <button title="Back to the whole photo"
                             on:click=move |_| {
                                 aspect.set(None);
@@ -1052,6 +1235,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
                             }>"Reset"</button>
                     </div>
                 </Show>
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Color>
                 <div class="dev-profile" title="Safelight's color, or the camera's profile (Adobe Standard from the DNG, or Adobe's installed profile for the camera)">
                     <span>"Profile"</span>
                     <select on:change=move |ev| {
@@ -1169,7 +1354,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
                             }
                         } />
                 </div>
-
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Light>
                 <h3>"Tone"
                     <span class="mini-group">
                     <button class="mini" title="Set exposure, highlights, shadows, whites and blacks for this photo"
@@ -1190,32 +1376,44 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Shadows", -100.0, 100.0, 1.0, |s| s.shadows, |s, v| s.shadows = v, signed)}
                 {slider("Whites", -100.0, 100.0, 1.0, |s| s.whites, |s, v| s.whites = v, signed)}
                 {slider("Blacks", -100.0, 100.0, 1.0, |s| s.blacks, |s, v| s.blacks = v, signed)}
-
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Effects>
                 <h3>"Presence"</h3>
                 {slider("Texture", -100.0, 100.0, 1.0, |s| s.detail.texture, |s, v| s.detail.texture = v, signed)}
                 {slider("Clarity", -100.0, 100.0, 1.0, |s| s.clarity, |s, v| s.clarity = v, signed)}
                 {slider("Dehaze", -100.0, 100.0, 1.0, |s| s.dehaze, |s, v| s.dehaze = v, signed)}
                 {slider("Vibrance", -100.0, 100.0, 1.0, |s| s.vibrance, |s, v| s.vibrance = v, signed)}
                 {slider("Saturation", -100.0, 100.0, 1.0, |s| s.saturation, |s, v| s.saturation = v, signed)}
-
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Masks>
                 <MasksPanel ui=mask_ui settings=settings last_label=last_label
-                    photo=Signal::derive(move || photo.get()) />
+                    photo=Signal::derive(move || photo.get()) touch=touch />
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Heal>
                 <SpotsPanel ui=spot_ui settings=settings last_label=last_label
-                    active=app.spot_mode toggle=Callback::new(move |()| toggle_spots()) />
-                <details class="dev-section">
+                    active=app.spot_mode toggle=Callback::new(move |()| toggle_spots()) touch=touch />
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Curve>
+                <details class="dev-section" open=move || touch.get()>
                     <summary>"Curve"</summary>
                     <crate::adjust_panels::CurveEditor settings=settings last_label=last_label />
                     <crate::adjust_panels::ParametricCurve settings=settings last_label=last_label />
                 </details>
-                <details class="dev-section">
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Mixer>
+                <details class="dev-section" open=move || touch.get()>
                     <summary>"Color mixer"</summary>
                     <crate::adjust_panels::ColorMixer settings=settings last_label=last_label />
                 </details>
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Grading>
                 <details class="dev-section"
-                    open=move || settings.with(|s| !s.color_grading.is_identity())>
+                    open=move || touch.get() || settings.with(|s| !s.color_grading.is_identity())>
                     <summary>"Color grading"</summary>
                     <crate::adjust_panels::ColorGradingPanel settings=settings last_label=last_label />
                 </details>
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Detail>
                 <h3>"Lens"</h3>
                 <label class="dev-check"
                     title=move || info.with(|i| i.as_ref().and_then(|d| d.lens_profile.clone()))
@@ -1232,7 +1430,13 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     <span>"Lens corrections"</span>
                     <span class="value">{move || info.with(|i| i.as_ref().and_then(|d| d.lens_profile.clone())).unwrap_or_else(|| "no profile".into())}</span>
                 </label>
-                <h3>"Detail"</h3>
+                <h3>"Detail"
+                    <button class="mini touch-only" class:on=move || zoom.with(Option::is_some)
+                        on:click=move |_| {
+                            shift.set(ViewShift::FIT);
+                            app.send_develop_command(DevelopCommand::ToggleZoom);
+                        }>"100%"</button>
+                </h3>
                 {slider("Sharpening", 0.0, 150.0, 1.0, |s| s.detail.sharpen, |s, v| s.detail.sharpen = v, |v| format!("{v:.0}"))}
                 {slider("Radius", 0.5, 3.0, 0.1, |s| s.detail.sharpen_radius,
                     |s, v| s.detail.sharpen_radius = if v == 0.0 { 1.0 } else { v }, |v| format!("{v:.1}"))}
@@ -1240,9 +1444,11 @@ pub fn DevelopView(app: App) -> impl IntoView {
                 {slider("Noise reduction", 0.0, 100.0, 1.0, |s| s.detail.noise, |s, v| s.detail.noise = v, |v| format!("{v:.0}"))}
                 {slider("Color noise", 0.0, 100.0, 1.0, |s| s.detail.color_noise, |s, v| s.detail.color_noise = v, |v| format!("{v:.0}"))}
                 <p class="dev-hint">"Detail is sized for the full-resolution photo: judge it at 100% (Z)."</p>
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::More>
 
                 <div class="develop-actions">
-                    <button title="Before / after (\\)" class:on=move || app.before.get()
+                    <button class="not-touch" title="Before / after (\\)" class:on=move || app.before.get()
                         on:click=move |_| app.before.update(|b| *b = !*b)>"Before"</button>
                     <button title="Copy settings (⌘⇧C)" on:click=move |_| app.clipboard.set(Some(settings.get_untracked()))>"Copy"</button>
                     <button title="Paste settings (⌘⇧V)" disabled=move || app.clipboard.with(Option::is_none)
@@ -1253,8 +1459,8 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     }>"Reset"</button>
                 </div>
                 <div class="develop-actions">
-                    <button title="Undo (⌘Z)" disabled=move || !can_undo() on:click=move |_| undo()>"Undo"</button>
-                    <button title="Redo (⌘⇧Z)" disabled=move || !can_redo() on:click=move |_| redo()>"Redo"</button>
+                    <button class="not-touch" title="Undo (⌘Z)" disabled=move || !can_undo() on:click=move |_| undo()>"Undo"</button>
+                    <button class="not-touch" title="Redo (⌘⇧Z)" disabled=move || !can_redo() on:click=move |_| redo()>"Redo"</button>
                     <button title="Apply these settings to the other selected photos"
                         disabled=move || sync_targets().is_empty()
                         class:on=move || syncing.get()
@@ -1266,17 +1472,31 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     </button>
                 </div>
                 <Show when=move || syncing.get()>
-                    <GroupForm submit_label="Sync" initial=SettingGroups::ALL with_name=false
+                    // (On a phone, where it's quickly done and hard to look over: not what
+                    // belongs to one photo's own picture.)
+                    <GroupForm submit_label="Sync" with_name=false
+                        initial=if touch.get_untracked() {
+                            SettingGroups { crop: false, masks: false, spots: false, ..SettingGroups::ALL }
+                        } else {
+                            SettingGroups::ALL
+                        }
                         on_submit=sync on_cancel=Callback::new(move |_| syncing.set(false)) />
                 </Show>
                 {move || sync_status.get().map(|m| view! { <div class="dev-status">{m}</div> })}
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::Presets>
                 <PresetsPanel app=app settings=settings apply=apply_preset />
-                <HistoryPanel photo=photo history=history settings=settings restore=restore />
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::History>
+                <HistoryPanel photo=photo history=history settings=settings restore=restore touch=touch />
+            </section>
+            <section class="dev-group" class:active=move || app.section.get() == Section::More>
                 <button class="dev-renderer" class:gpu=on_gpu
                     title=move || renderer_status().1
                     on:click=toggle_gpu>
                     "Rendering: " {move || renderer_status().0}
                 </button>
+            </section>
             </aside>
         </div>
     }

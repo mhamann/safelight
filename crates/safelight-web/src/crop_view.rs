@@ -283,6 +283,10 @@ pub fn CropOverlay(
         drag_state.set_value(None);
         on_commit.run(last.unwrap_or_else(|| crop.get_untracked()));
     };
+    let on_cancel = move |_: web_sys::PointerEvent| {
+        line.set(None);
+        drag_state.set_value(None);
+    };
     let style = move || {
         let (l, t, w, h) = framing.get().rect(photo.get(), edges(&crop.get()));
         format!("left:{l}px;top:{t}px;width:{w}px;height:{h}px")
@@ -290,6 +294,7 @@ pub fn CropOverlay(
     view! {
         <div class="crop-layer" node_ref=root
             on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
+            on:pointercancel=on_cancel
             on:click=|ev| ev.stop_propagation()>
             {move || line.get().map(|((x1, y1), (x2, y2))| view! {
                 <svg class="straighten-line">

@@ -45,17 +45,66 @@ struct Touch {
     /// The slider's value before, for putting it back if the touch is cancelled.
     before: f64,
     sliding: bool,
+    /// How finely it moves (`data-fine` on its row): 1 for as far as the finger.
+    gain: f64,
+}
+
+/// A tap on a row soon after another resets it, as a double click does.
+const DOUBLE_MS: f64 = 320.0;
+
+/// The labeled row a slider is in.
+fn row(input: &HtmlInputElement) -> Option<Element> {
+    input.closest(".dev-slider").ok().flatten()
+}
+
+/// Mark the row being moved (the others step back), and say its value.
+fn show_sliding(input: &HtmlInputElement, told: Option<RwSignal<Option<String>>>, on: bool) {
+    let Some(row) = row(input) else { return };
+    for (el, class) in [
+        (Some(row.clone()), "moving"),
+        (row.closest(".develop-panel").ok().flatten(), "sliding"),
+    ] {
+        if let Some(el) = el {
+            let _ = el.class_list().toggle_with_force(class, on);
+        }
+    }
+    let Some(told) = told else { return };
+    if !on {
+        told.set(None);
+        return;
+    }
+    // (Once the row says the new value.)
+    crate::util::set_timeout(0, move || {
+        let part = |s: &str| {
+            row.query_selector(s)
+                .ok()
+                .flatten()
+                .and_then(|e| e.text_content())
+                .unwrap_or_default()
+        };
+        if row.class_list().contains("moving") {
+            let _ = told.try_set(Some(format!(
+                "{}  {}",
+                part("label span").trim(),
+                part(".value").trim()
+            )));
+        }
+    });
 }
 
 /// Listeners, working for as long as this is kept.
 pub type Listeners = Vec<Box<dyn Any>>;
 
 /// Handle touches on the sliders in the panel `node` renders, while it's shown.
-pub fn use_touch_sliders(node: NodeRef<leptos::html::Aside>) {
+/// `told` gets what's being moved ("Exposure +0.35") while it is.
+pub fn use_touch_sliders(
+    node: NodeRef<leptos::html::Aside>,
+    told: Option<RwSignal<Option<String>>>,
+) {
     let listeners = StoredValue::new_local(Listeners::new());
     Effect::new(move |_| {
         if let Some(panel) = node.get() {
-            listeners.set_value(install(&panel));
+            listeners.set_value(install(&panel, told));
         }
     });
 }
@@ -125,7 +174,7 @@ fn notify(input: &HtmlInputElement, event: &str) {
 }
 
 /// Handle touches on the sliders in `panel` (see the module docs).
-fn install(panel: &Element) -> Listeners {
+fn install(panel: &Element, told: Option<RwSignal<Option<String>>>) -> Listeners {
     let touch = Rc::new(RefCell::new(None::<Touch>));
     let mut listeners = Listeners::new();
 
@@ -148,6 +197,9 @@ fn install(panel: &Element) -> Listeners {
                 y: ev.client_y() as f64,
                 before: input.value_as_number(),
                 sliding: false,
+                gain: row(&input)
+                    .and_then(|r| r.get_attribute("data-fine")?.parse().ok())
+                    .unwrap_or(1.0),
                 input,
             });
         }),
@@ -180,21 +232,44 @@ fn install(panel: &Element) -> Listeners {
             let number = |s: String, or: f64| s.parse::<f64>().unwrap_or(or);
             let (min, max) = (number(now.input.min(), 0.0), number(now.input.max(), 100.0));
             let width = now.input.get_bounding_client_rect().width().max(1.0);
-            let value = (now.before + (x - now.x) / width * (max - min)).clamp(min, max);
+            let value = (now.before + (x - now.x) / width * (max - min) * now.gain).clamp(min, max);
             let input = now.input.clone();
             // (Listeners may do anything: don't hold the borrow.)
             drop(slot);
             set(&input, value, "input");
+            show_sliding(&input, told, true);
         }),
     );
 
     let t = touch.clone();
+    let last_tap = RefCell::new(None::<(HtmlInputElement, f64)>);
     on(
         "pointerup",
         Box::new(move |ev| {
             let done = t.borrow_mut().take_if(|n| n.pointer == ev.pointer_id());
-            if let Some(done) = done.filter(|n| n.sliding) {
+            let Some(done) = done else { return };
+            if done.sliding {
                 notify(&done.input, "change");
+                show_sliding(&done.input, told, false);
+                return;
+            }
+            // A tap; two in a row reset the slider.
+            let t = js_sys::Date::now();
+            let again = last_tap
+                .borrow_mut()
+                .replace((done.input.clone(), t))
+                .is_some_and(|(input, before)| input == done.input && t - before < DOUBLE_MS);
+            if again {
+                *last_tap.borrow_mut() = None;
+                if let Some(label) =
+                    row(&done.input).and_then(|r| r.query_selector("label").ok().flatten())
+                {
+                    let init = web_sys::EventInit::new();
+                    init.set_bubbles(true);
+                    if let Ok(ev) = web_sys::Event::new_with_event_init_dict("dblclick", &init) {
+                        let _ = label.dispatch_event(&ev);
+                    }
+                }
             }
         }),
     );
@@ -208,6 +283,7 @@ fn install(panel: &Element) -> Listeners {
             if let Some(done) = done.filter(|n| n.sliding) {
                 set(&done.input, done.before, "input");
                 notify(&done.input, "change");
+                show_sliding(&done.input, told, false);
             }
         }),
     );

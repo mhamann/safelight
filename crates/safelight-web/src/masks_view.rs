@@ -306,6 +306,15 @@ pub fn MaskOverlay(
         }
     };
 
+    // The pointer was taken away (a second finger, the system): not a stroke after all.
+    let on_cancel = move |_: web_sys::PointerEvent| {
+        if let Some((Handle::New(_), _)) = drag.get_value() {
+            ui.selected.set(None);
+        }
+        drag.set_value(None);
+        ui.cursor.set(None);
+    };
+
     // The selected mask's outline and handles, in box pixels.
     let shapes = move || {
         let i = ui.selected.get()?;
@@ -361,8 +370,11 @@ pub fn MaskOverlay(
                     {line(mid, "mask-line faint")}
                     {line(b, "mask-line")}
                     <line class="mask-axis" x1=a.0 y1=a.1 x2=b.0 y2=b.1 />
+                    <circle class="mask-hit" data-handle="start" cx=a.0 cy=a.1 r="22" />
                     <circle class="mask-handle" data-handle="start" cx=a.0 cy=a.1 r="7" />
+                    <circle class="mask-hit" data-handle="end" cx=b.0 cy=b.1 r="22" />
                     <circle class="mask-handle end" data-handle="end" cx=b.0 cy=b.1 r="6" />
+                    <circle class="mask-hit" data-handle="move" cx=mid.0 cy=mid.1 r="22" />
                     <circle class="mask-handle pin" data-handle="move" cx=mid.0 cy=mid.1 r="6" />
                 }
                 .into_any()
@@ -386,8 +398,11 @@ pub fn MaskOverlay(
                         transform=format!("rotate({rot} {} {})", c.0, c.1) />
                     <ellipse class="mask-line faint" cx=c.0 cy=c.1 rx=rx * inner ry=ry * inner
                         transform=format!("rotate({rot} {} {})", c.0, c.1) />
+                    <circle class="mask-hit" data-handle="move" cx=c.0 cy=c.1 r="22" />
                     <circle class="mask-handle pin" data-handle="move" cx=c.0 cy=c.1 r="7" />
+                    <circle class="mask-hit" data-handle="rx" cx=hx.0 cy=hx.1 r="22" />
                     <circle class="mask-handle" data-handle="rx" cx=hx.0 cy=hx.1 r="6" />
+                    <circle class="mask-hit" data-handle="ry" cx=hy.0 cy=hy.1 r="22" />
                     <circle class="mask-handle" data-handle="ry" cx=hy.0 cy=hy.1 r="6" />
                 }
                 .into_any()
@@ -400,6 +415,7 @@ pub fn MaskOverlay(
             class:drawing=move || ui.drawing.get().is_some()
             on:pointerleave=move |_| ui.cursor.set(None)
             on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
+            on:pointercancel=on_cancel
             on:click=|ev| ev.stop_propagation()>
             <svg class="mask-svg">
                 {shapes}
@@ -425,6 +441,7 @@ pub fn MasksPanel(
     settings: RwSignal<DevelopSettings>,
     last_label: RwSignal<String>,
     photo: Signal<Option<PhotoId>>,
+    touch: Memo<bool>,
 ) -> impl IntoView {
     let count = move || settings.with(|s| s.masks.len());
     let selected_mask = move || {
@@ -483,7 +500,11 @@ pub fn MasksPanel(
                 } else if none {
                     format!("No {} found. Paint to add to the mask.", target.name())
                 } else {
-                    "Paint to add to the mask; Alt (or Erase) to subtract.".to_owned()
+                    if touch.get() {
+                        "Add or Subtract, then paint on the photo.".to_owned()
+                    } else {
+                        "Paint to add to the mask; Alt (or Erase) to subtract.".to_owned()
+                    }
                 }
             }
         })
@@ -592,7 +613,7 @@ pub fn MasksPanel(
                         if step < 1.0 { format!("{v:+.2}") } else if v.abs() < 0.5 { "0".into() } else { format!("{v:+.0}") }
                     })}</span>
                 </label>
-                <input type="range" min=min max=max step=step
+                <input type="range" min=min max=max step=step aria-label=label
                     prop:value=move || selected_mask().map(|(_, m)| get(&m)).unwrap_or(0.0).to_string()
                     on:input=move |ev| {
                         if let Ok(v) = event_target_value(&ev).parse::<f32>() {
@@ -603,7 +624,7 @@ pub fn MasksPanel(
         }
     };
     view! {
-        <details class="dev-section" open=move || { count() > 0 }>
+        <details class="dev-section" open=move || { touch.get() || count() > 0 }>
             <summary>
                 "Masks"
                 <span class="mini-group">
@@ -673,6 +694,7 @@ pub fn MasksPanel(
             <Show when=move || ui.drawing.get().is_some()>
                 <p class="dev-hint">{move || match ui.drawing.get() {
                     Some(Drawing::Linear) => "Drag across the photo: full effect where you start, none where you let go.",
+                    Some(Drawing::Brush) if touch.get() => "Paint with one finger; two fingers zoom and move the photo.",
                     Some(Drawing::Brush) => "Paint on the photo. Hold Alt (or check Erase) to erase.",
                     _ => "Drag out from the center of the area.",
                 }}</p>
@@ -694,6 +716,7 @@ pub fn MasksPanel(
                 }).collect_view()}
             </ul>
             <Show when=move || selected_mask().is_some()>
+                <div class="mask-controls">
                 {person_picker}
                 {slider("Exposure", -4.0, 4.0, 0.05, |m| m.adjust.exposure, |m, v| m.adjust.exposure = v)}
                 {slider("Contrast", -100.0, 100.0, 1.0, |m| m.adjust.contrast, |m, v| m.adjust.contrast = v)}
@@ -728,7 +751,24 @@ pub fn MasksPanel(
                     </label>
                 </Show>
                 <Show when=move || selected_mask().is_some_and(|(_, m)| m.shape.uses_alpha())>
-                    <div class="brush-options">
+                    <div class="brush-tools" class:painting=move || ui.drawing.get() == Some(Drawing::Brush)>
+                    // Touch: one tap to paint more in, or out.
+                    <div class="brush-options touch-only">
+                        {[(false, "Add"), (true, "Subtract")].into_iter().map(|(erase, label)| {
+                            let on = move || ui.drawing.get() == Some(Drawing::Brush) && ui.brush_erase.get() == erase;
+                            view! {
+                                <button class:on=on aria-pressed=move || on().to_string() on:click=move |_| {
+                                    if untrack(on) {
+                                        ui.drawing.set(None);
+                                    } else {
+                                        ui.brush_erase.set(erase);
+                                        ui.drawing.set(Some(Drawing::Brush));
+                                    }
+                                }>{label}</button>
+                            }
+                        }).collect_view()}
+                    </div>
+                    <div class="brush-options not-touch">
                         <button class:on=move || ui.drawing.get() == Some(Drawing::Brush)
                             on:click=move |_| ui.drawing.update(|d| *d = if *d == Some(Drawing::Brush) { None } else { Some(Drawing::Brush) })>
                             {move || if ui.drawing.get() == Some(Drawing::Brush) { "Painting" } else { "Paint" }}
@@ -753,6 +793,7 @@ pub fn MasksPanel(
                             prop:value=move || (ui.brush_feather.get() * 100.0).to_string()
                             on:input=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<f32>() { ui.brush_feather.set(v / 100.0) } } />
                     </div>
+                    </div>
                 </Show>
                 <label class="dev-check">
                     <input type="checkbox"
@@ -768,6 +809,7 @@ pub fn MasksPanel(
                         ui.selected.set(None);
                         ui.drawing.set(None);
                     }>"Done"</button>
+                </div>
                 </div>
             </Show>
         </details>

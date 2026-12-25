@@ -11,6 +11,9 @@ use safelight_core::{
 use safelight_protocol::{Event, Request, Response, Sidebar, WorkProgress};
 
 use crate::api::{self, Status};
+use crate::develop_touch::Section;
+use crate::form::Form;
+use crate::shell::Notice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -102,6 +105,22 @@ pub struct App {
     /// On a phone, the sidebar or inspector slid over the photos (they don't fit
     /// beside them).
     pub drawer: RwSignal<Option<Drawer>>,
+    /// What the app is running on (phone, tablet, desktop).
+    pub form: Memo<Form>,
+    /// Touch Develop: the section whose controls show, and whether they do.
+    pub section: RwSignal<Section>,
+    pub tray_open: RwSignal<bool>,
+    /// Phones: the filmstrip, called up over the controls.
+    pub strip_open: RwSignal<bool>,
+    /// The slider being moved by touch, as "Exposure +0.35".
+    pub sliding: RwSignal<Option<String>>,
+    /// Touch grid: taps pick photos instead of opening them.
+    pub selecting: RwSignal<bool>,
+    /// Touch photo view: the bars show.
+    pub chrome: RwSignal<bool>,
+    /// Go to the next photo after picking or rejecting one (remembered).
+    pub auto_advance: RwSignal<bool>,
+    pub notice: RwSignal<Option<Notice>>,
     /// Compare's candidate (an index into `items`).
     pub compare_with: RwSignal<Option<usize>>,
     /// Paired computers (`safelight agent`), once loaded; kept current by
@@ -112,9 +131,38 @@ pub struct App {
     sidebar_pending: RwSignal<bool>,
 }
 
+const AUTO_ADVANCE_KEY: &str = "safelight.advance";
+
+/// A remembered setting of this browser.
+pub fn stored(key: &str) -> Option<String> {
+    web_sys::window()?
+        .local_storage()
+        .ok()??
+        .get_item(key)
+        .ok()?
+}
+
+pub fn store(key: &str, value: &str) {
+    if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok()?) {
+        let _ = s.set_item(key, value);
+    }
+}
+
 impl App {
     pub fn new() -> Self {
+        let form = crate::form::use_form();
+        // Phones: three columns.
+        let thumb = if form.get_untracked().phone { 130 } else { 200 };
         Self {
+            form,
+            section: RwSignal::new(Section::Light),
+            tray_open: RwSignal::new(true),
+            strip_open: RwSignal::new(false),
+            sliding: RwSignal::new(None),
+            selecting: RwSignal::new(false),
+            chrome: RwSignal::new(true),
+            auto_advance: RwSignal::new(stored(AUTO_ADVANCE_KEY).as_deref() == Some("on")),
+            notice: RwSignal::new(None),
             items: RwSignal::new(Vec::new()),
             focus: RwSignal::new(None),
             selection: RwSignal::new(HashSet::new()),
@@ -123,7 +171,7 @@ impl App {
             search: RwSignal::new(String::new()),
             min_rating: RwSignal::new(0),
             sort: RwSignal::new(SortOrder::CaptureTimeDesc),
-            thumb: RwSignal::new(200),
+            thumb: RwSignal::new(thumb),
             cols: RwSignal::new(1),
             sidebar: RwSignal::new(None),
             detail: RwSignal::new(None),
@@ -270,7 +318,12 @@ impl App {
     /// Photos an action applies to: the selection, or else the focused photo.
     pub fn targets(&self) -> Vec<PhotoId> {
         // Comparing or surveying: the active photo only (the selection is what's shown).
-        if matches!(self.view.get_untracked(), View::Compare | View::Survey) {
+        // On touch screens the photo view too: nothing there shows that others are
+        // selected.
+        let view = self.view.get_untracked();
+        if matches!(view, View::Compare | View::Survey)
+            || (view == View::Loupe && self.form.get_untracked().touch)
+        {
             return self.focused_item().map(|i| vec![i.id]).unwrap_or_default();
         }
         let sel = self.selection.get_untracked();
@@ -333,7 +386,9 @@ impl App {
         }
     }
 
-    /// Add a photo to the selection, or take it out (a long press on a phone).
+    /// Add a photo to the selection, or take it out (a touch in the grid). The first one
+    /// picked keeps the focus: it's the one Edit opens and Sync copies from, whichever
+    /// is picked last.
     pub fn toggle_select(&self, index: usize) {
         let Some(id) = self.items.with_untracked(|v| v.get(index).map(|i| i.id)) else {
             return;
@@ -343,7 +398,72 @@ impl App {
                 s.insert(id);
             }
         });
-        self.focus.set(Some(index));
+        if self.selection.with_untracked(|s| s.len()) <= 1 {
+            self.focus.set(Some(index));
+        }
+        self.focus_a_selected();
+    }
+
+    /// Make sure the focused photo is one of the selected ones (if there are any).
+    pub fn focus_a_selected(&self) {
+        let focused = self.focused_item().map(|i| i.id);
+        let first = self.selection.with_untracked(|s| {
+            if s.is_empty() || focused.is_some_and(|f| s.contains(&f)) {
+                return None;
+            }
+            self.items
+                .with_untracked(|v| v.iter().position(|i| s.contains(&i.id)))
+        });
+        if first.is_some() {
+            self.focus.set(first);
+        }
+    }
+
+    /// Leave the grid's picking mode, letting go of the selection.
+    pub fn end_selecting(&self) {
+        self.selecting.set(false);
+        self.selection.update(|s| s.clear());
+    }
+
+    /// The focused photo as it is now, followed.
+    pub fn focused_item_tracked(&self) -> Option<GridItem> {
+        let i = self.focus.get()?;
+        self.items.with(|v| v.get(i).cloned())
+    }
+
+    /// Open a drawer, or close it if it's the open one.
+    pub fn toggle_drawer(&self, drawer: Drawer) {
+        self.drawer
+            .update(|d| *d = (*d != Some(drawer)).then_some(drawer));
+    }
+
+    pub fn set_auto_advance(&self, on: bool) {
+        self.auto_advance.set(on);
+        store(AUTO_ADVANCE_KEY, if on { "on" } else { "off" });
+    }
+
+    /// Set one photo's rating and flag, whatever else is selected.
+    pub fn set_cull(&self, id: PhotoId, rating: u8, flag: Flag) {
+        if !self.editable() {
+            return;
+        }
+        let before = self
+            .items
+            .with_untracked(|v| v.iter().find(|i| i.id == id).map(|i| (i.rating, i.flag)));
+        let ids = vec![id];
+        self.optimistic(&ids, |i| {
+            i.rating = rating;
+            i.flag = flag;
+        });
+        if before.is_none_or(|(r, _)| r != rating) {
+            api::fire(Request::SetRating {
+                ids: ids.clone(),
+                rating,
+            });
+        }
+        if before.is_none_or(|(_, f)| f != flag) {
+            api::fire(Request::SetFlag { ids, flag });
+        }
     }
 
     /// Open a photo in the loupe (a double click, or a tap on a phone).

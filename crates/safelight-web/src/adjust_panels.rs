@@ -96,6 +96,8 @@ pub fn CurveEditor(
     let channel = RwSignal::new(Channel::Master);
     // Index (in the sorted points) of the point being dragged.
     let dragging = StoredValue::new(None::<usize>);
+    // The point last touched (touch screens have a button to delete it).
+    let picked = RwSignal::new(None::<usize>);
     // A touch off the points: a tap (adds a point) or the start of a scroll.
     let tap = StoredValue::new(None::<(f64, f64)>);
     let svg = NodeRef::<leptos::svg::Svg>::new();
@@ -140,7 +142,22 @@ pub fn CurveEditor(
         // Grab a point near the pointer, or add one on the curve's line.
         let near = pts
             .iter()
-            .position(|p| (p[0] - x).abs() < 0.04 && (p[1] - y).abs() < 0.06);
+            .enumerate()
+            .filter(|(_, p)| {
+                // (A finger is less exact.)
+                let reach = if ev.pointer_type() == "mouse" {
+                    1.0
+                } else {
+                    2.5
+                };
+                (p[0] - x).abs() < 0.04 * reach && (p[1] - y).abs() < 0.06 * reach
+            })
+            .min_by(|(_, a), (_, b)| {
+                let d = |p: &[f32; 2]| (p[0] - x).powi(2) + (p[1] - y).powi(2);
+                d(a).total_cmp(&d(b))
+            })
+            .map(|(i, _)| i);
+        picked.set(near);
         match near {
             Some(i) => dragging.set_value(Some(i)),
             // Maybe a scroll: a touch adds a point only once it's lifted (`on_up`).
@@ -196,8 +213,13 @@ pub fn CurveEditor(
         };
         let pts = settings.with_untracked(|s| points_or_diagonal(channel.get_untracked().get(s)));
         if pts.iter().all(|p| (p[0] - x).abs() >= MIN_GAP) {
+            picked.set(Some(pts.iter().filter(|p| p[0] < x).count()));
             edit(&|c| c.push([x, y]));
         }
+    };
+    let deletable = move || {
+        let n = settings.with(|s| points_or_diagonal(channel.get().get(s)).len());
+        picked.get().filter(|&i| i > 0 && i + 1 < n)
     };
     let on_cancel = move |_| {
         dragging.set_value(None);
@@ -228,8 +250,15 @@ pub fn CurveEditor(
                 {Channel::ALL.into_iter().map(|ch| view! {
                     <button class:on=move || channel.get() == ch
                         style=format!("color:{}", ch.color())
-                        on:click=move |_| channel.set(ch)>{ch.label()}</button>
+                        on:click=move |_| { picked.set(None); channel.set(ch) }>{ch.label()}</button>
                 }).collect_view()}
+                <button class="touch-only" disabled=move || deletable().is_none()
+                    on:click=move |_| {
+                        if let Some(i) = untrack(deletable) {
+                            picked.set(None);
+                            edit(&|c| { c.remove(i); });
+                        }
+                    }>"Delete point"</button>
                 <button class="curve-reset" title="Reset this curve"
                     on:click=move |_| {
                         let ch = channel.get_untracked();
@@ -251,11 +280,11 @@ pub fn CurveEditor(
                 }).collect_view()}
                 <path class="curve-line" d=move || settings.with(|s| path(channel.get().get(s)))
                     style=move || format!("stroke:{}", channel.get().color()) />
-                {move || settings.with(|s| points_or_diagonal(channel.get().get(s))).into_iter().map(|p| view! {
-                    <circle class="curve-point" cx=p[0] as f64 * SIZE cy=(1.0 - p[1] as f64) * SIZE r="4" />
+                {move || settings.with(|s| points_or_diagonal(channel.get().get(s))).into_iter().enumerate().map(|(i, p)| view! {
+                    <circle class="curve-point" class:picked=move || picked.get() == Some(i) cx=p[0] as f64 * SIZE cy=(1.0 - p[1] as f64) * SIZE r="4" />
                 }).collect_view()}
             </svg>
-            <p class="dev-hint">"Click to add a point, drag to move, double-click to remove."</p>
+            <p class="dev-hint not-touch">"Click to add a point, drag to move, double-click to remove."</p>
         </div>
     }
 }

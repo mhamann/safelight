@@ -44,8 +44,8 @@ pub fn Grid(app: App) -> impl IntoView {
     let layout = Memo::new(move |_| {
         let size = app.thumb.get();
         let width = viewport.get().0 - 2.0 * PADDING;
-        if width < 600.0 {
-            // A phone: at least two columns, filling the width.
+        if width < 600.0 || app.form.get().touch {
+            // Touch screens: at least two columns, filling the width.
             let cols = ((width / size as f64).round() as usize).max(2);
             return (cols, (width / cols as f64).floor().max(60.0) as u32);
         }
@@ -200,10 +200,9 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
                     if pressing.try_get_value() == Some(ticket) {
                         pressing.set_value(0);
                         long_pressed.set_value(true);
+                        app.selecting.set(true);
                         app.toggle_select(index);
-                        if let Some(w) = web_sys::window() {
-                            let _ = w.navigator().vibrate_with_duration(15);
-                        }
+                        util::buzz();
                     }
                 });
             }
@@ -223,7 +222,8 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
             }
             // Drag onto a collection or keyword in the sidebar: this photo, or the
             // selection if it's part of it.
-            draggable="true"
+            // (Not by touch: a long press there picks the photo.)
+            draggable=move || (!app.form.get().touch).to_string()
             on:dragstart=move |ev: web_sys::DragEvent| {
                 let ids: Vec<safelight_core::PhotoId> = app.selection.with_untracked(|s| {
                     if s.contains(&id) { s.iter().copied().collect() } else { vec![id] }
@@ -238,7 +238,11 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
                 if !touch.get_value() {
                     app.click_photo(index, &ev);
                 } else if !long_pressed.get_value() {
-                    app.open_photo(index);
+                    if app.selecting.get_untracked() {
+                        app.toggle_select(index);
+                    } else {
+                        app.open_photo(index);
+                    }
                 }
                 long_pressed.set_value(false);
             }
@@ -250,6 +254,11 @@ fn Thumb(app: App, cell: Cell) -> impl IntoView {
         >
             <crate::util::SteadyImg src=src />
             {move || view! { <ThumbMeta item=live.get() /> }}
+            <Show when=move || app.selecting.get()>
+                <span class="tick" class:on=move || app.selection.with(|s| s.contains(&id))>
+                    <crate::icons::IconView icon=crate::icons::Icon::Check />
+                </span>
+            </Show>
         </div>
     }
 }

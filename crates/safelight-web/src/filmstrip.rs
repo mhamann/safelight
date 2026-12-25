@@ -40,9 +40,9 @@ pub fn remember_open(open: bool) {
     }
 }
 
-/// What the scope is, for the strip's label.
-fn scope_name(app: App) -> String {
-    let source = match app.source.get() {
+/// Where the photos are from: the folder, collection... picked in the library.
+pub fn source_name(app: App) -> String {
+    match app.source.get() {
         Source::All => "All Photographs".to_owned(),
         Source::Picks => "Picks".to_owned(),
         Source::Rejects => "Rejected".to_owned(),
@@ -56,7 +56,12 @@ fn scope_name(app: App) -> String {
                     .map(|c| c.name.clone())
             })
             .unwrap_or_else(|| "Collection".to_owned()),
-    };
+    }
+}
+
+/// What the scope is, for the strip's label.
+fn scope_name(app: App) -> String {
+    let source = source_name(app);
     let search = app.search.get();
     let min = app.min_rating.get();
     let mut label = source;
@@ -219,7 +224,7 @@ pub fn Filmstrip(app: App) -> impl IntoView {
                     }}
                 </span>
             </header>
-            <Show when=move || app.filmstrip.get()>
+            <Show when=move || app.filmstrip.get() || app.form.get().phone>
                 <div
                     class="filmstrip-scroll"
                     node_ref=scroller
@@ -267,7 +272,14 @@ fn StripCell(app: App, cell: Cell) -> impl IntoView {
             class:rejected=rejected
             style:left=format!("{left}px")
             style:width=format!("{CELL}px")
-            on:click=move |ev| app.click_photo(index, &ev)
+            on:click=move |ev| {
+                if app.form.get_untracked().touch {
+                    // (Just goes there: what's selected stays, to sync the edit to.)
+                    app.focus.set(Some(index));
+                } else {
+                    app.click_photo(index, &ev)
+                }
+            }
         >
             <SteadyImg src=src />
             {move || view! { <ThumbMeta item=live.get() /> }}

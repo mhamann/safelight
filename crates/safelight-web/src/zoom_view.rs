@@ -164,6 +164,8 @@ pub fn ZoomView(
     let offset = RwSignal::new((0.0, 0.0));
     let drag_start = StoredValue::new(None::<(f64, f64)>);
 
+    // (Followed: turning the device or opening the tray changes it.)
+    let boxed = crate::util::observe_size(container);
     let view_size = move || {
         container
             .get_untracked()
@@ -180,6 +182,7 @@ pub fn ZoomView(
     // Server: render whatever is under the viewport whenever the view or the edit
     // changes.
     Effect::new(move |_| {
+        boxed.track();
         let Some(center) = zoom.get() else {
             shown.set(String::new());
             shown_region.set(None);
@@ -253,6 +256,7 @@ pub fn ZoomView(
     Effect::new(move |_| {
         let lens = lens_on.get();
         let spots = spots_now.get();
+        boxed.track();
         let Some(center) = zoom.get() else { return };
         if !use_gpu() {
             return;
@@ -390,7 +394,10 @@ pub fn ZoomView(
         drag_start.set_value(None);
         let (dx, dy) = (ev.client_x() as f64 - x0, ev.client_y() as f64 - y0);
         if dx.abs() < 3.0 && dy.abs() < 3.0 {
-            zoom.set(None); // a click: back to the whole photo
+            // A click: back to the whole photo. (By touch it takes a double tap.)
+            if ev.pointer_type() == "mouse" {
+                zoom.set(None);
+            }
             return;
         }
         let (Some(center), Some(full)) = (zoom.get_untracked(), full_size()) else {

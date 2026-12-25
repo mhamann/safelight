@@ -104,13 +104,29 @@ pub fn Compare(app: App) -> impl IntoView {
     }
 }
 
+/// Columns that show `n` photos (3:2) largest in a space `aspect` times as wide as high.
+fn columns_for(n: usize, aspect: f64) -> usize {
+    let size = |cols: usize| {
+        let (w, h) = (aspect / cols as f64, 1.0 / n.div_ceil(cols) as f64);
+        (w / 1.5).min(h)
+    };
+    (1..=n.max(1))
+        .max_by(|a, b| size(*a).total_cmp(&size(*b)))
+        .unwrap_or(1)
+}
+
 #[component]
 pub fn Survey(app: App) -> impl IntoView {
     view! {
         <div class="cull survey" style=move || {
             // Columns so tiles stay near 3:2 in the space there is.
-            let n = selected_indices(&app).len().max(1) as f64;
-            let cols = (n * 1.4).sqrt().ceil().max(1.0) as usize;
+            let n = selected_indices(&app).len().max(1);
+            let form = app.form.get();
+            let cols = if form.touch {
+                columns_for(n, if form.side { 1.9 } else { 0.62 })
+            } else {
+                (n as f64 * 1.4).sqrt().ceil().max(1.0) as usize
+            };
             format!("grid-template-columns: repeat({cols}, minmax(0, 1fr));")
         }>
             {move || {
@@ -142,5 +158,21 @@ pub fn Survey(app: App) -> impl IntoView {
                     .into_any()
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surveys_fill_the_screen_whichever_way_it_is_held() {
+        // An upright phone stacks a few and pairs up more.
+        assert_eq!(columns_for(3, 0.62), 1);
+        assert_eq!(columns_for(6, 0.62), 2);
+        // On its side they go across.
+        assert_eq!(columns_for(3, 1.9), 2);
+        assert_eq!(columns_for(6, 1.9), 3);
+        assert_eq!(columns_for(1, 0.62), 1);
     }
 }

@@ -19,6 +19,17 @@ pub fn set_timeout(ms: i32, f: impl FnOnce() + 'static) {
     }
 }
 
+/// A tap you can feel, where the device can (iPhones' browsers can't, and don't even have
+/// the function).
+pub fn buzz() {
+    let Some(nav) = web_sys::window().map(|w| w.navigator()) else {
+        return;
+    };
+    if js_sys::Reflect::has(&nav, &"vibrate".into()).unwrap_or(false) {
+        let _ = nav.vibrate_with_duration(15);
+    }
+}
+
 pub fn stars(n: u8) -> String {
     "★".repeat(n as usize)
 }

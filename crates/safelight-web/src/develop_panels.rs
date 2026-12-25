@@ -95,6 +95,8 @@ pub fn HistoryPanel(
     settings: RwSignal<DevelopSettings>,
     /// Apply a past state: (settings, history label).
     restore: Callback<(DevelopSettings, String)>,
+    /// Touch screens show this panel alone: everything in it is open.
+    touch: Memo<bool>,
 ) -> impl IntoView {
     let add_snapshot = move |_| {
         let Some(id) = photo.get_untracked() else {
@@ -159,7 +161,7 @@ pub fn HistoryPanel(
                 })}
             </ul>
         </details>
-        <details class="dev-section">
+        <details class="dev-section" open=move || touch.get()>
             <summary>"History"</summary>
             <ul class="dev-list history">
                 {move || {

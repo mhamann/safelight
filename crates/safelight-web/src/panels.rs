@@ -11,7 +11,7 @@ use crate::state::{App, Source};
 use crate::util::{base_name, format_bytes, format_time};
 
 #[component]
-pub fn Sidebar(app: App) -> impl IntoView {
+pub fn Sidebar(app: App, children: Children) -> impl IntoView {
     let folder_toggles = RwSignal::new(HashSet::<String>::new());
     // Folders kept on other computers are labeled with the computer's name.
     Effect::new(move |_| {
@@ -185,6 +185,7 @@ pub fn Sidebar(app: App) -> impl IntoView {
                     <button on:click=move |_| api::fire(Request::Rescan)>"Rescan"</button>
                 </div>
                 <div class="scan-status">{move || app.scan_status.get()}</div>
+                {children()}
             </div>
         </aside>
     }
@@ -395,7 +396,7 @@ fn folder_items(
 #[component]
 pub fn Inspector(app: App) -> impl IntoView {
     let panel = NodeRef::<leptos::html::Aside>::new();
-    crate::touch_slider::use_touch_sliders(panel);
+    crate::touch_slider::use_touch_sliders(panel, None);
     let keyword_input = RwSignal::new(String::new());
     // Merge to HDR: the selected raws (2–9), and how the last merge went.
     let hdr_status = RwSignal::new(None::<String>);

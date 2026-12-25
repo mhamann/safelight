@@ -507,52 +507,375 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .parametric .splits summary { font-size: 11px; color: var(--muted, #999); cursor: pointer; margin: 4px 0; }
 
 
-/* ---------- phones (and the installed app on them) ---------- */
-.phone-only, .drawer-backdrop { display: none; }
-.thumb, .strip-cell, .develop-image, button { touch-action: manipulation; }
+/* ---------- narrow windows: the side columns become drawers ---------- */
+/* What the layout is comes from form.rs, as classes on .app: `drawers` (narrow, or touch),
+   `touch` with `phone` or `tablet`, and `side` when controls go beside the photo. */
+.phone-only, .touch-only, .drawer-backdrop { display: none; }
+.thumb, .strip-cell, button { touch-action: manipulation; }
 /* On touch screens a slider in a scrolling panel doesn't take touches itself (it would
    grab a swipe meant to scroll): touch_slider.rs moves it on a sideways drag. */
 @media (pointer: coarse) {
   .develop-panel input[type=range], .inspector input[type=range] { pointer-events: none; }
   .develop-panel, .inspector { touch-action: pan-y; }
-  .curve-svg { touch-action: pan-y; }
 }
-@media (max-width: 900px) {
-  html, body { overscroll-behavior: none; }
-  .app, .app.develop-mode, .app.loupe-mode { grid-template-columns: minmax(0, 1fr); height: 100dvh; }
-  .phone-only { display: inline-flex; }
-  .drawer-btn { font-size: 18px; padding: 2px 8px; color: var(--muted); }
-  /* The library and the photo's info slide over the photos. */
-  .sidebar, .inspector {
-    position: fixed; top: 0; bottom: 0; z-index: 40; width: min(86vw, 320px);
-    transition: transform 0.2s ease; box-shadow: 0 0 24px #000a;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-  .sidebar { left: 0; transform: translateX(-105%); }
-  .inspector { right: 0; transform: translateX(105%); overflow-y: auto; background: var(--panel); }
-  .app.drawer-sidebar .sidebar, .app.drawer-inspector .inspector { transform: none; }
-  .app.drawer-sidebar .drawer-backdrop, .app.drawer-inspector .drawer-backdrop {
-    display: block; position: fixed; inset: 0; z-index: 30; background: #0008;
-  }
-  .toolbar {
-    flex-wrap: wrap; gap: 6px; padding: 6px 8px;
-    padding-top: max(6px, env(safe-area-inset-top));
-  }
-  .toolbar .search { width: auto; flex: 1 1 140px; min-width: 0; }
-  .toolbar .size, .toolbar .spacer { display: none; }
-  .statusbar .hint { display: none; }
+.app.drawers, .app.drawers.develop-mode, .app.drawers.loupe-mode {
+  grid-template-columns: minmax(0, 1fr); height: 100dvh;
 }
+.drawers .phone-only { display: inline-flex; }
+.drawer-btn { font-size: 18px; padding: 2px 8px; color: var(--muted); }
+.drawers .sidebar, .drawers .inspector {
+  position: fixed; top: 0; bottom: 0; z-index: 40; width: min(86vw, 340px);
+  transition: transform 0.2s ease, visibility 0.2s; box-shadow: 0 0 24px #000a;
+  padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+}
+.drawers .sidebar { left: 0; transform: translateX(-105%); visibility: hidden; padding-left: env(safe-area-inset-left); }
+.drawers .inspector { right: 0; transform: translateX(105%); visibility: hidden; background: var(--panel); padding-right: env(safe-area-inset-right); }
+.app.drawer-sidebar .sidebar, .app.drawer-inspector .inspector { transform: none; visibility: visible; }
+.app.drawer-sidebar .drawer-backdrop, .app.drawer-inspector .drawer-backdrop {
+  display: block; position: fixed; inset: 0; z-index: 30; background: #0008;
+}
+.drawers .toolbar { flex-wrap: wrap; gap: 6px; padding: 6px 8px; padding-top: max(6px, env(safe-area-inset-top)); }
+.drawers .toolbar .search { width: auto; flex: 1 1 140px; min-width: 0; }
+.drawers .toolbar .size, .drawers .toolbar .spacer, .drawers .statusbar .hint { display: none; }
+.drawer-account { display: none; }
+
+/* Desktop toolbar: one line, giving up its least needed parts first. */
+.toolbar .rating-filter { white-space: nowrap; }
+.toolbar .view-switch, .toolbar .mini-btn, .toolbar .count { flex: none; white-space: nowrap; }
+.toolbar .search { flex: 0 1 260px; min-width: 90px; }
+.statusbar > * { flex: none; white-space: nowrap; }
+.statusbar .spacer { flex: 1; }
+.statusbar .hint { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.app:not(.touch) .main { container-type: inline-size; }
+@container (max-width: 840px) { .toolbar .size { display: none; } }
+@container (max-width: 660px) {
+  .toolbar { gap: 6px; padding-inline: 8px; }
+  .toolbar .count { display: none; }  /* (The status bar has it.) */
+  .toolbar .search { min-width: 56px; }
+}
+
 @media (max-width: 600px) {
-  :root { font-size: 14px; }
-  .statusbar { padding-bottom: max(4px, env(safe-area-inset-bottom)); }
-  /* Develop: the photo above, the panel scrolling below. */
-  .develop { grid-template-columns: minmax(0, 1fr); grid-template-rows: 42% minmax(0, 1fr); }
-  .develop-image { padding: 6px; }
-  .develop-panel { border-left: 0; border-top: 1px solid var(--line); overflow-y: auto; }
-  .dev-slider input[type=range] { height: 26px; }
-  .loupe { padding: 6px; }
   .modal { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); }
+}
+
+/* ---------- touch: phones and tablets ---------- */
+.icon { width: 24px; height: 24px; display: block; flex: none; }
+.touch {
+  font-size: 15px; -webkit-text-size-adjust: 100%;
+  --bar: 48px; --rail: 58px; --tray: min(212px, 34dvh); --side: 300px;
+  --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px);
+}
+/* Double taps, long presses and pulls are the app's, not the page's. */
+.touch, .touch button { -webkit-tap-highlight-color: transparent; }
+.touch .main, .touch .develop-panel, .touch .sidebar { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.touch img, .touch canvas { -webkit-user-drag: none; }
+html:has(.touch), body:has(.touch) { overscroll-behavior: none; }
+/* (Safari zooms the page into anything smaller when it's typed in.) */
+.touch input:not([type=range], [type=checkbox]), .touch select, .touch textarea { font-size: 16px; }
+.touch .not-touch, .touch .toolbar, .touch .statusbar { display: none; }
+.touch .touch-only { display: revert; }
+.touch button:disabled { opacity: 0.35; }
+.touch .bar-btn:active, .touch .rail button:active, .touch .selection-bar button:active,
+.touch .cull-bar button:active { background: #ffffff14; }
+
+.touch-bar {
+  display: flex; align-items: center; flex: none; height: calc(var(--bar) + var(--safe-t));
+  padding: var(--safe-t) max(4px, var(--safe-r)) 0 max(4px, var(--safe-l));
+  background: var(--panel); border-bottom: 1px solid var(--line); z-index: 3;
+}
+.bar-btn {
+  min-width: 44px; height: 44px; padding: 0 10px; border-radius: 10px; color: var(--text);
+  display: inline-flex; align-items: center; justify-content: center; position: relative;
+}
+.bar-btn.on { color: var(--accent); }
+.bar-btn.text { font-weight: 600; padding: 0 14px; }
+.bar-btn.primary-text { color: var(--accent); }
+.photo-count { font-variant-numeric: tabular-nums; font-size: 14px; color: #b5b5bc; white-space: nowrap; }
+.offline-dot { display: none; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%; background: var(--reject); }
+.offline-dot.shown { display: block; }
+.bar-title { flex: 1; min-width: 0; text-align: left; padding: 0 6px; line-height: 1.2; }
+.bar-title b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-title span { font-size: 12px; color: #a0a0a8; }
+.grid-bar .search { flex: 1; min-width: 0; height: 36px; border-radius: 10px; }
+.filter-panel {
+  display: grid; gap: 4px; padding: 8px max(16px, var(--safe-r)) 12px max(16px, var(--safe-l));
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.filter-panel label { display: flex; align-items: center; gap: 12px; min-height: 44px; }
+.filter-panel label > span { width: 52px; color: #a0a0a8; }
+.filter-panel select, .filter-panel input { flex: 1; height: 40px; accent-color: var(--accent); }
+.touch .rating-filter button { font-size: 26px; width: 44px; height: 44px; color: #6a6a72; }
+.touch .rating-filter button.on { color: var(--accent); }
+.filter-panel > button { justify-self: start; min-height: 44px; color: var(--accent); padding: 0 4px; }
+
+/* The grid */
+.touch .grid-scroll { left: var(--safe-l); right: var(--safe-r); overscroll-behavior: contain; }
+.touch .thumb { padding: 2px; }
+.tick {
+  position: absolute; top: 8px; right: 8px; width: 26px; height: 26px; border-radius: 50%;
+  border: 1.5px solid #fff; background: #0006; color: transparent; display: grid; place-items: center;
+}
+.tick .icon { width: 18px; height: 18px; stroke-width: 2.6; }
+.tick.on { background: var(--select); color: #fff; }
+.touch .thumb.focused:not(.selected) img { border-color: transparent; }
+.touch.selecting .thumb.selected.focused img { border-color: var(--accent); }
+.selection-bar {
+  flex: none; background: var(--panel); border-top: 1px solid var(--line);
+  padding: 0 max(4px, var(--safe-r)) var(--safe-b) max(4px, var(--safe-l));
+}
+.bar-row, .star-row { display: flex; max-width: 640px; margin: 0 auto; }
+.bar-row button, .star-row button {
+  flex: 1; min-width: 0; height: 56px; border-radius: 10px; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 2px; font-size: 15px;
+}
+.bar-row small { font-size: 11px; color: #b5b5bc; }
+.bar-row button.on { color: var(--accent); }
+.bar-row .count { color: var(--text); }
+.bar-row .count b { font-size: 18px; line-height: 24px; }
+.star-row { border-bottom: 1px solid var(--line); }
+.star-row button { height: 48px; }
+.star-row i { font-style: normal; color: var(--accent); margin-left: 2px; }
+
+/* One photo */
+.touch-loupe { position: absolute; inset: 0; background: #000; overflow: hidden; }
+.loupe-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+.loupe-slide { position: absolute; inset: 0; display: grid; transition: transform 0.22s ease-out; will-change: transform; }
+.loupe-stage.following .loupe-slide { transition: none; }
+.loupe-slide:not(.current) { padding: 0 6px; }
+.loupe-slide video { width: 100%; height: 100%; object-fit: contain; touch-action: auto; }
+.touch-loupe .loupe-frame, .touch-loupe .loupe-frame img { pointer-events: none; min-height: 0; }
+.touch-loupe .touch-bar, .touch-loupe .cull-bar {
+  position: absolute; left: 0; right: 0; background: #1b1b1dd9; border: 0;
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); transition: opacity 0.15s;
+}
+.touch-loupe .touch-bar { top: 0; }
+.touch-loupe .cull-bar { bottom: 0; }
+.touch-loupe.bare .touch-bar, .touch-loupe.bare .cull-bar { opacity: 0; pointer-events: none; }
+.cull-bar {
+  flex: none; display: flex; align-items: center; justify-content: space-between; background: var(--panel);
+  padding: 4px max(12px, var(--safe-r)) calc(4px + var(--safe-b)) max(12px, var(--safe-l));
+}
+.cull-bar button { min-width: 48px; height: 50px; border-radius: 12px; color: #9c9ca5; display: inline-grid; place-items: center; }
+.cull-bar .reject.on { color: #fff; background: var(--reject); }
+.cull-bar .pick.on { color: #111; background: #f2f2f2; }
+.cull-stars { display: flex; }
+.cull-stars button { font-size: 27px; min-width: 44px; color: #6a6a72; }
+.cull-stars button.on { color: var(--accent); }
+.tablet .touch-loupe .cull-bar { left: 50%; right: auto; bottom: calc(14px + var(--safe-b)); transform: translateX(-50%); padding: 4px 12px; gap: 18px; border-radius: 18px; }
+.main > .cull-bar { justify-content: space-around; }
+.candidate-bar { display: flex; align-items: center; justify-content: space-between; background: var(--panel); border-top: 1px solid var(--line); padding: 0 8px; }
+.candidate-bar button { height: 44px; padding: 0 14px; color: var(--accent); }
+.candidate-bar span { color: #a0a0a8; font-size: 13px; }
+
+.notice-place { position: relative; height: 0; z-index: 6; }
+.notice {
+  position: absolute; bottom: calc(78px + var(--safe-b, 0px)); left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 6px; max-width: calc(100vw - 32px); width: max-content;
+  padding: 0 6px 0 16px; min-height: 44px; border-radius: 22px; background: #f2f2f2; color: #161618; font-size: 14px;
+  box-shadow: 0 6px 24px #000a;
+}
+.notice span { padding: 10px 10px 10px 0; }
+.notice button { height: 40px; padding: 0 14px; border-radius: 20px; color: #8a4b00; font-weight: 700; }
+
+/* The filmstrip: tablets show it as remembered; a phone calls it up over the controls. */
+.touch .filmstrip-bar { height: 28px; }
+.touch.phone .filmstrip { display: none; }
+.touch.phone.strip-open .filmstrip {
+  display: block; position: absolute; left: 0; right: 0; bottom: 0; z-index: 8;
+  padding: 0 var(--safe-r) var(--safe-b) var(--safe-l); box-shadow: 0 -8px 30px #000a;
+}
+.touch.phone .filmstrip-toggle { display: none; }
+.touch .main { position: relative; }
+.touch.tablet.loupe-mode .filmstrip { display: none; }
+.touch.tablet.loupe-mode.strip-open .filmstrip { display: block; padding-bottom: var(--safe-b); }
+
+/* ---------- touch Develop ---------- */
+/* Photo first; the tray shows one section of the panel, the rail picks which. */
+.dev-group, .mask-controls, .brush-tools { display: contents; }
+.touch .develop {
+  grid-template: "bar" auto "photo" minmax(0, 1fr) "tray" var(--tray) "rail" auto / minmax(0, 1fr);
+}
+.touch .develop.tray-tall { --tray: min(304px, 42dvh); }
+.touch .develop.tray-closed { --tray: 0px; }
+.develop-bar { grid-area: bar; }
+.touch .develop-image { grid-area: photo; padding: 0; touch-action: none; }
+.touch .develop-image .mask-layer.drawing, .touch .crop-layer { touch-action: none; }
+.touch .develop-panel {
+  grid-area: tray; min-height: 0; border: 0; border-top: 1px solid var(--line); padding: 0 0 8px;
+  overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+}
+.touch .tray-closed .develop-panel { visibility: hidden; border: 0; padding: 0; }
+.touch .dev-group { display: none; }
+.touch .dev-group.active { display: block; }
+
+.rail {
+  grid-area: rail; display: flex; overflow-x: auto; overscroll-behavior: contain; scrollbar-width: none;
+  background: var(--panel); border-top: 1px solid var(--line); touch-action: pan-x;
+  padding: 0 var(--safe-r) var(--safe-b) var(--safe-l);
+}
+.rail::-webkit-scrollbar, .touch .develop-panel::-webkit-scrollbar { display: none; }
+.rail button {
+  flex: 1 0 60px; height: var(--rail); display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 3px; color: #a0a0a8; font-size: 11px; position: relative;
+}
+.rail button.on { color: var(--text); }
+.rail button.open { color: var(--accent); }
+.edit-dot { position: absolute; top: 7px; left: calc(50% + 12px); width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+
+/* Section heading, then one line per slider: name, track, value. */
+.touch .develop-panel h3 {
+  position: sticky; top: 0; z-index: 2; margin: 0; padding: 0 16px; height: 40px; background: var(--panel); font-size: 14px;
+}
+.touch .develop-panel .mini { font-size: 13px; height: 32px; min-width: 44px; padding: 0 12px; border-radius: 8px; }
+.touch .mini-group { gap: 8px; }
+.touch .dev-slider {
+  display: grid; grid-template-columns: 96px minmax(0, 1fr) 54px; align-items: center; column-gap: 12px;
+  height: 44px; padding: 0 16px; transition: opacity 0.12s;
+}
+.touch .dev-slider label { display: contents; font-size: 14px; }
+.touch .dev-slider label span { font-size: 14px; }
+.touch .dev-slider label > span:first-child { grid-area: 1 / 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.touch .dev-slider .value { grid-area: 1 / 3; text-align: right; color: var(--text); }
+.touch .dev-slider input[type=range] { grid-area: 1 / 2; margin: 0; height: 26px; }
+.touch .dev-slider input.temp, .touch .dev-slider input.tint, .touch .mask-color input[type=range] { height: 6px; }
+.touch .sliding .dev-slider:not(.moving) { opacity: 0.28; }
+.slide-pill {
+  grid-area: tray; justify-self: center; align-self: start; margin-top: 5px; padding: 5px 16px; border-radius: 16px; z-index: 4;
+  background: #f2f2f2; color: #161618; font-weight: 600; font-size: 14px; font-variant-numeric: tabular-nums;
+  white-space: pre; pointer-events: none; opacity: 0;
+}
+.slide-pill.shown { opacity: 1; }
+
+.touch .dev-section { margin: 0; border: 0; }
+.touch .dev-section > summary {
+  position: sticky; top: 0; z-index: 2; background: var(--panel); height: 44px; padding: 0 16px; gap: 12px;
+  font-size: 14px; letter-spacing: 0; text-transform: none; color: var(--text); pointer-events: none;
+}
+.touch .dev-section > summary .mini-group { pointer-events: auto; overflow-x: auto; scrollbar-width: none; touch-action: pan-x; }
+.touch .dev-section > summary .mini { font-size: 13px; flex: none; max-width: 130px; }
+.touch .dev-profile, .touch .dev-check { min-height: 44px; margin: 0 16px; font-size: 14px; }
+.touch .dev-profile select { max-width: none; height: 38px; }
+.touch .dev-check input { width: 22px; height: 22px; accent-color: var(--accent); }
+.touch .dev-check .value { font-size: 12px; }
+.touch .dev-hint { font-size: 13px; color: #a0a0a8; margin: 4px 16px; }
+.touch .crop-actions, .touch .brush-options, .touch .develop-actions { padding: 6px 16px; gap: 8px; }
+.touch .crop-actions > *, .touch .brush-options button, .touch .develop-actions button { height: 44px; font-size: 14px; border-radius: 10px; }
+.touch .crop-actions button { white-space: nowrap; font-size: 13px; padding: 0 4px; }
+.touch .crop-actions > * { flex: 1 1 0; min-width: 0; }
+.touch .crop-actions > .touch-only { flex-grow: 1.5; }
+.touch .brush-options.touch-only { display: flex; }
+.touch .brush-options button { flex: 1; }
+.touch .dev-list li { min-height: 44px; }
+.touch .dev-item { font-size: 14px; min-height: 44px; align-items: center; }
+.touch .dev-x { visibility: visible; min-width: 44px; height: 44px; font-size: 20px; }
+.touch .dev-list.history { max-height: none; }
+.touch .group-check { min-height: 40px; font-size: 14px; }
+.touch .group-check input { width: 20px; height: 20px; }
+.touch .group-buttons button { height: 44px; padding: 0 18px; font-size: 14px; }
+.touch .dev-renderer { font-size: 13px; min-height: 44px; }
+.touch .face-chip { width: 44px; height: 44px; }
+.touch .chip button, .touch .nav-action { min-width: 36px; min-height: 36px; visibility: visible; }
+
+/* A chosen mask: what paints it comes first, then its sliders. */
+.touch .mask-controls { display: flex; flex-direction: column; }
+.touch .mask-controls > .brush-tools { display: block; order: -1; }
+.touch .brush-tools:not(.painting) .dev-slider { display: none; }
+/* Curve: the graph beside its buttons, whole, in the tray. */
+.touch .curve-editor { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 14px; align-items: start; }
+.touch .curve-svg { grid-area: 1 / 1; width: min(236px, 34dvh, 58vw); touch-action: none; }
+.touch .curve-tabs { flex-wrap: wrap; gap: 8px; margin: 0 0 8px; }
+.touch .curve-tabs button { height: 40px; flex: 1 0 44px; font-size: 13px; border-radius: 8px; }
+.touch .curve-tabs .curve-reset { margin: 0; flex-basis: 100%; }
+.touch .curve-tabs .touch-only { flex-basis: 100%; }
+.touch .curve-point { r: 6px; }
+.curve-point.picked { fill: var(--accent); }
+.touch .parametric { padding-bottom: 8px; }
+.touch .parametric h4 { margin: 10px 16px 2px; }
+.touch .mixer { padding: 0; }
+.touch .grading .curve-tabs button { padding: 0 2px; font-size: 12px; white-space: nowrap; }
+.touch .grading .hue-dot { margin-right: 3px; }
+.touch .mixer .curve-tabs { padding: 0 16px; }
+.touch .mask-color { padding-right: 16px; }
+
+.histogram-chip { position: absolute; top: 8px; right: max(8px, var(--safe-r)); z-index: 5; padding: 0; border-radius: 8px; overflow: hidden; opacity: 0.88; }
+.histogram-chip .histogram { margin: 0; width: 104px; }
+.histogram-chip .histogram canvas { height: 46px; }
+.histogram-chip.large .histogram { width: 208px; }
+.histogram-chip.large .histogram canvas { height: 92px; }
+.histogram-chip .icon { display: none; }
+.histogram-chip.hidden { width: 44px; height: 44px; display: grid; place-items: center; color: #d6d6d9; background: #0007; }
+.histogram-chip.hidden .histogram { display: none; }
+.histogram-chip.hidden .icon { display: block; }
+.touch .before-badge { top: 12px; left: 12px; }
+.touch .zoom-badge { top: auto; right: auto; bottom: 10px; left: 10px; }
+
+/* Fingers need more to hold on to than a cursor does. */
+.mask-hit, .spot-hit { fill: transparent; stroke: none; pointer-events: none; }
+.touch .mask-hit { pointer-events: auto; }
+.touch .spot-hit { pointer-events: auto; stroke: none !important; filter: none !important; fill: transparent !important; }
+.touch .spot:not(.current) .spot-hit.src { display: none; }
+.touch .crop-handle { width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; }
+.touch .crop-handle::after { content: ""; position: absolute; inset: -12px; }
+.touch .survey-drop { opacity: 1; min-width: 44px; height: 44px; }
+
+/* Controls beside the photo: any landscape screen. */
+.touch.side .develop {
+  grid-template: "bar bar bar" auto "photo tray rail" minmax(0, 1fr) / minmax(0, 1fr) var(--tray) auto;
+  --tray: clamp(250px, 36vw, 320px);
+}
+.touch.side .develop.tray-closed { --tray: 0px; }
+.touch.side .develop-panel { border-top: 0; border-left: 1px solid var(--line); padding-bottom: var(--safe-b); }
+.touch.side .rail {
+  flex-direction: column; overflow: hidden auto; border-top: 0; border-left: 1px solid var(--line); touch-action: pan-y;
+  width: calc(60px + var(--safe-r)); padding: 0 var(--safe-r) var(--safe-b) 0;
+}
+.touch.side .rail button { flex: 0 1 56px; min-height: 48px; }
+.touch.side .develop-image { margin-left: var(--safe-l); }
+.touch.side .dev-slider { grid-template-columns: 82px minmax(0, 1fr) 46px; column-gap: 8px; padding: 0 12px; }
+.touch.side.tablet .curve-editor { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.touch.side.tablet .curve-svg { grid-area: 1 / 1; width: 100%; }
+.touch.side.tablet .curve-tabs { grid-area: 2 / 1; }
+.touch.side.tablet .curve-tabs .touch-only, .touch.side.tablet .curve-tabs .curve-reset { flex-basis: 40%; }
+.touch.side.phone .curve-editor { gap: 0 10px; padding: 0 12px; }
+.touch.side.phone .curve-svg { width: min(186px, 48dvh); }
+.touch.side.phone .curve-tabs { gap: 6px; }
+.touch.side.phone .curve-tabs button { height: 38px; flex-basis: 34px; padding: 0 2px; font-size: 12px; }
+.touch.side.phone .curve-tabs .touch-only, .touch.side.phone .curve-tabs .curve-reset { flex-basis: 100%; }
+.touch.side.phone { --bar: 44px; }
+.touch.side.phone .rail button { flex: 0 0 50px; }
+
+/* A tablet held upright: the photo's full width, and sliders two abreast under it. */
+.touch.tablet:not(.side) .develop { --tray: 228px; }
+.touch.tablet:not(.side) .develop.tray-tall { --tray: 332px; }
+.touch.tablet:not(.side) .dev-group.active, .touch.tablet:not(.side) .mask-controls, .touch.tablet:not(.side) .mixer {
+  display: grid; grid-template-columns: 1fr 1fr; align-content: start;
+}
+.touch.tablet:not(.side) .dev-group.active > :not(.dev-slider),
+.touch.tablet:not(.side) .mask-controls > :not(.dev-slider),
+.touch.tablet:not(.side) .mixer > :not(.dev-slider) { grid-column: 1 / -1; }
+.touch.tablet:not(.side) .dev-slider { height: 48px; }
+.touch.tablet .rail { justify-content: safe center; }
+.touch.tablet:not(.side) .rail button { flex: 0 1 68px; }
+.touch.tablet.side .develop-panel .dev-slider { height: 46px; }
+
+/* The library and Info drawers, for fingers. */
+.touch .drawer-account { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; }
+.touch .drawer-account button, .touch .sidebar-footer button { min-height: 44px; }
+.touch .nav-item { min-height: 44px; font-size: 15px; }
+.touch .twisty { padding: 12px 10px; font-size: 16px; }
+.touch .inspector .star { font-size: 28px; width: 44px; height: 44px; }
+.touch .inspector .flag-btn { width: 44px; height: 44px; font-size: 20px; }
+.touch .label-row { gap: 14px; }
+.touch .label-btn { width: 30px; height: 30px; }
+.touch .export-btn { min-height: 40px; padding: 9px 14px; font-size: 14px; }
+.touch .modal button, .touch .modal select { min-height: 44px; }
+.touch .modal { max-height: calc(100dvh - 24px - var(--safe-t) - var(--safe-b)); }
+
+.touch :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) {
+  .loupe-slide, .touch-loupe .touch-bar, .touch-loupe .cull-bar, .drawers .sidebar, .drawers .inspector,
+  .loupe-frame img, .touch .dev-slider { transition: none; }
 }
 
 /* Folder actions (exclude), shown on hover; Include on excluded ones. */
@@ -608,7 +931,7 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .survey-tile { position: relative; min-width: 0; min-height: 0; }
 .survey-drop { position: absolute; top: 6px; right: 8px; color: var(--muted); background: #000a; border-radius: 4px; padding: 0 5px; visibility: hidden; }
 .survey-tile:hover .survey-drop { visibility: visible; }
-@media (max-width: 600px) { .cull.compare { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; } }
+.touch:not(.side) .cull.compare { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
 
 /* Dropping photos on a collection or keyword */
 .nav-item.drop-over { background: var(--select); color: #fff; }
