@@ -10,6 +10,7 @@ blake3 = { version = "1.8.9", default-features = false }
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }
 console_error_panic_hook = "0.1.7"
 futures-channel = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["async-await-macro"] }
 js-sys = "0.3.107"
 leptos = { version = "0.8.23", features = ["csr"] }
 safelight-core = { version = "0.1.0", path = "../safelight-core" }
@@ -18,7 +19,7 @@ safelight-pipeline = { version = "0.1.0", path = "../safelight-pipeline", defaul
 safelight-protocol = { version = "0.1.0", path = "../safelight-protocol" }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
-web-sys = { version = "0.3.107", features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "KeyboardEvent", "MouseEvent", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "Window", "Location", "Document", "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "History", "Request", "RequestInit", "Response", "Headers", "HtmlFormElement", "SubmitEvent", "HtmlCanvasElement", "Storage", "console", "Navigator", "CanvasRenderingContext2d", "ImageData", "Worker", "WorkerOptions", "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "ErrorEvent", "PointerEvent", "WheelEvent", "File", "FileList", "Blob", "DragEvent", "DataTransfer", "AddEventListenerOptions", "EventInit", "MediaQueryList", "NodeList", "EventTarget", "Event", "PointerEventInit", "DomTokenList", "Node"] }
+web-sys = { version = "0.3.107", features = ["WebSocket", "MessageEvent", "BinaryType", "CloseEvent", "KeyboardEvent", "MouseEvent", "Element", "HtmlElement", "HtmlDivElement", "HtmlInputElement", "Window", "Location", "Document", "ResizeObserver", "ResizeObserverEntry", "DomRect", "HtmlImageElement", "History", "Request", "RequestInit", "Response", "Headers", "HtmlFormElement", "SubmitEvent", "HtmlCanvasElement", "Storage", "console", "Navigator", "CanvasRenderingContext2d", "ImageData", "Worker", "WorkerOptions", "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "ErrorEvent", "PointerEvent", "WheelEvent", "File", "FileList", "Blob", "DragEvent", "DataTransfer", "AddEventListenerOptions", "EventInit", "MediaQueryList", "NodeList", "EventTarget", "Event", "PointerEventInit", "DomTokenList", "Node", "AbortController", "AbortSignal", "BlobPropertyBag", "ImageBitmap", "Url"] }
 
 [[bin]]
 name = "safelight-web"

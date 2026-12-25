@@ -11,6 +11,7 @@ pub enum Icon {
     More,
     Menu,
     Search,
+    Upload,
     Filter,
     Info,
     Close,
@@ -47,6 +48,9 @@ fn drawing(icon: Icon) -> &'static str {
         }
         Icon::Menu => r#"<path d="M4 7h16M4 12h16M4 17h16"/>"#,
         Icon::Search => r#"<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/>"#,
+        Icon::Upload => {
+            r#"<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5"/><path d="M4.5 14v4.5A1.5 1.5 0 006 20h12a1.5 1.5 0 001.5-1.5V14"/>"#
+        }
         Icon::Filter => r#"<path d="M4 7h16M7 12h10M10 17h4"/>"#,
         Icon::Info => {
             r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".6" fill="currentColor"/>"#

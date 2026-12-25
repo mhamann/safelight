@@ -416,6 +416,14 @@ async fn answer(
             })
             .map_err(|e| e.to_string())
         }
+        AgentCall::Picture { path } => {
+            let file = shared_folder(&places, &path)?;
+            tokio::task::spawn_blocking(move || {
+                AgentReply::Picture(safelight_catalog::small_picture(&file))
+            })
+            .await
+            .map_err(|e| e.to_string())
+        }
         AgentCall::WriteSidecars { files } => {
             if !config.write_xmp {
                 return Err(
@@ -528,7 +536,7 @@ async fn send_files(
     folder: &str,
     files: Vec<String>,
 ) -> anyhow::Result<AgentReply> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use tokio::io::AsyncReadExt;
     let places = config.places();
     let folder = canonical(Path::new(folder)).with_context(|| folder.to_owned())?;
     if !places.permits(&folder) {
@@ -600,18 +608,29 @@ async fn send_files(
             UploadDown::Stop(why) => bail!("{why}"),
             UploadDown::Stored => bail!("the server answered out of turn"),
         };
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut left = size.saturating_sub(offset);
+        // (What was sent before counts in the hash too.)
+        let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; CHUNK];
+        let mut before = offset;
+        while before > 0 {
+            let want = (before as usize).min(CHUNK);
+            file.read_exact(&mut buf[..want]).await?;
+            hasher.update(&buf[..want]);
+            before -= want as u64;
+        }
+        let mut left = size.saturating_sub(offset);
         while left > 0 {
             let want = (left as usize).min(CHUNK);
             let n = file.read(&mut buf[..want]).await?;
             if n == 0 {
                 bail!("{rel} got shorter while it was being sent");
             }
+            hasher.update(&buf[..n]);
             ws.send(send(&UploadUp::Chunk(buf[..n].to_vec()))).await?;
             left -= n as u64;
         }
+        ws.send(send(&UploadUp::Hash(*hasher.finalize().as_bytes())))
+            .await?;
         match next_down(&mut ws).await? {
             UploadDown::Stored => stored += 1,
             UploadDown::Failed(why) => failed.push((rel, why)),

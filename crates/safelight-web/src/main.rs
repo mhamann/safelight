@@ -3,6 +3,7 @@
 mod adjust_panels;
 mod api;
 mod auth;
+mod awake;
 mod crop_view;
 mod cull;
 mod detect;
@@ -282,6 +283,11 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                 </header>
                 <Show when=move || touch.get() && app.view.get() == View::Grid>
                     <shell::GridBar app=app save_view=Callback::new(move |()| save_smart_collection(app)) />
+                    <upload::UploadStrip app=app />
+                    {move || app.importing.get().map(|(text, fraction)| view! {
+                        <div class="upload-strip"><span>{text}</span>
+                            <i style:width=format!("{:.1}%", 100.0 * fraction)></i></div>
+                    })}
                 </Show>
                 <Show when=move || touch.get() && matches!(app.view.get(), View::Compare | View::Survey)>
                     <shell::PhotoBar app=app />
@@ -333,6 +339,9 @@ fn Library(username: String, phase: RwSignal<Phase>) -> impl IntoView {
                             app.focus.get().map(|i| format!("{} / {n}", i + 1))
                         }}
                     </span>
+                    <Show when=move || !touch.get()>
+                        <upload::UploadStrip app=app />
+                    </Show>
                     <span class="spacer"></span>
                     <Show when=move || !api::can_edit().get()>
                         <span class="view-only" title="This account can look at the library but not change it">"View only"</span>

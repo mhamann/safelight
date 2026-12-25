@@ -14,6 +14,7 @@ mod develop;
 mod embedded;
 pub mod originals;
 mod remote_import;
+mod shelf;
 
 /// Whether this build carries the web app (see `build.rs`).
 pub fn embedded_web() -> bool {
@@ -21,6 +22,7 @@ pub fn embedded_web() -> bool {
 }
 mod external;
 mod import;
+mod incoming;
 mod proxy;
 mod watch;
 
@@ -103,8 +105,10 @@ pub struct AppState {
     cancel: AtomicBool,
     /// Paired computers: pairing codes waiting, and those connected.
     agents: agents::Agents,
-    /// The last survey of a folder on a paired computer (Preview, then Import).
-    survey_cache: remote_import::SurveyCache,
+    /// Held by the import from a paired computer under way.
+    agent_import: tokio::sync::Mutex<()>,
+    /// Photos being uploaded from browsers.
+    incoming: incoming::Uploads,
     /// One computer's waiting XMP sidecars are written at a time.
     sidecars: tokio::sync::Mutex<()>,
     /// Disk budget for originals fetched from paired computers.
@@ -160,7 +164,8 @@ impl AppState {
             write_xmp: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             agents: Default::default(),
-            survey_cache: Default::default(),
+            agent_import: Default::default(),
+            incoming: Default::default(),
             sidecars: Default::default(),
             originals_cap: std::sync::atomic::AtomicU64::new(originals::DEFAULT_CAP_BYTES),
         });
@@ -793,37 +798,34 @@ async fn handle(
         }
         Request::ForgetAgent { id } => state.forget_agent(id).await,
         Request::AddAgentFolder { agent, path } => state.add_agent_folder(agent, path).await,
-        Request::PlanUpload {
+        Request::HaveFiles { files } => state.have_files(files).await,
+        Request::StartUpload {
             files,
+            bytes,
             destination,
             convert_to_dng,
         } => {
             state
-                .plan_upload(user, files, destination, convert_to_dng)
+                .start_upload(user, files, bytes, destination, convert_to_dng)
                 .await
         }
-        Request::FinishUpload { job } => state.finish_upload(user, &job).await,
-        Request::CancelUpload { job } => state.cancel_upload(user, &job).await,
+        Request::FinishUpload { job } => state.finish_upload(user, &job),
+        Request::CancelUpload { job } => Ok(state.cancel_upload(user, &job)),
+        Request::LookInto { path, agent } => state.look_into(path, agent).await,
         Request::Import {
             source,
             destination,
             convert_to_dng,
-            dry_run,
             agent: None,
-        } => {
-            state
-                .import(source, destination, convert_to_dng, dry_run)
-                .await
-        }
+        } => state.import(source, destination, convert_to_dng).await,
         Request::Import {
             source,
             destination,
             convert_to_dng,
-            dry_run,
             agent: Some(id),
         } => {
             state
-                .import_from_agent(id, source, destination, convert_to_dng, dry_run)
+                .import_from_agent(id, source, destination, convert_to_dng)
                 .await
         }
         Request::GetDevelop { id } => state.get_develop(id).await,
@@ -1185,6 +1187,7 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/profile/{id}", get(develop::get_profile))
         .route("/look/{name}", get(develop::get_look))
         .route("/video/{id}", get(develop::get_video))
+        .route("/source-picture", get(import::source_picture))
         .route("/adaptive/{id}", get(develop::get_adaptive))
         .route("/detect/{id}/{target}", get(develop::get_detection))
         .route("/health", get(|| async { "ok" }))
@@ -1193,11 +1196,9 @@ pub fn router(state: Arc<AppState>, web_dir: Option<&Path>) -> Router {
         .route("/agent/upload", get(remote_import::upload_socket))
         .route(
             "/upload/{job}/{index}",
-            axum::routing::put(remote_import::put_chunk).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    safelight_protocol::UPLOAD_CHUNK as usize + (1 << 20),
-                ),
-            ),
+            axum::routing::put(incoming::put_part).layer(axum::extract::DefaultBodyLimit::max(
+                safelight_protocol::UPLOAD_CHUNK as usize + (1 << 20),
+            )),
         )
         .route("/auth/status", get(auth::status))
         .route("/auth/login", post(auth::login))
@@ -1258,6 +1259,8 @@ pub async fn serve_on(
         watch::spawn(state.clone());
     }
     external::spawn(state.clone());
+    let left = state.clone();
+    tokio::spawn(async move { left.import_left_behind().await });
     if config.scan_on_start {
         let _ = state.start_rescan();
     }

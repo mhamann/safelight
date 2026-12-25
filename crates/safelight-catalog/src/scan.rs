@@ -134,6 +134,11 @@ pub fn skips_folder(name: &str) -> bool {
         || IGNORED_DIR_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
+/// Whether scans don't look in `rel_dir` (`/`-separated, below a root).
+pub(crate) fn in_skipped_folder(rel_dir: &str) -> bool {
+    rel_dir.split('/').any(skips_folder)
+}
+
 /// A folder that hasn't answered for this long isn't going to: a network share that's
 /// gone, or the system waiting for someone to allow it.
 const STALLED: Duration = Duration::from_secs(120);
@@ -341,6 +346,13 @@ impl Catalog {
                 None => jobs.push(Job::New(f)),
             }
         }
+        // (Folders that are skipped weren't looked in: what's cataloged there stays.)
+        recovered.extend(
+            existing
+                .iter()
+                .filter(|((dir, _), e)| e.missing && in_skipped_folder(dir))
+                .map(|(_, e)| e.file_id),
+        );
         progress(ScanEvent::Discovered {
             files: report.files_seen,
             to_process: jobs.len() as u64,
@@ -1199,7 +1211,7 @@ fn mark_missing(
             ))
         })?
         .filter_map(|r| r.ok())
-        .filter(|(_, d, n)| !seen.contains(&(d.clone(), n.clone())))
+        .filter(|(_, d, n)| !seen.contains(&(d.clone(), n.clone())) && !in_skipped_folder(d))
         .map(|(id, _, _)| id)
         .collect()
     };
@@ -1477,6 +1489,20 @@ mod tests {
         write_jpeg(&lib.join("Photos Library.photoslibrary/originals/c.jpg"), 3);
         let mut cat = Catalog::open(tmp.path().join("cat.sqlite")).unwrap();
         assert_eq!(scan(&mut cat, &lib).files_seen, 1);
+        // One cataloged there before (it was looked into once) isn't gone.
+        cat.conn
+            .execute(
+                "UPDATE folders SET rel_path = 'Photo Booth Library/Pictures'",
+                [],
+            )
+            .unwrap();
+        write_jpeg(&lib.join("other.jpg"), 4);
+        fs::remove_file(lib.join("a.jpg")).unwrap();
+        assert_eq!(scan(&mut cat, &lib).missing, 0);
+        cat.conn
+            .execute("UPDATE files SET missing = 1", [])
+            .unwrap();
+        assert_eq!(scan(&mut cat, &lib).recovered, 2);
     }
 
     #[test]

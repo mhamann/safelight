@@ -144,8 +144,19 @@ port, e.g.:
 (If your policy still has the default allow-everything rule, the tag can reach
 everything; replace that rule with your own grants first.)
 
-On a phone, Import → From → "This device (upload)" picks photos from the camera roll;
-again only what the library lacks is uploaded.
+From a phone or tablet, tap the upload button (or Import → From → "This device" anywhere)
+and pick photos from the camera roll, a card, or a camera plugged into it:
+
+- They show at once, with those the library already has marked. Only the first 256 KB of
+  each file is read for that; the rest is read once, while it's sent.
+- Import goes on in the background: look around, rate and edit meanwhile, and photos show
+  up as they arrive. Tap the progress line to see how it's going or to stop. What has
+  arrived by then stays.
+- Keep Safelight open and on screen until it's done (it keeps the screen on): phones stop
+  web pages in the background. A lost connection is waited out; after about two minutes it
+  pauses, and Continue goes on from there.
+
+Cards and folders on the server or a paired computer work the same way.
 
 ## Layout
 

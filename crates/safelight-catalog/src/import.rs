@@ -12,14 +12,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
 use rayon::prelude::*;
 use rusqlite::params;
+use safelight_core::peek::HEAD;
 use safelight_core::{MediaKind, SourceFile};
 
 use crate::scan::{ScanReport, discover, file_for_path};
@@ -52,10 +53,29 @@ pub struct ImportReport {
     pub elapsed_ms: u64,
 }
 
+/// How a file is recognized without reading it all: its size, and the hash of its first
+/// [`HEAD`] bytes.
+pub type Head = (u64, [u8; 32]);
+
+/// The [`Head`] of the file at `path`.
+pub fn head_of(path: &Path) -> std::io::Result<Head> {
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut start = Vec::new();
+    file.take(HEAD).read_to_end(&mut start)?;
+    Ok((size, *blake3::hash(&start).as_bytes()))
+}
+
+fn head_in(data: &[u8]) -> Head {
+    let start = &data[..data.len().min(HEAD as usize)];
+    (data.len() as u64, *blake3::hash(start).as_bytes())
+}
+
 /// A source file ready to be written.
 struct Ready {
     source: PathBuf,
     source_hash: [u8; 32],
+    head: Head,
     dest_dir: String,
     dest_name: String,
     bytes: Arc<Vec<u8>>,
@@ -66,7 +86,8 @@ struct Ready {
 
 enum Prepared {
     Ready(Ready),
-    Known,
+    /// In the library already: its hash, and how to recognize it next time.
+    Known([u8; 32], Head),
 }
 
 fn date_folder(date: NaiveDate) -> String {
@@ -104,15 +125,17 @@ fn prepare(
     opts: &ImportOptions,
 ) -> std::result::Result<Prepared, String> {
     let stream = found.kind.is_video();
-    let (data, source_hash) = if stream {
-        (Arc::new(Vec::new()), hash_file(&found.abs)?)
+    let (data, source_hash, head) = if stream {
+        let head = head_of(&found.abs).map_err(|e| format!("read: {e}"))?;
+        (Arc::new(Vec::new()), hash_file(&found.abs)?, head)
     } else {
         let data = Arc::new(fs::read(&found.abs).map_err(|e| format!("read: {e}"))?);
         let hash = *blake3::hash(&data).as_bytes();
-        (data, hash)
+        let head = head_in(&data);
+        (data, hash, head)
     };
     if known.contains(&source_hash) {
-        return Ok(Prepared::Known);
+        return Ok(Prepared::Known(source_hash, head));
     }
     let meta =
         safelight_decode::read_metadata(&found.abs, found.kind, data.clone()).unwrap_or_default();
@@ -140,6 +163,7 @@ fn prepare(
     Ok(Prepared::Ready(Ready {
         source: found.abs.clone(),
         source_hash,
+        head,
         dest_dir: date_folder(date),
         dest_name,
         bytes,
@@ -265,12 +289,43 @@ fn write_verified(
     Ok(Some(target))
 }
 
+/// How an import is going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportStep {
+    /// So many files are dealt with.
+    Done { done: u64, total: u64 },
+    /// Photos imported so far are in the catalog.
+    Arrived,
+}
+
+/// See `import_from`.
+const CATALOG_EVERY: Duration = Duration::from_secs(4);
+
+/// An imported file: its hash, name, where it went, and its head.
+type Imported = ([u8; 32], String, PathBuf, Head);
+
 impl Catalog {
+    /// Remember where these came from, to recognize them next time.
+    fn remember_sources(&mut self, imported: &[Imported]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (hash, name, path, (size, head)) in imported {
+            let file_id = file_for_path(&tx, path)?.map(|(file, _)| file);
+            tx.execute(
+                "INSERT OR REPLACE INTO import_sources
+                     (source_hash, source_name, file_id, imported_at, size, head)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&hash[..], name, file_id, now(), *size as i64, &head[..]],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn import_from(
         &mut self,
         source: &Path,
         opts: &ImportOptions,
-        progress: &mut dyn FnMut(u64, u64),
+        progress: &mut dyn FnMut(ImportStep),
     ) -> Result<ImportReport> {
         let started = Instant::now();
         if !source.is_dir() {
@@ -304,6 +359,19 @@ impl Catalog {
         report.failed.extend(walk.failed);
         report.found = found.len() as u64;
         let total = report.found;
+        // What the library has is known from the start of each file, without reading the
+        // rest from a slow card.
+        let heads: Vec<Head> = found
+            .par_iter()
+            // (Unreadable: found out again below, and reported.)
+            .map(|f| head_of(&f.abs).unwrap_or_default())
+            .collect();
+        let found: Vec<_> = found
+            .into_iter()
+            .zip(self.have(&heads)?)
+            .filter_map(|(f, have)| (!have).then_some(f))
+            .collect();
+        report.already_in_library = total - found.len() as u64;
 
         let known: HashSet<[u8; 32]> = {
             let mut stmt = self
@@ -314,7 +382,8 @@ impl Catalog {
                 .collect()
         };
 
-        let mut imported: Vec<([u8; 32], String, PathBuf)> = Vec::new();
+        let mut imported: Vec<Imported> = Vec::new();
+        let mut recognized: Vec<([u8; 32], Head)> = Vec::new();
         let (sender, receiver) =
             crossbeam_channel::bounded::<(PathBuf, std::result::Result<Prepared, String>)>(8);
         std::thread::scope(|s| {
@@ -336,12 +405,20 @@ impl Catalog {
                 imported: Option<usize>,
             }
             let mut winners: HashMap<[u8; 32], Winner> = HashMap::new();
-            let mut done = 0;
+            let mut done = report.already_in_library;
+            // Photos are cataloged every few seconds, to be looked at while the rest come
+            // (less often if looking through the library's folder takes long).
+            let mut cataloged = 0;
+            let mut last = Instant::now();
+            let mut wait = CATALOG_EVERY;
             for (path, result) in receiver {
                 done += 1;
                 match result {
                     Err(e) => report.failed.push((path, e)),
-                    Ok(Prepared::Known) => report.already_in_library += 1,
+                    Ok(Prepared::Known(hash, head)) => {
+                        report.already_in_library += 1;
+                        recognized.push((hash, head));
+                    }
                     Ok(Prepared::Ready(r)) if winners.contains_key(&r.source_hash) => {
                         report.already_in_library += 1;
                         let w = winners.get_mut(&r.source_hash).expect("checked");
@@ -408,6 +485,7 @@ impl Catalog {
                                         r.source_hash,
                                         file_name(&r.source),
                                         target.clone(),
+                                        r.head,
                                     ));
                                     report.planned.push((r.source, target));
                                 }
@@ -417,19 +495,38 @@ impl Catalog {
                         }
                     }
                 }
-                progress(done, total);
+                progress(ImportStep::Done { done, total });
+                if let Some(root) = &root
+                    && imported.len() > cataloged
+                    && last.elapsed() > wait
+                {
+                    let began = Instant::now();
+                    // (A failure here comes up again at the end.)
+                    if self.scan(&root.path, &opts.scan, &mut |_| {}).is_ok()
+                        && self.remember_sources(&imported[cataloged..]).is_ok()
+                    {
+                        progress(ImportStep::Arrived);
+                    }
+                    cataloged = imported.len();
+                    last = Instant::now();
+                    wait = CATALOG_EVERY.max(began.elapsed() * 8);
+                }
             }
         });
 
         if let Some(root) = root.filter(|_| !opts.dry_run && report.imported > 0) {
             report.scan = Some(self.scan(&root.path, &opts.scan, &mut |_| {})?);
+            // (All of them: one's name may have changed since it was first noted.)
+            self.remember_sources(&imported)?;
+        }
+        if !opts.dry_run && !recognized.is_empty() {
+            // Imported before heads were kept.
             let tx = self.conn.transaction()?;
-            for (hash, name, path) in &imported {
-                let file_id = file_for_path(&tx, path)?.map(|(file, _)| file);
+            for (hash, (size, head)) in &recognized {
                 tx.execute(
-                    "INSERT OR IGNORE INTO import_sources (source_hash, source_name, file_id, imported_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![&hash[..], name, file_id, now()],
+                    "UPDATE import_sources SET size = ?2, head = ?3
+                     WHERE source_hash = ?1 AND head IS NULL",
+                    params![&hash[..], *size as i64, &head[..]],
                 )?;
             }
             tx.commit()?;
@@ -447,10 +544,10 @@ pub struct Survey {
     pub failed: Vec<(String, String)>,
 }
 
-/// Hash every photo and video in `folder` and find when each was taken, reading each
-/// file once (what an agent does before an import; nothing is written). `permits`
-/// vets each file's real path (links are followed), so links can't reach past what's
-/// shared. `progress(done, total)` is called from worker threads.
+/// Look at every photo and video in `folder`: its size and the start of each (nothing is
+/// read whole, or written). `permits` vets each file's real path (links are followed), so
+/// links can't reach past what's shared. `progress(done, total)` is called from worker
+/// threads.
 pub fn survey(
     folder: &Path,
     permits: &(dyn Fn(&Path) -> bool + Sync),
@@ -478,24 +575,12 @@ pub fn survey(
                 if !permits(&real) {
                     return Err("links outside the shared folders".to_owned());
                 }
-                let (data, hash) = if f.kind.is_video() {
-                    (Arc::new(Vec::new()), hash_file(&f.abs)?)
-                } else {
-                    let data = Arc::new(fs::read(&f.abs).map_err(|e| format!("read: {e}"))?);
-                    let hash = *blake3::hash(&data).as_bytes();
-                    (data, hash)
-                };
-                let date = safelight_decode::read_metadata(&f.abs, f.kind, data)
-                    .ok()
-                    .and_then(|m| m.capture_time)
-                    .map(|t| t.date())
-                    .or_else(|| file_date(&f.abs));
+                let (size, head) = head_of(&f.abs).map_err(|e| format!("read: {e}"))?;
                 Ok(SourceFile {
                     rel_path: rel_path.clone(),
-                    size: f.size,
+                    size,
                     mtime_ns: f.mtime_ns,
-                    hash,
-                    date,
+                    head,
                 })
             })();
             let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -518,76 +603,96 @@ pub fn survey(
     Ok(out)
 }
 
-/// What importing a surveyed folder would do.
-#[derive(Debug, Default, Clone)]
-pub struct RemotePlan {
-    /// Indices into the survey's files of those to bring over: content the library
-    /// doesn't have, each once (the first by path when a folder holds copies).
-    pub wanted: Vec<usize>,
-    pub already_in_library: u64,
-    pub to_convert: u64,
-    /// `(source path, destination)` for some of `wanted` (the destination's final name
-    /// may get a `-2` if taken).
-    pub sample: Vec<(String, String)>,
+impl Catalog {
+    /// Which of these files the library has (or had imported), going by their heads. A
+    /// no isn't certain (a photo kept on a computer that's away can't be looked at): the
+    /// import itself compares whole files.
+    pub fn have(&self, files: &[Head]) -> Result<Vec<bool>> {
+        let mut imported = self
+            .conn
+            .prepare("SELECT 1 FROM import_sources WHERE size = ?1 AND head = ?2")?;
+        let mut same_size = self.conn.prepare(
+            "SELECT r.path, d.rel_path, f.name FROM files f
+             JOIN folders d ON d.id = f.folder_id JOIN roots r ON r.id = d.root_id
+             WHERE f.size = ?1 AND NOT f.missing",
+        )?;
+        files
+            .iter()
+            .map(|(size, head)| {
+                if imported.exists(params![*size as i64, &head[..]])? {
+                    return Ok(true);
+                }
+                let places = same_size
+                    .query_map([*size as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, String, String)>>>()?;
+                Ok(places
+                    .iter()
+                    .filter(|(_, dir, _)| !crate::scan::in_skipped_folder(dir))
+                    .map(|(root, dir, name)| crate::join_file_path(root, dir, name))
+                    .any(|p| head_of(&p).is_ok_and(|h| h == (*size, *head))))
+            })
+            .collect()
+    }
+
+    /// Which of a surveyed folder's files to bring over: those the library doesn't have,
+    /// each once (the first, when the folder holds copies).
+    pub fn new_among(&self, files: &[SourceFile]) -> Result<Vec<bool>> {
+        let heads: Vec<Head> = files.iter().map(|f| (f.size, f.head)).collect();
+        let mut seen = HashSet::new();
+        Ok(self
+            .have(&heads)?
+            .into_iter()
+            .zip(heads)
+            .map(|(have, head)| !have && seen.insert(head))
+            .collect())
+    }
 }
 
-impl Catalog {
-    /// Plan importing a folder on another computer into `destination`.
-    pub fn plan_remote(
-        &self,
-        files: &[SourceFile],
-        destination: &Path,
-        convert_to_dng: bool,
-    ) -> Result<RemotePlan> {
-        let known: HashSet<[u8; 32]> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT hash FROM files UNION SELECT source_hash FROM import_sources")?;
-            stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?
-                .filter_map(|h| h.ok().and_then(|h| h.try_into().ok()))
-                .collect()
+/// A small JPEG of the photo at `path` (to choose what to import by), read from the start
+/// of its file where the camera put one. `None`: it has none (some raws), or is a video.
+pub fn small_picture(path: &Path) -> Option<Vec<u8>> {
+    /// Shown about this big.
+    const EDGE: u32 = 320;
+    /// Pictures without a thumbnail inside are read whole, if they aren't huge.
+    const MOST: u64 = 60 << 20;
+    let kind = MediaKind::from_extension(path.extension()?.to_str()?)?;
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut file).take(HEAD).read_to_end(&mut head).ok()?;
+    if let Some(t) = safelight_core::peek::thumbnail(&head) {
+        let jpeg = match t.within(&head) {
+            Some(j) => j.to_vec(),
+            None => {
+                let mut j = vec![0; t.len as usize];
+                file.seek(SeekFrom::Start(t.start)).ok()?;
+                file.read_exact(&mut j).ok()?;
+                j
+            }
         };
-        let mut plan = RemotePlan::default();
-        let mut seen = HashSet::new();
-        for (i, f) in files.iter().enumerate() {
-            if known.contains(&f.hash) || !seen.insert(f.hash) {
-                plan.already_in_library += 1;
-                continue;
-            }
-            let name = f.rel_path.rsplit('/').next().unwrap_or(&f.rel_path);
-            let kind = Path::new(name)
-                .extension()
-                .and_then(|x| x.to_str())
-                .and_then(MediaKind::from_extension);
-            let convert = convert_to_dng && kind == Some(MediaKind::Raw);
-            plan.to_convert += convert as u64;
-            if plan.sample.len() < 50 {
-                let dest_name = if convert {
-                    let stem = Path::new(name)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    format!("{stem}.dng")
-                } else {
-                    name.to_owned()
-                };
-                let folder = f
-                    .date
-                    .map(date_folder)
-                    .unwrap_or_else(|| "(undated)".into());
-                plan.sample.push((
-                    f.rel_path.clone(),
-                    destination
-                        .join(folder)
-                        .join(dest_name)
-                        .display()
-                        .to_string(),
-                ));
-            }
-            plan.wanted.push(i);
-        }
-        Ok(plan)
+        return Some(safelight_core::peek::oriented(&jpeg, t.orientation));
     }
+    if kind.is_video()
+        || matches!(kind, MediaKind::Raw | MediaKind::Dng)
+        || file.metadata().ok()?.len() > MOST
+    {
+        return None;
+    }
+    let data = Arc::new(fs::read(path).ok()?);
+    let turn = match kind {
+        // (Decoded upright.)
+        MediaKind::Heif => None,
+        _ => safelight_decode::read_metadata(path, kind, data.clone())
+            .ok()
+            .and_then(|m| m.orientation),
+    };
+    let image = safelight_decode::load_bitmap(&data).ok()?;
+    let small = safelight_decode::resize_to_fit(image, EDGE).ok()?;
+    let mut out = Cursor::new(Vec::new());
+    safelight_decode::apply_orientation(small, turn)
+        .into_rgb8()
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .ok()?;
+    Some(out.into_inner())
 }
 
 #[cfg(test)]
@@ -628,7 +733,7 @@ mod tests {
 
         // Dry run: a plan, nothing written.
         let plan = cat
-            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_, _| {})
+            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_| {})
             .unwrap();
         assert_eq!((plan.found, plan.imported, plan.converted), (4, 3, 0));
         assert!(!library.exists());
@@ -638,7 +743,7 @@ mod tests {
             ..opts
         };
         let r = cat
-            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_, _| {})
+            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_| {})
             .unwrap();
         assert_eq!((r.imported, r.already_in_library), (3, 1), "{r:?}");
         assert!(r.failed.is_empty(), "{:?}", r.failed);
@@ -661,20 +766,41 @@ mod tests {
 
         // Same card again: nothing to do.
         let again = cat
-            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_, _| {})
+            .import_from(&tmp.path().join("EOS_DIGITAL"), &opts, &mut |_| {})
             .unwrap();
         assert_eq!((again.imported, again.already_in_library), (0, 4));
+
+        // Recognized by their first bytes and size alone, also once deleted.
+        let card = tmp.path().join("EOS_DIGITAL/DCIM/100CANON");
+        let one = head_of(&card.join("IMG_0001.JPG")).unwrap();
+        let two = head_of(&card.join("IMG_0002.JPG")).unwrap();
+        cat.conn.execute("DELETE FROM import_sources", []).unwrap();
+        fs::remove_file(lib.join("2025/2025-12-25/IMG_0002.JPG")).unwrap();
+        assert_eq!(
+            cat.have(&[one, two, (one.0, two.1), (one.0 + 1, one.1)])
+                .unwrap(),
+            [true, false, false, false]
+        );
+        fs::copy(
+            card.join("IMG_0002.JPG"),
+            lib.join("2025/2025-12-25/IMG_0002.JPG"),
+        )
+        .unwrap();
 
         // A different photo with a clashing name gets a suffix, never an overwrite.
         let card2 = tmp.path().join("card2");
         camera_jpeg(&card2.join("IMG_0001.JPG"), 9, "2025-12-25 11:00:00");
-        let r = cat.import_from(&card2, &opts, &mut |_, _| {}).unwrap();
+        let r = cat.import_from(&card2, &opts, &mut |_| {}).unwrap();
         assert_eq!(r.imported, 1);
         assert!(lib.join("2025/2025-12-25/IMG_0001-2.JPG").is_file());
         assert_eq!(cat.stats().unwrap().photos, 4);
+        // (By the import's own record too, whatever the photo's file is now.)
+        let nine = head_of(&card2.join("IMG_0001.JPG")).unwrap();
+        fs::remove_file(lib.join("2025/2025-12-25/IMG_0001-2.JPG")).unwrap();
+        assert_eq!(cat.have(&[nine]).unwrap(), [true]);
 
         // Importing the library into itself is refused.
-        assert!(cat.import_from(&library, &opts, &mut |_, _| {}).is_err());
+        assert!(cat.import_from(&library, &opts, &mut |_| {}).is_err());
     }
 
     #[test]
@@ -701,7 +827,7 @@ mod tests {
                 dry_run: round % 2 == 1,
                 scan: Default::default(),
             };
-            let r = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
+            let r = cat.import_from(&card, &opts, &mut |_| {}).unwrap();
             assert_eq!(
                 (r.imported, r.already_in_library),
                 (7, 2),
@@ -758,7 +884,7 @@ mod tests {
             dry_run: false,
             scan: Default::default(),
         };
-        let r = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
+        let r = cat.import_from(&card, &opts, &mut |_| {}).unwrap();
         assert_eq!(
             (r.imported, r.converted),
             (copied, copied),
@@ -773,7 +899,7 @@ mod tests {
         );
         assert!(photos.iter().all(|p| p.capture_time.is_some()));
         // Re-import recognizes the CR3s even though the library holds DNGs.
-        let again = cat.import_from(&card, &opts, &mut |_, _| {}).unwrap();
+        let again = cat.import_from(&card, &opts, &mut |_| {}).unwrap();
         assert_eq!((again.imported, again.already_in_library), (0, copied));
     }
 
@@ -818,7 +944,7 @@ mod tests {
             scan: Default::default(),
         };
         let report = cat
-            .import_from(&tmp.path().join("card"), &opts, &mut |_, _| {})
+            .import_from(&tmp.path().join("card"), &opts, &mut |_| {})
             .unwrap();
         assert_eq!(report.imported, 1, "{report:?}");
         let copied = library.join("2025/2025-12-25/IMG_0100.MOV");
@@ -829,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn surveys_and_plans_what_another_computer_would_send() {
+    fn surveys_what_another_computer_would_send() {
         let tmp = tempfile::tempdir().unwrap();
         let library = tmp.path().join("Pictures");
         camera_jpeg(&library.join("old.jpg"), 1, "2024-05-01 12:00:00");
@@ -849,34 +975,23 @@ mod tests {
         let s = survey(&card, &|_| true, &progress).unwrap();
         assert_eq!(s.files.len(), 4);
         assert!(calls.load(std::sync::atomic::Ordering::Relaxed) >= 4);
-        let two = s
-            .files
-            .iter()
-            .find(|f| f.rel_path == "DCIM/IMG_2.JPG")
-            .unwrap();
-        assert_eq!(two.date, NaiveDate::from_ymd_opt(2025, 12, 25));
+        let names: Vec<&str> = s.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(
-            two.hash,
-            *blake3::hash(&fs::read(card.join("DCIM/IMG_2.JPG")).unwrap()).as_bytes()
+            names,
+            [
+                "DCIM/IMG_1.JPG",
+                "DCIM/IMG_2.JPG",
+                "DCIM/IMG_3.CR3",
+                "DCIM/copy.JPG"
+            ]
         );
-
-        let dest = library.canonicalize().unwrap();
-        let plan = cat.plan_remote(&s.files, &dest, true).unwrap();
-        let wanted: Vec<&str> = plan
-            .wanted
-            .iter()
-            .map(|&i| s.files[i].rel_path.as_str())
-            .collect();
         // The library's copy and the card's second copy stay behind.
-        assert_eq!(wanted, ["DCIM/IMG_2.JPG", "DCIM/IMG_3.CR3"]);
-        assert_eq!(plan.already_in_library, 2);
-        assert_eq!(plan.to_convert, 1);
-        assert!(
-            plan.sample[0].1.ends_with("2025/2025-12-25/IMG_2.JPG"),
-            "{:?}",
-            plan.sample
-        );
-        assert!(plan.sample[1].1.ends_with("IMG_3.dng"), "{:?}", plan.sample);
+        assert_eq!(cat.new_among(&s.files).unwrap(), [false, true, true, false]);
+
+        // Pictures to choose by.
+        let small = small_picture(&card.join("DCIM/IMG_2.JPG")).unwrap();
+        assert!(safelight_decode::load_bitmap(&small).is_ok());
+        assert_eq!(small_picture(&card.join("DCIM/IMG_3.CR3")), None);
 
         // Nothing outside what's permitted is read.
         let none = survey(&card, &|p| !p.ends_with("IMG_2.JPG"), &|_, _| {}).unwrap();

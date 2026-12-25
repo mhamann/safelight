@@ -2,6 +2,8 @@
 //! WASM frontend. Keep this crate free of I/O and platform-specific dependencies so it
 //! compiles to `wasm32-unknown-unknown`.
 
+pub mod peek;
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -516,10 +518,8 @@ pub struct SourceFile {
     pub size: u64,
     /// Modification time (ns since the epoch): the date when there's no capture date.
     pub mtime_ns: i64,
-    /// BLAKE3 of the whole file.
-    pub hash: [u8; 32],
-    /// When it was taken (else the file's date), for the `YYYY/YYYY-MM-DD` folder.
-    pub date: Option<chrono::NaiveDate>,
+    /// BLAKE3 of its first [`peek::HEAD`] bytes: with the size, enough to recognize it.
+    pub head: [u8; 32],
 }
 
 /// A folder listing, for picking an import source (see `safelight_catalog::browse`).

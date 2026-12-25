@@ -1763,6 +1763,33 @@ models before release.
       turning while zoomed, a third finger...); GPU loss by crashing the GPU process.
 - Not yet on a real iPhone or iPad, or with an Apple Pencil.
 
+### Slice BA: importing without waiting
+
+From trying an upload of 40 raws from a camera on a phone: everything was read twice, the
+end said an import was already running, and there was nothing to do but watch.
+
+- [x] **Stuck scans** (the error): macOS holds a program that opens Photo Booth's library
+      until someone answers on the screen, for every new build. Those libraries are never
+      opened (what was cataloged there stays), a folder that hasn't answered for two
+      minutes is given up on, and imports wait for a scan instead of failing.
+- [x] **Files are read once** (`safelight-core::peek`): size and the hash of the first
+      256 KB tell whether the library has a file (`import_sources` keeps both), and the
+      camera's thumbnail is in there too (CR2, CR3, NEF, ARW, RAF, RW2, JPEG...). 12 raws,
+      280 MB: 3 MB read to show and check them, 283 MB in all. The whole file's hash is
+      made while it's sent, and the import still compares whole files.
+- [x] **No Preview button:** what's there shows when it's picked, new or not, from a phone,
+      a card on the server or a paired computer; more as it's scrolled to.
+- [x] **Imported as they arrive** (`shelf.rs`): every few seconds what came whole goes
+      through the usual import. Card imports are cataloged as they go too. The grid stays
+      where it is while photos come in around what's being looked at.
+- [x] **In the background:** an upload belongs to the app, not the dialog, with a line to
+      follow it by. It keeps the screen on, waits out lost connections, goes on after a
+      server restart, and what a stopped server had received is imported when it starts.
+- [x] Checked with real raws through a slow connection: cut for two minutes, the server
+      killed halfway, stopped halfway, editing and scrolling meanwhile.
+- Not kept on the phone first (reading once made that unnecessary). A page can't go on
+  once the phone locks or another app is in front: that takes a native app.
+
 ### Later in this stage
 
 - Trying it on a real Windows PC, with a real Tailscale key, and uploading from a real

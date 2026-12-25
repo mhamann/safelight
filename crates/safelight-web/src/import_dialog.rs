@@ -1,14 +1,16 @@
-//! Import dialog: pick a card or folder on the server (or on a paired computer), or
-//! photos on this device to upload; choose the library, preview the plan (dry run),
-//! then import in the background.
+//! Import dialog: photos on this device (uploaded), or a card or folder on the server or
+//! a paired computer. What's there shows as soon as it's picked, with what the library
+//! has already marked; Import then goes on in the background.
 
+use leptos::html;
 use leptos::prelude::*;
-use safelight_protocol::{DirListing, ImportPlan, Request, Response};
+use safelight_core::MediaKind;
+use safelight_protocol::{DirListing, FolderLook, Request, Response, SeenFile, source_picture_url};
 use wasm_bindgen::JsCast;
 
 use crate::api;
 use crate::state::App;
-use crate::upload;
+use crate::upload::{FileState, Stage, Tile, Uploads, megabytes};
 
 /// Where photos come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,39 +26,93 @@ enum From {
 const ACCEPT: &str =
     "image/*,video/*,.heic,.heif,.dng,.cr2,.cr3,.nef,.nrw,.arw,.raf,.orf,.rw2,.pef,.srw,.3fr,.iiq";
 
+/// Tiles added at a time, as they're scrolled to.
+const MORE: usize = 200;
+
+fn photos(n: usize) -> String {
+    match n {
+        1 => "1 photo".into(),
+        n => format!("{n} photos"),
+    }
+}
+
 #[component]
 pub fn ImportDialog(app: App) -> impl IntoView {
     let listing = RwSignal::new(None::<DirListing>);
-    let plan = RwSignal::new(None::<ImportPlan>);
+    // What's in the folder listed (and those inside it), once looked at.
+    let look = RwSignal::new(None::<FolderLook>);
+    let looking = RwSignal::new(false);
+    // The card being browsed, if it's one.
+    let card = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
-    let convert = RwSignal::new(true);
-    let destination = RwSignal::new(String::new());
-    let from = RwSignal::new(From::Server);
+    let starting = RwSignal::new(false);
+    let up = app.uploads;
+    let Uploads {
+        destination,
+        convert,
+        ..
+    } = up;
+    // On a phone or tablet, what's on it is what there is to import, mostly.
+    let device_first = app.form.get_untracked().touch || untrack(|| up.begun());
+    let from = RwSignal::new(if device_first {
+        From::Device
+    } else {
+        From::Server
+    });
+    let on_device = move || from.get() == From::Device;
     let agent = move || match from.get() {
         From::Agent(id) => Some(id),
         _ => None,
     };
     app.load_agents();
-    // Uploading from this device: the chosen files, the server's plan (job, wanted
-    // indices), what's happening, and a request to stop.
-    let chosen = StoredValue::new_local(Vec::<web_sys::File>::new());
-    let chosen_summary = RwSignal::new(None::<(usize, u64)>);
-    let job = RwSignal::new(None::<(String, Vec<u32>)>);
-    let activity = RwSignal::new(None::<String>);
-    let stop = RwSignal::new(false);
+    // Answers for a folder that was left meanwhile are dropped.
+    let visit = StoredValue::new(0u32);
 
-    let browse = move |path: Option<String>| {
-        plan.set(None);
-        error.set(None);
-        let agent = match from.get_untracked() {
-            From::Agent(id) => Some(id),
-            From::Device => return,
-            From::Server => None,
-        };
+    let look_into = move |path: String| {
+        let ticket = visit.get_value();
+        let agent = untrack(agent);
+        looking.set(true);
         leptos::task::spawn_local(async move {
-            match api::request(Request::Browse { path, agent }).await {
-                Ok(Response::Directory(d)) => listing.set(Some(d)),
+            let answer = api::request(Request::LookInto { path, agent }).await;
+            if visit.try_get_value() != Some(ticket) {
+                return;
+            }
+            looking.set(false);
+            match answer {
+                Ok(Response::Look(l)) => look.set(Some(l)),
+                Ok(other) => error.set(Some(format!("unexpected response: {other:?}"))),
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
+    let browse = move |path: Option<String>| {
+        visit.update_value(|v| *v = v.wrapping_add(1));
+        let ticket = visit.get_value();
+        look.set(None);
+        looking.set(false);
+        error.set(None);
+        if untrack(on_device) {
+            return;
+        }
+        let agent = untrack(agent);
+        leptos::task::spawn_local(async move {
+            let answer = api::request(Request::Browse { path, agent }).await;
+            if visit.try_get_value() != Some(ticket) {
+                return;
+            }
+            match answer {
+                Ok(Response::Directory(d)) => {
+                    // Photos right here, or a card: show them. (Elsewhere the folders
+                    // inside could be anything, a whole disk even: only when asked.)
+                    let on_card = |p: &String| {
+                        card.with_untracked(|c| c.as_ref().is_some_and(|c| p.starts_with(c)))
+                    };
+                    let show = d.path.clone().filter(|p| d.photo_count > 0 || on_card(p));
+                    listing.set(Some(d));
+                    if let Some(path) = show {
+                        look_into(path);
+                    }
+                }
                 Ok(other) => error.set(Some(format!("unexpected response: {other:?}"))),
                 Err(e) => error.set(Some(e)),
             }
@@ -77,193 +133,137 @@ pub fn ImportDialog(app: App) -> impl IntoView {
 
     let source = move || listing.with(|l| l.as_ref().and_then(|l| l.path.clone()));
 
-    // This device: hash the chosen files and ask the server which it lacks.
-    let plan_upload = move || {
-        let files = chosen.get_value();
-        if files.is_empty() {
-            return;
+    // Closing lets an upload that's begun go on, and drops photos only picked.
+    let close = move || {
+        if up.undecided() {
+            up.clear();
         }
-        busy.set(true);
-        error.set(None);
-        plan.set(None);
-        job.set(None);
-        let (destination, convert_to_dng) = (destination.get_untracked(), convert.get_untracked());
-        leptos::task::spawn_local(async move {
-            let total: u64 = files.iter().map(|f| f.size() as u64).sum();
-            let read = std::cell::Cell::new(0u64);
-            let mut described = Vec::new();
-            for (i, f) in files.iter().enumerate() {
-                let progress = |bytes: u64| {
-                    read.set(read.get() + bytes);
-                    let _ = activity.try_set(Some(format!(
-                        "Reading {} of {} ({} of {})",
-                        i + 1,
-                        files.len(),
-                        upload::megabytes(read.get()),
-                        upload::megabytes(total)
-                    )));
-                };
-                match upload::describe(f, &progress).await {
-                    Ok(d) => described.push(d),
-                    Err(e) => {
-                        let _ = error.try_set(Some(format!("{}: {e}", f.name())));
-                        let _ = busy.try_set(false);
-                        let _ = activity.try_set(None);
-                        return;
-                    }
-                }
-            }
-            let _ = activity.try_set(None);
-            let request = Request::PlanUpload {
-                files: described,
-                destination,
-                convert_to_dng,
-            };
-            match api::request(request).await {
-                Ok(Response::UploadPlan {
-                    job: id,
-                    wanted,
-                    already_in_library,
-                    skipped,
-                }) => {
-                    let _ = plan.try_set(Some(ImportPlan {
-                        found: files.len() as u64,
-                        to_import: wanted.len() as u64,
-                        to_convert: 0,
-                        already_in_library,
-                        sample: Vec::new(),
-                        failed: (0..skipped)
-                            .map(|_| (String::new(), "not a photo or video".into()))
-                            .collect(),
-                    }));
-                    let _ = job.try_set(Some((id, wanted)));
-                }
-                Ok(other) => {
-                    let _ = error.try_set(Some(format!("unexpected response: {other:?}")));
-                }
-                Err(e) => {
-                    let _ = error.try_set(Some(e));
-                }
-            }
-            let _ = busy.try_set(false);
-        });
+        app.import_open.set(false);
     };
 
-    // This device: send the wanted files (resuming any begun), then import them.
-    let send_upload = move || {
-        let Some((id, wanted)) = job.get_untracked() else {
+    let import = move || {
+        if untrack(on_device) {
+            up.start(app);
+            app.import_open.set(false);
+            return;
+        }
+        let Some(source) = untrack(source) else {
             return;
         };
-        let files = chosen.get_value();
-        busy.set(true);
-        error.set(None);
-        stop.set(false);
-        leptos::task::spawn_local(async move {
-            let total: u64 = wanted
-                .iter()
-                .map(|&i| files[i as usize].size() as u64)
-                .sum();
-            let sent = std::cell::Cell::new(0u64);
-            for (k, &i) in wanted.iter().enumerate() {
-                if stop.try_get_untracked().unwrap_or(true) {
-                    let _ = api::request(Request::CancelUpload { job: id.clone() }).await;
-                    let _ = activity.try_set(None);
-                    let _ = busy.try_set(false);
-                    let _ = job.try_set(None);
-                    let _ = plan.try_set(None);
-                    return;
-                }
-                let progress = |bytes: u64| {
-                    sent.set(sent.get() + bytes);
-                    let _ = activity.try_set(Some(format!(
-                        "Uploading {} of {} ({} of {})",
-                        k + 1,
-                        wanted.len(),
-                        upload::megabytes(sent.get()),
-                        upload::megabytes(total)
-                    )));
-                };
-                if let Err(e) = upload::send(&id, i, &files[i as usize], &progress).await {
-                    // Import again to resume; what arrived is kept.
-                    let _ = error.try_set(Some(format!("{e}. Press Import to try again.")));
-                    let _ = activity.try_set(None);
-                    let _ = busy.try_set(false);
-                    return;
-                }
-            }
-            let _ = activity.try_set(Some("Importing…".into()));
-            match api::request(Request::FinishUpload { job: id }).await {
-                Ok(Response::ImportStarted) => {
-                    app.scan_status.set(Some("Import started…".into()));
-                    app.import_open.set(false);
-                }
-                Ok(other) => {
-                    let _ = error.try_set(Some(format!("unexpected response: {other:?}")));
-                }
-                Err(e) => {
-                    let _ = error.try_set(Some(e));
-                }
-            }
-            let _ = activity.try_set(None);
-            let _ = busy.try_set(false);
-        });
-    };
-
-    let run = move |dry_run: bool| {
-        if from.get_untracked() == From::Device {
-            if dry_run {
-                plan_upload();
-            } else {
-                send_upload();
-            }
-            return;
-        }
-        let Some(source) = source() else { return };
         let request = Request::Import {
             source,
             destination: destination.get_untracked(),
             convert_to_dng: convert.get_untracked(),
-            dry_run,
-            agent: agent(),
+            agent: untrack(agent),
         };
-        busy.set(true);
+        starting.set(true);
         error.set(None);
         leptos::task::spawn_local(async move {
-            match api::request(request).await {
-                Ok(Response::ImportPlan(p)) => plan.set(Some(p)),
-                Ok(Response::ImportStarted) => {
+            let answer = api::request(request).await;
+            let _ = starting.try_set(false);
+            match answer {
+                Ok(_) => {
                     app.scan_status.set(Some("Import started…".into()));
                     app.import_open.set(false);
                 }
-                Ok(other) => error.set(Some(format!("unexpected response: {other:?}"))),
-                Err(e) => error.set(Some(e)),
+                Err(e) => {
+                    let _ = error.try_set(Some(e));
+                }
             }
-            busy.set(false);
         });
     };
 
+    // How many Import would bring in, so far as is known.
+    let to_import = move || {
+        if on_device() {
+            up.count(|s| {
+                matches!(
+                    s,
+                    FileState::New | FileState::Waiting | FileState::Failed(_)
+                )
+            })
+        } else {
+            look.with(|l| {
+                l.as_ref()
+                    .map_or(0, |l| l.files.iter().filter(|f| f.new).count())
+            })
+        }
+    };
+    let picked = move || !up.tiles.with(Vec::is_empty);
+    let stopped = move || {
+        up.stage.with(|s| match s {
+            Stage::Stopped(e) => Some(e.clone()),
+            _ => None,
+        })
+    };
+    let sending = move || up.stage.with(|s| *s == Stage::Sending);
+
+    let choose = move |label: &'static str| {
+        view! {
+            <label class="choose" class:off=move || up.begun()>
+                <input type="file" multiple accept=ACCEPT disabled=move || up.begun()
+                    on:change=move |ev| {
+                        let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+                        let files: Vec<web_sys::File> = input
+                            .files()
+                            .map(|l| (0..l.length()).filter_map(|i| l.get(i)).collect())
+                            .unwrap_or_default();
+                        // (So that picking the same ones again counts as a change.)
+                        input.set_value("");
+                        up.choose(files);
+                    } />
+                <span>{label}</span>
+            </label>
+        }
+    };
+    // What the photos picked come to.
+    let device_summary = move || {
+        if up.begun() {
+            return format!("Uploading {}", up.progress());
+        }
+        let have = up.count(|s| *s == FileState::Have);
+        let other = up.count(|s| *s == FileState::Other);
+        let waiting = up.count(|s| *s == FileState::Waiting);
+        let mut text = if waiting > 0 {
+            let all = up.tiles.with(Vec::len);
+            format!("Looking at {} of {all}…", all - waiting)
+        } else {
+            format!("{} new", up.count(FileState::is_wanted))
+        };
+        if have > 0 {
+            text.push_str(&format!(" · {have} already in your library"));
+        }
+        if other > 0 {
+            text.push_str(&format!(" · {other} not a photo or video"));
+        }
+        text
+    };
+
     view! {
-        <div class="modal-backdrop" on:click=move |_| app.import_open.set(false)>
+        // (A tap beside the box is easily made by accident: not with photos picked.)
+        <div class="modal-backdrop" on:click=move |_| if !up.undecided() { close() }>
             <div class="modal import" on:click=|ev| ev.stop_propagation()>
                 <header>
                     <h2>"Import photos"</h2>
-                    <button class="close" title="Close" on:click=move |_| app.import_open.set(false)>"×"</button>
+                    <button class="close" title="Close" on:click=move |_| close()>"×"</button>
                 </header>
                 <div class="import-source">
                     <label for="import-source">"From"</label>
-                    <select id="import-source" disabled=move || busy.get() on:change=move |ev| {
+                    <select id="import-source" disabled=move || starting.get() || up.begun() on:change=move |ev| {
                         let value = event_target_value(&ev);
+                        if up.undecided() {
+                            up.clear();
+                        }
                         from.set(match value.as_str() {
                             "device" => From::Device,
                             v => v.parse::<i64>().map(From::Agent).unwrap_or(From::Server),
                         });
+                        card.set(None);
                         listing.set(None);
-                        plan.set(None);
-                        job.set(None);
-                        error.set(None);
                         browse(None);
                     }>
-                        <option value="" selected=move || from.get() == From::Server>"This server"</option>
+                        <option value="device" selected=on_device>"This device"</option>
+                        <option value="" selected=move || from.get() == From::Server>"The server"</option>
                         {move || app.agents.get().unwrap_or_default().into_iter().map(|a| {
                             let id = a.id;
                             let label = if a.online { a.name.clone() } else { format!("{} (offline)", a.name) };
@@ -271,71 +271,86 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                                 <option value=id.to_string() disabled=!a.online selected=move || from.get() == From::Agent(id)>{label}</option>
                             }
                         }).collect_view()}
-                        <option value="device" selected=move || from.get() == From::Device>"This device (upload)"</option>
                     </select>
                 </div>
-                <Show when=move || from.get() == From::Device>
-                    <div class="browser device-pick">
-                        <label class="choose">
-                            <input type="file" multiple accept=ACCEPT disabled=move || busy.get()
-                                on:change=move |ev| {
-                                    let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
-                                    let files: Vec<web_sys::File> = input
-                                        .files()
-                                        .map(|l| (0..l.length()).filter_map(|i| l.get(i)).collect())
-                                        .unwrap_or_default();
-                                    chosen_summary.set(Some((files.len(), files.iter().map(|f| f.size() as u64).sum())));
-                                    chosen.set_value(files);
-                                    plan_upload();
-                                } />
-                            <span class="primary-ish">"Choose photos and videos…"</span>
-                        </label>
-                        <p class="muted-inline">
-                            {move || match chosen_summary.get() {
-                                Some((n, bytes)) => format!("{n} chosen ({}). Only those your library doesn't have are uploaded.", upload::megabytes(bytes)),
-                                None => "From your camera roll or files. Only photos your library doesn't have are uploaded.".to_owned(),
-                            }}
-                        </p>
-                    </div>
-                </Show>
-                <Show when=move || from.get() != From::Device>
-                <div class="browser">
-                    <div class="crumbs">
-                        <button
-                            disabled=move || listing.with(|l| l.as_ref().is_none_or(|l| l.path.is_none()))
-                            on:click=move |_| {
-                                let parent = listing.with_untracked(|l| l.as_ref().and_then(|l| l.parent.clone()));
-                                browse(parent)
-                            }
-                        >"↑"</button>
-                        <button on:click=move |_| browse(None)>
-                            {move || if agent().is_some() { "Cards & shared folders" } else { "Cards & libraries" }}
-                        </button>
-                        <span class="path">{move || source().unwrap_or_default()}</span>
-                    </div>
-                    <ul class="dir-list">
-                        {move || listing.get().map(|l| {
-                            if l.entries.is_empty() {
-                                return view! { <li class="muted">"No subfolders"</li> }.into_any();
-                            }
-                            l.entries.into_iter().map(|e| {
-                                let path = e.path.clone();
-                                view! {
-                                    <li class="dir" on:click=move |_| browse(Some(path.clone()))>
-                                        <span class="icon">{if e.is_card { "📷" } else if e.is_library { "🗂" } else { "📁" }}</span>
-                                        <span class="name">{e.name.clone()}</span>
-                                        {e.is_card.then(|| view! { <span class="tag">"card"</span> })}
-                                    </li>
-                                }
-                            }).collect_view().into_any()
-                        })}
-                    </ul>
+                <div class="import-body">
+                    <Show when=move || on_device() && !picked()>
+                        <div class="device-pick">
+                            {choose("Choose photos and videos…")}
+                            <p class="muted-inline">"From your camera roll, a card, or a camera plugged in. You'll see which are new before anything is uploaded."</p>
+                        </div>
+                    </Show>
+                    <Show when=move || on_device() && picked()>
+                        <div class="look-summary">
+                            <span>{device_summary}</span>
+                            <Show when=move || !up.begun()>{choose("Choose others…")}</Show>
+                        </div>
+                        <DeviceTiles up=up />
+                    </Show>
+                    <Show when=move || !on_device()>
+                        <div class="browser">
+                            <div class="crumbs">
+                                <button
+                                    disabled=move || listing.with(|l| l.as_ref().is_none_or(|l| l.path.is_none()))
+                                    title="The folder this is in"
+                                    on:click=move |_| {
+                                        let parent = listing.with_untracked(|l| l.as_ref().and_then(|l| l.parent.clone()));
+                                        browse(parent)
+                                    }
+                                >"↑"</button>
+                                <button on:click=move |_| { card.set(None); browse(None) }>
+                                    {move || if agent().is_some() { "Cards & shared folders" } else { "Cards & libraries" }}
+                                </button>
+                                <span class="path">{move || source().unwrap_or_default()}</span>
+                            </div>
+                            <ul class="dir-list" class:short=move || source().is_some()>
+                                {move || listing.get().map(|l| {
+                                    if l.entries.is_empty() {
+                                        return view! { <li class="muted">"No folders inside"</li> }.into_any();
+                                    }
+                                    l.entries.into_iter().map(|e| {
+                                        let (path, is_card) = (e.path.clone(), e.is_card);
+                                        view! {
+                                            <li class="dir" on:click=move |_| {
+                                                if is_card {
+                                                    card.set(Some(path.clone()));
+                                                }
+                                                browse(Some(path.clone()))
+                                            }>
+                                                <span class="icon">{if e.is_card { "📷" } else if e.is_library { "🗂" } else { "📁" }}</span>
+                                                <span class="name">{e.name.clone()}</span>
+                                                {e.is_card.then(|| view! { <span class="tag">"card"</span> })}
+                                            </li>
+                                        }
+                                    }).collect_view().into_any()
+                                })}
+                            </ul>
+                        </div>
+                        <Show when=move || source().is_some()>
+                            <div class="look-summary">
+                                {move || if looking.get() {
+                                    view! { <span>"Looking at the photos here…"</span> }.into_any()
+                                } else if let Some(l) = look.get() {
+                                    view! { <span>{folder_summary(&l)}</span> }.into_any()
+                                } else if error.with(Option::is_none) {
+                                    view! {
+                                        <span>"No photos right here."</span>
+                                        <button on:click=move |_| if let Some(p) = source() { look_into(p) }>"Look in the folders inside"</button>
+                                    }.into_any()
+                                } else {
+                                    ().into_any()
+                                }}
+                            </div>
+                            {move || look.get().map(|l| view! {
+                                <FolderTiles look=l folder=untrack(source).unwrap_or_default() agent=untrack(agent) />
+                            })}
+                        </Show>
+                    </Show>
                 </div>
-                </Show>
                 <div class="import-options">
                     <label>
                         "Into "
-                        <select on:change=move |ev| destination.set(event_target_value(&ev))>
+                        <select disabled=move || up.begun() on:change=move |ev| destination.set(event_target_value(&ev))>
                             {move || app.sidebar.get().map(|s| s.roots.into_iter().map(|r| {
                                 let selected = r == destination.get_untracked();
                                 view! { <option value=r.clone() selected=selected>{r.clone()}</option> }
@@ -344,44 +359,28 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                         " / YYYY / YYYY-MM-DD"
                     </label>
                     <label class="check">
-                        <input type="checkbox" prop:checked=move || convert.get()
+                        <input type="checkbox" prop:checked=move || convert.get() disabled=move || up.begun()
                             on:change=move |ev| convert.set(event_target_checked(&ev)) />
                         " Convert raw files (CR3, NEF, ARW…) to DNG"
                     </label>
                 </div>
-                {move || plan.get().map(|p| view! {
-                    <div class="plan">
-                        <strong>{format!("{} new photo{}", p.to_import, if p.to_import == 1 { "" } else { "s" })}</strong>
-                        {(p.to_convert > 0).then(|| format!(" ({} converted to DNG)", p.to_convert))}
-                        {format!(" · {} already in your library · {} files on source", p.already_in_library, p.found)}
-                        {(from.get_untracked() == From::Device && !p.failed.is_empty()).then(|| format!(" · {} skipped (not photos or videos)", p.failed.len()))}
-                        <ul class="sample">
-                            {p.sample.iter().take(6).map(|(from, to)| view! {
-                                <li><span class="from">{crate::util::base_name(from).to_owned()}</span>" → "{to.clone()}</li>
-                            }).collect_view()}
-                        </ul>
-                        {(!p.failed.is_empty() && from.get_untracked() != From::Device).then(|| view! {
-                            <div class="auth-error">{format!("{} file(s) can't be read", p.failed.len())}</div>
-                        })}
-                    </div>
-                })}
-                {move || activity.get().map(|a| view! { <div class="plan activity">{a}</div> })}
+                <Show when=move || on_device() && stopped().is_some()>
+                    <div class="auth-error">{move || format!("{}. What arrived is in the library.", stopped().unwrap_or_default().trim_end_matches('.'))}</div>
+                </Show>
                 <div class="auth-error">{move || error.get()}</div>
                 <footer>
                     <span class="muted-inline">
-                        {move || listing.get().and_then(|l| l.path.map(|_| {
-                            let here = if l.photo_count > 0 { format!("{} photos here. ", l.photo_count) } else { String::new() };
-                            let note = if agent().is_some() { " Only photos your library doesn't have are copied over." } else { "" };
-                            format!("{here}Imports this folder and everything inside it.{note}")
-                        }))}
+                        {move || (on_device() && up.begun()).then_some(
+                            "Photos show up in the library as they arrive. You can close this and do other things, but keep Safelight open and on screen.",
+                        )}
                     </span>
                     <Show when=move || agent().is_some() && source().is_some()>
                         <button
                             title="Catalog these photos where they are on that computer: previews and metadata come over, the files stay. It's rescanned whenever the computer connects."
-                            disabled=move || busy.get()
+                            disabled=move || starting.get()
                             on:click=move |_| {
                                 let (Some(id), Some(path)) = (agent(), source()) else { return };
-                                busy.set(true);
+                                starting.set(true);
                                 error.set(None);
                                 leptos::task::spawn_local(async move {
                                     match api::request(Request::AddAgentFolder { agent: id, path }).await {
@@ -391,33 +390,174 @@ pub fn ImportDialog(app: App) -> impl IntoView {
                                         }
                                         Err(e) => { let _ = error.try_set(Some(e)); }
                                     }
-                                    let _ = busy.try_set(false);
+                                    let _ = starting.try_set(false);
                                 });
                             }
                         >"Add without copying"</button>
                     </Show>
-                    <Show when=move || from.get() == From::Device && busy.get() && job.with(Option::is_some)>
-                        <button on:click=move |_| stop.set(true)>"Stop"</button>
+                    <Show when=move || on_device() && up.begun()>
+                        <button on:click=move |_| { up.stop(app); app.import_open.set(false); }>"Stop"</button>
                     </Show>
-                    <button
-                        disabled=move || busy.get() || if from.get() == From::Device { chosen_summary.get().is_none() } else { source().is_none() }
-                        on:click=move |_| run(true)
-                    >
-                        {move || if busy.get() { "Checking…" } else { "Preview" }}
-                    </button>
-                    <button
-                        class="primary"
-                        disabled=move || busy.get() || plan.with(|p| p.as_ref().is_none_or(|p| p.to_import == 0))
-                        on:click=move |_| run(false)
-                    >
-                        {move || plan.with(|p| match p {
-                            Some(p) if p.to_import > 0 => format!("Import {} photos", p.to_import),
-                            Some(_) => "Nothing new to import".to_owned(),
-                            None => "Import".to_owned(),
-                        })}
-                    </button>
+                    <Show when=move || on_device() && sending() fallback=move || view! {
+                        <button class="primary"
+                            disabled=move || starting.get() || (to_import() == 0 && !(on_device() && up.begun()))
+                            on:click=move |_| import()
+                        >
+                            {move || match to_import() {
+                                _ if on_device() && up.begun() => "Continue".to_owned(),
+                                0 if on_device() && picked() || look.with(Option::is_some) => "Nothing new to import".to_owned(),
+                                0 => "Import".to_owned(),
+                                n => format!("Import {}", photos(n)),
+                            }}
+                        </button>
+                    }>
+                        <button class="primary" on:click=move |_| close()>"Continue in the background"</button>
+                    </Show>
                 </footer>
             </div>
         </div>
+    }
+}
+
+fn folder_summary(l: &FolderLook) -> String {
+    let new = l.files.iter().filter(|f| f.new).count();
+    let have = l.files.len() - new;
+    if l.files.is_empty() && l.failed.is_empty() {
+        return "No photos here.".into();
+    }
+    let mut text = {
+        let bytes: f64 = l
+            .files
+            .iter()
+            .filter(|f| f.new)
+            .map(|f| f.size as f64)
+            .sum();
+        match new {
+            0 => "Nothing new".to_owned(),
+            n => format!("{n} new ({})", megabytes(bytes)),
+        }
+    };
+    if have > 0 {
+        text.push_str(&format!(" · {have} already in your library"));
+    }
+    if !l.failed.is_empty() {
+        text.push_str(&format!(" · {} can't be read", l.failed.len()));
+    }
+    text
+}
+
+/// A scrolling box of tiles that makes more of them (`shown`) near its end, and says
+/// which is the first in view.
+#[component]
+fn Tiles(
+    shown: RwSignal<usize>,
+    first_in_view: impl Fn(usize) + 'static,
+    children: Children,
+) -> impl IntoView {
+    let node = NodeRef::<html::Div>::new();
+    view! {
+        <div class="tiles" node_ref=node on:scroll=move |_| {
+            let Some(el) = node.get_untracked() else { return };
+            let (top, height) = (el.scroll_top(), el.client_height());
+            if top + 2 * height > el.scroll_height() {
+                shown.update(|n| *n += MORE);
+            }
+            if let Some(tile) = el.first_element_child().and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let (w, h) = (tile.offset_width().max(1), tile.offset_height().max(1));
+                let columns = (el.client_width() / w).max(1);
+                first_in_view((top / h * columns) as usize);
+            }
+        }>{children()}</div>
+    }
+}
+
+/// The files picked on this device.
+#[component]
+fn DeviceTiles(up: Uploads) -> impl IntoView {
+    let shown = RwSignal::new(MORE);
+    view! {
+        <Tiles shown=shown first_in_view=move |i| up.look_from(i)>
+            <For
+                each=move || up.tiles.with(|t| t.iter().take(shown.get()).cloned().collect::<Vec<_>>())
+                key=|t| (t.index, t.name.clone(), t.size as u64)
+                children=|tile: Tile| {
+                    let Tile { name, video, state, picture, .. } = tile;
+                    let (s, title) = (state.clone(), name.clone());
+                    let class = move || s.with(|s| match s {
+                        FileState::Waiting => "tile",
+                        FileState::New => "tile new",
+                        FileState::Have => "tile have",
+                        FileState::Other => "tile other",
+                        FileState::Sending => "tile new sending",
+                        FileState::Sent => "tile sent",
+                        FileState::Failed(_) => "tile failed",
+                    });
+                    let s = state.clone();
+                    let title = move || s.with(|s| match s {
+                        FileState::Have => format!("{title}: already in your library"),
+                        FileState::Failed(e) => format!("{title}: {e}"),
+                        _ => title.clone(),
+                    });
+                    view! {
+                        <div class=class title=title>
+                            {move || picture.get().map(|src| view! { <img src=src alt="" /> })}
+                            <span class="tile-name">{video.then_some("▶ ")}{name}</span>
+                            <TileMark state=Signal::derive(move || state.get()) />
+                        </div>
+                    }
+                }
+            />
+        </Tiles>
+    }
+}
+
+#[component]
+fn TileMark(state: Signal<FileState>) -> impl IntoView {
+    move || {
+        let mark = match state.get() {
+            FileState::Have | FileState::Sent => "✓",
+            FileState::Sending => "↑",
+            FileState::Failed(_) => "!",
+            _ => return None,
+        };
+        Some(view! { <i class="tile-mark">{mark}</i> })
+    }
+}
+
+/// The photos in a folder on the server or a computer.
+#[component]
+fn FolderTiles(look: FolderLook, folder: String, agent: Option<i64>) -> impl IntoView {
+    let shown = RwSignal::new(MORE);
+    // What would come in first.
+    let mut files = look.files;
+    files.sort_by_key(|f| !f.new);
+    let files = StoredValue::new(files);
+    let folder = StoredValue::new(folder);
+    view! {
+        <Tiles shown=shown first_in_view=|_| {}>
+            <For
+                each=move || files.with_value(|f| f.iter().take(shown.get()).cloned().collect::<Vec<_>>())
+                key=|f| f.path.clone()
+                children=move |f: SeenFile| {
+                    let name = crate::util::base_name(&f.path).to_owned();
+                    let video = name
+                        .rsplit_once('.')
+                        .and_then(|(_, x)| MediaKind::from_extension(x))
+                        .is_some_and(MediaKind::is_video);
+                    let src = folder.with_value(|d| source_picture_url(d, &f.path, agent));
+                    // (Loaded as it's scrolled to; without a picture, its name stays.)
+                    let missing = RwSignal::new(false);
+                    view! {
+                        <div class=if f.new { "tile new" } else { "tile have" } title=f.path.clone()>
+                            <Show when=move || !video && !missing.get()>
+                                <img src=src.clone() alt="" loading="lazy" on:error=move |_| missing.set(true) />
+                            </Show>
+                            <span class="tile-name">{video.then_some("▶ ")}{name}</span>
+                            {(!f.new).then(|| view! { <i class="tile-mark">"✓"</i> })}
+                        </div>
+                    }
+                }
+            />
+        </Tiles>
     }
 }

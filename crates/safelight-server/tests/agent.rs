@@ -242,22 +242,36 @@ async fn import_from_a_computer_sends_only_what_is_missing() {
     std::fs::create_dir_all(&staging).unwrap();
     std::fs::write(staging.join(".b.jpg.part"), &big[..1_500_000]).unwrap();
 
-    let import = |dry_run| Request::Import {
-        source: source.clone(),
+    let import = |source: &str| Request::Import {
+        source: source.to_owned(),
         destination: library_path.display().to_string(),
         convert_to_dng: false,
-        dry_run,
         agent: Some(id),
     };
-    send(&mut ws, 1, import(true)).await;
-    let Response::ImportPlan(plan) = response(&mut ws, 1).await else {
+    let look = Request::LookInto {
+        path: source.clone(),
+        agent: Some(id),
+    };
+    send(&mut ws, 1, look.clone()).await;
+    let Response::Look(seen) = response(&mut ws, 1).await else {
         panic!()
     };
-    assert_eq!(plan.found, 4);
-    assert_eq!(plan.to_import, 2, "{plan:?}");
-    assert_eq!(plan.already_in_library, 2);
+    assert_eq!(seen.files.len(), 4);
+    assert_eq!(seen.files.iter().filter(|f| f.new).count(), 2, "{seen:?}");
+    // With pictures of them; only of what's shared.
+    let url = safelight_protocol::source_picture_url(&source, "Day1/a.jpg", Some(id));
+    assert_eq!(
+        get_raw(addr, &url, &[("Cookie", &cookie(&token))]).await.0,
+        200
+    );
+    let library_photo = library_path.display().to_string();
+    let url = safelight_protocol::source_picture_url(&library_photo, "2024/old.jpg", Some(id));
+    assert_eq!(
+        get_raw(addr, &url, &[("Cookie", &cookie(&token))]).await.0,
+        404
+    );
 
-    send(&mut ws, 2, import(false)).await;
+    send(&mut ws, 2, import(&source)).await;
     assert_eq!(response(&mut ws, 2).await, Response::ImportStarted);
     let finished = event(&mut ws, |e| matches!(e, Event::ImportFinished { .. })).await;
     let Event::ImportFinished {
@@ -282,14 +296,13 @@ async fn import_from_a_computer_sends_only_what_is_missing() {
     assert!(!tmp.path().join(".catalog.staging").exists());
 
     // Again: nothing left to send.
-    send(&mut ws, 3, import(true)).await;
-    let Response::ImportPlan(plan) = response(&mut ws, 3).await else {
+    send(&mut ws, 3, look).await;
+    let Response::Look(seen) = response(&mut ws, 3).await else {
         panic!()
     };
-    assert_eq!(plan.to_import, 0);
+    assert!(seen.files.iter().all(|f| !f.new));
 
-    // A corrupt partial upload is refused, not imported. (Day2 alone: the survey of
-    // the whole trip is reused for a while and doesn't know it.)
+    // A corrupt partial upload is refused, not imported.
     write_jpeg(&trip.join("Day2/c.jpg"), 3);
     let day2_source = format!("{source}/Day2");
     let key2 = blake3::hash(format!("{id}\n{day2_source}").as_bytes()).to_hex();
@@ -300,18 +313,7 @@ async fn import_from_a_computer_sends_only_what_is_missing() {
     std::fs::create_dir_all(&staging2).unwrap();
     let c_len = std::fs::metadata(trip.join("Day2/c.jpg")).unwrap().len() as usize;
     std::fs::write(staging2.join(".c.jpg.part"), vec![0u8; c_len / 2]).unwrap();
-    send(
-        &mut ws,
-        4,
-        Request::Import {
-            source: day2_source,
-            destination: library_path.display().to_string(),
-            convert_to_dng: false,
-            dry_run: false,
-            agent: Some(id),
-        },
-    )
-    .await;
+    send(&mut ws, 4, import(&day2_source)).await;
     assert_eq!(response(&mut ws, 4).await, Response::ImportStarted);
     let Event::ImportFinished {
         imported, failed, ..

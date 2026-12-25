@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use safelight_core::{DirListing, FileReading, ListedFile, Organizing, SourceFile};
 
 /// Bump on any incompatible change below.
-pub const AGENT_PROTOCOL: u32 = 6;
+pub const AGENT_PROTOCOL: u32 = 7;
 
 /// First frame on `/agent/pair`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,9 +106,11 @@ pub enum AgentCall {
     /// List a folder (or, with `None`, the starting points: cards and other volumes,
     /// then shared folders). Answered with `Directory`.
     Browse { path: Option<String> },
-    /// Hash every photo and video in `path` (and below) and find when each was taken,
+    /// Every photo and video in `path` (and below), looked at from the start of each,
     /// reporting progress by file. Answered with `Survey`.
     Survey { path: String },
+    /// A small picture of the photo at `path`. Answered with `Picture`.
+    Picture { path: String },
     /// Upload `files` (paths below `folder`, from a survey) on `/agent/upload` for
     /// import `job`. Answered with `Sent` once all were offered.
     Send {
@@ -147,6 +149,8 @@ pub enum AgentReply {
         /// `(path below the folder, why)`.
         failed: Vec<(String, String)>,
     },
+    /// A JPEG (`None`: no picture of it to be had quickly).
+    Picture(Option<Vec<u8>>),
     Sent {
         /// Files now on the server (including ones it already had from an earlier try).
         stored: u64,
@@ -163,18 +167,21 @@ pub enum AgentReply {
 }
 
 /// Agent → server on `/agent/upload`: `Begin`, then per file `File` and (after the
-/// server's `Resume`) its bytes from that offset as `Chunk`s; `Done` at the end.
+/// server's `Resume`) its bytes from that offset as `Chunk`s and the whole file's `Hash`;
+/// `Done` at the end.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UploadUp {
     Begin {
         job: String,
     },
-    /// The next file (its size now; the server knows what content to expect).
+    /// The next file (its size now).
     File {
         rel_path: String,
         size: u64,
     },
     Chunk(Vec<u8>),
+    /// BLAKE3 of the file just sent, all of it.
+    Hash([u8; 32]),
     Done,
 }
 

@@ -204,6 +204,10 @@ pub fn GridBar(app: App, save_view: Callback<()>) -> impl IntoView {
                     <b>{move || crate::filmstrip::source_name(app)}</b>
                     <span>{move || match app.items.with(Vec::len) { 1 => "1 photo".to_owned(), n => format!("{n} photos") }}</span>
                 </button>
+                <Show when=move || api::can_edit().get()>
+                    <button class="bar-btn" aria-label="Upload photos" on:click=move |_| app.import_open.set(true)>
+                        <IconView icon=Icon::Upload /></button>
+                </Show>
                 <button class="bar-btn" aria-label="Search" on:click=move |_| searching.set(true)>
                     <IconView icon=Icon::Search /></button>
             }>

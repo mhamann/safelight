@@ -3,7 +3,7 @@
 
 use leptos::html::Div;
 use leptos::prelude::*;
-use safelight_core::{Flag, GridItem};
+use safelight_core::{Flag, GridItem, PhotoFilter, PhotoId};
 use safelight_protocol::{GRID_EDGE, preview_url};
 
 use crate::state::{App, View};
@@ -94,15 +94,59 @@ pub fn Grid(app: App) -> impl IntoView {
         })
     });
 
-    // Keep the focused photo on screen when it moves via the keyboard.
+    // Photos come and go around what's being looked at (an import, a scan): the first
+    // one in view stays where it is. At the top, new ones show.
+    let anchor = StoredValue::new(None::<(PhotoId, f64, PhotoFilter)>);
+    let note_anchor = move || {
+        let (cols, top) = (layout.get_untracked().0, scroll_top.get_untracked());
+        let height = row_height.get_untracked();
+        let row = ((top - PADDING) / height).floor().max(0.0);
+        let first = app
+            .items
+            .with_untracked(|v| v.get(row as usize * cols).map(|i| i.id));
+        anchor.set_value(
+            first
+                .filter(|_| top > height / 2.0)
+                .map(|id| (id, top - row * height, app.filter_untracked())),
+        );
+    };
     Effect::new(move |_| {
-        let Some(index) = app.focus.get() else { return };
-        if app.view.get() != View::Grid {
+        app.items.track();
+        let Some((id, below, filter)) = anchor.get_value() else {
             return;
+        };
+        // (Another folder or order is another place.)
+        if filter != app.filter_untracked() {
+            anchor.set_value(None);
+            return;
+        }
+        let index = app
+            .items
+            .with_untracked(|v| v.iter().position(|i| i.id == id));
+        if let (Some(index), Some(el)) = (index, scroller.get_untracked()) {
+            let row = index / layout.get_untracked().0;
+            let top = (row as f64 * row_height.get_untracked() + below).round() as i32;
+            if (el.scroll_top() - top).abs() > 1 {
+                el.set_scroll_top(top);
+            }
+        }
+    });
+
+    // Keep the focused photo on screen when it moves via the keyboard. (Not when others
+    // came in before it: it's the same photo.)
+    Effect::new(move |was: Option<Option<(PhotoId, View)>>| {
+        let view = app.view.get();
+        let index = app.focus.get();
+        let now = index
+            .and_then(|i| app.items.with_untracked(|v| v.get(i).map(|i| i.id)))
+            .map(|id| (id, view));
+        let Some(index) = index else { return now };
+        if view != View::Grid || was == Some(now) {
+            return now;
         }
         let cols = layout.get().0;
         let Some(el) = scroller.get_untracked() else {
-            return;
+            return now;
         };
         let row_top = (index / cols) as f64 * row_height.get() + PADDING;
         let row_bottom = row_top + row_height.get();
@@ -112,6 +156,7 @@ pub fn Grid(app: App) -> impl IntoView {
         } else if row_bottom > top + height {
             el.set_scroll_top((row_bottom - height + PADDING) as i32);
         }
+        now
     });
 
     view! {
@@ -121,6 +166,7 @@ pub fn Grid(app: App) -> impl IntoView {
             on:scroll=move |_| {
                 if let Some(el) = scroller.get_untracked() {
                     scroll_top.set(el.scroll_top() as f64);
+                    note_anchor();
                 }
             }
         >

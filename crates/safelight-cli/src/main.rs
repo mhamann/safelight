@@ -1007,9 +1007,11 @@ fn run(cli: Cli) -> Result<()> {
                 dry_run,
                 scan: ScanOptions::default(),
             };
-            let report = cat.import_from(&source, &opts, &mut |done, total| {
-                bar.set_length(total);
-                bar.set_position(done);
+            let report = cat.import_from(&source, &opts, &mut |step| {
+                if let safelight_catalog::ImportStep::Done { done, total } = step {
+                    bar.set_length(total);
+                    bar.set_position(done);
+                }
             })?;
             bar.finish_and_clear();
             if dry_run {

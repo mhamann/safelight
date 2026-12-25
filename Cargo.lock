@@ -5840,6 +5840,7 @@ name = "safelight-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "directories",
  "futures-util",
  "notify",
@@ -6036,6 +6037,7 @@ dependencies = [
  "chrono",
  "console_error_panic_hook",
  "futures-channel",
+ "futures-util",
  "js-sys",
  "leptos",
  "safelight-core",

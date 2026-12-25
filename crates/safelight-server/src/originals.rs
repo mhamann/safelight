@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use safelight_catalog::originals::Originals;
-use safelight_protocol::agent::{AgentCall, AgentReply, SourceFile};
+use safelight_protocol::agent::{AgentCall, AgentReply};
 
 use crate::AppState;
-use crate::remote_import::{Sender, Upload};
+use crate::remote_import::{Upload, Wanted};
 
 /// Disk budget for fetched originals.
 pub const DEFAULT_CAP_BYTES: u64 = 20 << 30;
@@ -125,21 +125,17 @@ impl AppState {
         let now_ns = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as i64);
-        let wanted = SourceFile {
-            rel_path: name.to_owned(),
+        let wanted = Wanted {
             size,
+            hash: Some(hash),
             mtime_ns: now_ns,
-            hash,
-            date: None,
         };
         let upload = Arc::new(Upload::new(
-            Sender::Agent(agent),
+            agent,
             dir.clone(),
-            &[&wanted],
-            Vec::new(),
+            [(name.to_owned(), wanted)].into(),
+            None,
             format!("Fetching {name} from {computer}"),
-            "",
-            false,
         ));
         let job = crate::auth::new_token();
         self.agents

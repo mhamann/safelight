@@ -83,6 +83,10 @@ pub struct App {
     /// Photo to focus once it appears in the grid (from a deep link).
     pub pending_focus: RwSignal<Option<PhotoId>>,
     pub import_open: RwSignal<bool>,
+    /// An import under way on the server: what to say, and how far it is (0–1).
+    pub importing: RwSignal<Option<(String, f64)>>,
+    /// Photos being uploaded from this device.
+    pub uploads: crate::upload::Uploads,
     /// Develop: show the unedited version (`\\`).
     pub before: RwSignal<bool>,
     /// Copied develop settings (⌘⇧C), pasted with ⌘⇧V.
@@ -184,6 +188,8 @@ impl App {
             loading: RwSignal::new(false),
             pending_focus: RwSignal::new(None),
             import_open: RwSignal::new(false),
+            importing: RwSignal::new(None),
+            uploads: crate::upload::Uploads::new(),
             before: RwSignal::new(false),
             clipboard: RwSignal::new(None),
             develop_reload: RwSignal::new(0),
@@ -667,6 +673,10 @@ impl App {
                     .set(Some(format!("Scanning {name}: {done} / {total}")));
             }
             Event::ImportProgress { done, total } => {
+                self.importing.set(Some((
+                    format!("Importing {done} of {total}"),
+                    done as f64 / total.max(1) as f64,
+                )));
                 self.scan_status
                     .set(Some(format!("Importing: {done} / {total}")));
             }
@@ -677,6 +687,7 @@ impl App {
                 failed,
                 error,
             } => {
+                self.importing.set(None);
                 let text = match error {
                     Some(e) => format!("Import failed: {e}"),
                     None => {
@@ -693,6 +704,10 @@ impl App {
                         t
                     }
                 };
+                // (Touch layouts keep the status in the library drawer, closed.)
+                if self.form.get_untracked().touch {
+                    crate::shell::notify(*self, text.clone(), None);
+                }
                 self.scan_status.set(Some(text));
                 let app = *self;
                 crate::util::set_timeout(8000, move || app.scan_status.set(None));

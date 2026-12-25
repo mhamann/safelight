@@ -19,7 +19,7 @@ pub mod agent;
 pub use agent::AgentInfo;
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 40;
+pub const PROTOCOL_VERSION: u32 = 41;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;
@@ -106,16 +106,20 @@ pub enum Request {
         path: Option<String>,
         agent: Option<i64>,
     },
-    /// Import from `source` into `destination` (`YYYY/YYYY-MM-DD/` below it). A dry
-    /// run answers with an [`ImportPlan`]; a real import runs in the background and
-    /// reports through events.
+    /// The photos in folder `path` and those inside it (on the server, or a paired
+    /// computer), and which are new to the library. Only the start of each is read.
+    /// Answered with `Look`; pictures of them come from [`source_picture_url`].
+    LookInto {
+        path: String,
+        agent: Option<i64>,
+    },
+    /// Import what's new in `source` into `destination` (`YYYY/YYYY-MM-DD/` below it), in
+    /// the background: photos show up as they come, and events report how it goes.
     Import {
         source: String,
         destination: String,
         convert_to_dng: bool,
-        dry_run: bool,
-        /// `source` is on this paired computer: only photos the library doesn't have are
-        /// copied over, then imported as usual.
+        /// `source` is on this paired computer.
         agent: Option<i64>,
     },
     /// Current edit for a photo, plus what the sliders need (as-shot white balance).
@@ -223,20 +227,26 @@ pub enum Request {
         id: PhotoId,
         lens: bool,
     },
-    /// Upload from this browser (a phone's camera roll...): the chosen files, hashed
-    /// by the page. Answered with `UploadPlan`; then PUT each wanted file's bytes to
-    /// [`upload_url`] and send `FinishUpload`.
-    PlanUpload {
-        files: Vec<UploadFile>,
+    /// Which of these files the library has already, going by each one's size and the
+    /// BLAKE3 of its first [`peek::HEAD`] bytes. Answered with `Have`.
+    HaveFiles {
+        files: Vec<(u64, [u8; 32])>,
+    },
+    /// Upload photos from this browser (a phone's camera roll...): about `files` of them,
+    /// `bytes` in all. Answered with `UploadStarted`; then PUT each file in parts to
+    /// [`UploadPart::url`]. They're imported as they arrive.
+    StartUpload {
+        files: u32,
+        bytes: u64,
         destination: String,
         convert_to_dng: bool,
     },
-    /// Everything wanted was sent (or given up on): import it. Answered with
-    /// `ImportStarted`; progress and the outcome arrive as import events.
+    /// Everything was sent. Answered with `ImportStarted`; the outcome arrives as an
+    /// import event.
     FinishUpload {
         job: String,
     },
-    /// Give up on an upload, discarding what arrived.
+    /// Stop an upload. What arrived whole is in the library (or about to be).
     CancelUpload {
         job: String,
     },
@@ -289,13 +299,10 @@ pub enum Response {
     },
     Sessions(Vec<DeviceSession>),
     Agents(Vec<AgentInfo>),
-    UploadPlan {
+    /// Answer to `HaveFiles`, in the same order.
+    Have(Vec<bool>),
+    UploadStarted {
         job: String,
-        /// Indices (into `PlanUpload.files`) of the files to send.
-        wanted: Vec<u32>,
-        already_in_library: u64,
-        /// Not photos or videos Safelight knows.
-        skipped: u64,
     },
     AgentPaired {
         id: i64,
@@ -315,7 +322,7 @@ pub enum Response {
     },
     ScanStarted,
     Directory(DirListing),
-    ImportPlan(ImportPlan),
+    Look(FolderLook),
     ImportStarted,
     Develop(DevelopInfo),
     /// Answer to `ImportPresets`.
@@ -491,37 +498,91 @@ pub fn settings_from_query(q: &str) -> Option<DevelopSettings> {
     settings_query::from_query(q)
 }
 
-/// A file chosen for upload in the browser.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UploadFile {
-    pub name: String,
+/// Part of a file uploaded from a browser. Answers to its `PUT`:
+/// - 200, with the bytes now held: send more.
+/// - 201: that was the end, and the file arrived whole.
+/// - 409, with the bytes held: `offset` isn't where it is.
+/// - 422: the file arrived different from its hash; send it again.
+/// - 404: no such upload (it was idle for long, or the server restarted): start another.
+/// - 410: cancelled.
+/// - 503, with why: what arrived can't be imported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UploadPart<'a> {
+    pub job: &'a str,
+    /// Which of the files, as the page numbers them.
+    pub index: u32,
+    /// Where in the file this goes. 0 begins it (again).
+    pub offset: u64,
+    pub name: &'a str,
     pub size: u64,
-    /// BLAKE3 of the whole file.
-    pub hash: [u8; 32],
-    /// The file's modification time, ms since the epoch.
+    /// The file's modification time, ms since the epoch (0: unknown).
     pub modified_ms: i64,
+    /// With the last part: BLAKE3 of the whole file.
+    pub hash: Option<[u8; 32]>,
 }
 
-/// Where a browser upload's file `index` is sent: `PUT` its bytes from `offset` in
-/// chunks. Answers: 200 with the bytes now held (send more), 201 once it's complete and
-/// verified, 409 with the bytes held when `offset` doesn't match them (resume from
-/// there), 422 when the content didn't match its hash.
-pub fn upload_url(job: &str, index: u32, offset: u64) -> String {
-    format!("/upload/{job}/{index}?offset={offset}")
+impl UploadPart<'_> {
+    pub fn url(&self) -> String {
+        let mut url = format!(
+            "/upload/{}/{}?offset={}&size={}&modified={}&name={}",
+            self.job,
+            self.index,
+            self.offset,
+            self.size,
+            self.modified_ms,
+            query_value(self.name)
+        );
+        if let Some(hash) = self.hash {
+            url.push_str("&hash=");
+            url.extend(hash.iter().map(|b| format!("{b:02x}")));
+        }
+        url
+    }
 }
 
 /// Bytes per upload request.
 pub const UPLOAD_CHUNK: u64 = 8 << 20;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ImportPlan {
-    pub found: u64,
-    pub to_import: u64,
-    pub to_convert: u64,
-    pub already_in_library: u64,
-    /// A sample of `(source, destination)` pairs.
-    pub sample: Vec<(String, String)>,
+/// Answer to `LookInto`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FolderLook {
+    pub files: Vec<SeenFile>,
+    /// `(path, why)` for those that couldn't be read.
     pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeenFile {
+    /// Below the folder looked into, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    /// Not in the library yet (or not twice, for copies in the folder).
+    pub new: bool,
+}
+
+/// A small picture of `path`, a photo in `folder` (from [`Request::LookInto`]).
+pub fn source_picture_url(folder: &str, path: &str, agent: Option<i64>) -> String {
+    let mut url = format!(
+        "/source-picture?folder={}&path={}",
+        query_value(folder),
+        query_value(path)
+    );
+    if let Some(agent) = agent {
+        url.push_str(&format!("&agent={agent}"));
+    }
+    url
+}
+
+/// `text` as it goes into a URL's query.
+fn query_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

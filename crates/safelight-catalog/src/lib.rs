@@ -38,7 +38,9 @@ pub mod xmp;
 pub use develop::{HistoryEntry, Preset, PresetImportReport, Snapshot};
 pub use exclude::ExclusionImpact;
 pub use export::{ExportFormat, ExportOptions, Exported};
-pub use import::{ImportOptions, ImportReport, RemotePlan, Survey, survey};
+pub use import::{
+    Head, ImportOptions, ImportReport, ImportStep, Survey, head_of, small_picture, survey,
+};
 pub use lightroom::{LightroomImportOptions, LightroomImportReport};
 pub use safelight_core as core;
 pub use scan::{
@@ -77,6 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/010_roles.sql"),
     include_str!("../migrations/011_agents.sql"),
     include_str!("../migrations/012_pending_sidecars.sql"),
+    include_str!("../migrations/013_source_heads.sql"),
 ];
 
 /// A top-level folder Safelight watches.

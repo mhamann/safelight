@@ -63,7 +63,6 @@ async fn browse_plan_and_import_a_card() {
             source: card.clone(),
             destination: "/tmp".into(),
             convert_to_dng: false,
-            dry_run: true,
             agent: None,
         },
     )
@@ -76,25 +75,33 @@ async fn browse_plan_and_import_a_card() {
         other => panic!("{other:?}"),
     }
 
-    // Dry run: plan only.
-    let import = |dry_run| Request::Import {
+    // What's there, before importing anything.
+    let look = Request::LookInto {
+        path: card.clone(),
+        agent: None,
+    };
+    send(&mut ws, 3, look).await;
+    let Response::Look(look) = response(&mut ws, 3).await else {
+        panic!()
+    };
+    assert_eq!(look.files.len(), 3);
+    assert_eq!(look.files.iter().filter(|f| f.new).count(), 2);
+    let url = safelight_protocol::source_picture_url(&card, &look.files[0].path, None);
+    assert_eq!(
+        get_raw(addr, &url, &[("Cookie", &cookie(&token))]).await.0,
+        200
+    );
+    assert_eq!(get_raw(addr, &url, &[("Cookie", &cookie(""))]).await.0, 401);
+
+    let import = Request::Import {
         source: card.clone(),
         destination: library.clone(),
         convert_to_dng: true,
-        dry_run,
         agent: None,
     };
-    send(&mut ws, 3, import(true)).await;
-    let Response::ImportPlan(plan) = response(&mut ws, 3).await else {
-        panic!()
-    };
-    assert_eq!(
-        (plan.found, plan.to_import, plan.already_in_library),
-        (3, 2, 1)
-    );
 
     // Real import runs in the background and reports via events.
-    send(&mut ws, 4, import(false)).await;
+    send(&mut ws, 4, import.clone()).await;
     assert_eq!(response(&mut ws, 4).await, Response::ImportStarted);
     let done = event(&mut ws, |e| matches!(e, Event::ImportFinished { .. })).await;
     assert!(
@@ -120,7 +127,7 @@ async fn browse_plan_and_import_a_card() {
     assert_eq!(sidebar.roots, std::slice::from_ref(&library));
 
     // Importing the same card again changes nothing.
-    send(&mut ws, 6, import(false)).await;
+    send(&mut ws, 6, import).await;
     response(&mut ws, 6).await;
     let again = event(&mut ws, |e| matches!(e, Event::ImportFinished { .. })).await;
     assert!(
