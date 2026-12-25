@@ -112,7 +112,7 @@ offered, nothing else is), and keep it connected with `safelight agent run`, or 
 background with `safelight service install --agent` (on Windows that starts it when you
 log in; add `--at-boot`, in an administrator terminal, for a Windows service that runs
 from startup). In the
-Import dialog, "From" now lists that computer: browse it, Preview, Import. Only photos
+Import dialog, "From" now lists that computer: browse it, see what is new, Import. Only photos
 the library doesn't have are copied over, resumably and checked by hash.
 
 "Add without copying" instead keeps a folder's photos on that computer: previews and
