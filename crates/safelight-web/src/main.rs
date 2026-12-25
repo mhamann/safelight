@@ -18,6 +18,7 @@ mod masks_view;
 mod panels;
 mod spots_view;
 mod state;
+mod touch_slider;
 mod upload;
 mod util;
 mod zoom_view;

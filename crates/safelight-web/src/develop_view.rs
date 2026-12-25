@@ -890,6 +890,9 @@ pub fn DevelopView(app: App) -> impl IntoView {
         ),
     };
 
+    let panel = NodeRef::<leptos::html::Aside>::new();
+    crate::touch_slider::use_touch_sliders(panel);
+
     let slider = move |label: &'static str,
                        min: f32,
                        max: f32,
@@ -1009,7 +1012,7 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     <div class="develop-loading">"Loading…"</div>
                 </Show>
             </div>
-            <aside class="develop-panel">
+            <aside class="develop-panel" node_ref=panel>
                 <HistogramView histogram=histogram />
                 <h3>"Crop"
                     <button class="mini" title="Crop & straighten (R)" class:on=move || app.crop_mode.get()

@@ -1706,6 +1706,23 @@ runs `safelight agent`, which dials out to the server over Tailscale. Order deci
       permissions, restart crashed services or report changes in subfolders on macOS,
       so those three are unverified until it runs on a real Windows PC.
 
+### Slice AY: scrolling past sliders on a phone ✅
+
+- [x] The browser's sliders take a touch as soon as it lands, so a swipe to scroll
+      Develop's panel changed whatever slider it started on (Contrast 0 → 77 in
+      Chrome). On touch screens (`pointer: coarse`) the inputs in the Develop panel and
+      the Inspector no longer take touches; `touch_slider.rs` moves a slider only after
+      a clearly sideways drag (10 px, and 1.5× more across than down), by as much as
+      the finger moves from there, so it never jumps to the finger. The whole labeled
+      row can be dragged. Once sliding, the panel doesn't scroll; a touch the browser
+      takes back puts the slider back.
+- [x] The tone curve blocked scrolling and got a point wherever it was touched: now a
+      tap adds one, dragging a point moves it, and any other swipe scrolls.
+- [x] Checked in Chrome with touch emulation: vertical, off-thumb and diagonal swipes
+      scroll and change nothing, taps and wobbles do nothing, sideways drags slide
+      (also when they drift vertically later), the curve as above; a mouse on a desktop
+      works as before.
+
 ### Later in this stage
 
 - Trying it on a real Windows PC, with a real Tailscale key, and uploading from a real

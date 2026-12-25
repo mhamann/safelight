@@ -2,7 +2,6 @@ use chrono::NaiveDateTime;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
-/// Run `f` once after `ms` milliseconds.
 /// Resolve after `ms` milliseconds.
 pub async fn sleep(ms: u32) {
     let (tx, rx) = futures_channel::oneshot::channel::<()>();
@@ -12,6 +11,7 @@ pub async fn sleep(ms: u32) {
     let _ = rx.await;
 }
 
+/// Run `f` once after `ms` milliseconds.
 pub fn set_timeout(ms: i32, f: impl FnOnce() + 'static) {
     let cb = Closure::once_into_js(f);
     if let Some(w) = web_sys::window() {

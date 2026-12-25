@@ -96,7 +96,19 @@ pub fn CurveEditor(
     let channel = RwSignal::new(Channel::Master);
     // Index (in the sorted points) of the point being dragged.
     let dragging = StoredValue::new(None::<usize>);
+    // A touch off the points: a tap (adds a point) or the start of a scroll.
+    let tap = StoredValue::new(None::<(f64, f64)>);
     let svg = NodeRef::<leptos::svg::Svg>::new();
+    // The panel scrolls under a finger on the curve, except while it drags a point.
+    let listeners = StoredValue::new_local(crate::touch_slider::Listeners::new());
+    Effect::new(move |_| {
+        if let Some(el) = svg.get() {
+            let el: web_sys::Element = el.unchecked_into();
+            listeners.set_value(crate::touch_slider::hold_scroll_while(&el, move || {
+                dragging.try_get_value().flatten().is_some()
+            }));
+        }
+    });
 
     // Pointer → curve coordinates (0–1, y up).
     let to_curve = move |ev: &web_sys::PointerEvent| -> Option<(f32, f32)> {
@@ -118,6 +130,7 @@ pub fn CurveEditor(
     };
     let on_down = move |ev: web_sys::PointerEvent| {
         let Some((x, y)) = to_curve(&ev) else { return };
+        tap.set_value(None);
         ev.prevent_default();
         if let Some(el) = svg.get_untracked() {
             let el: web_sys::Element = el.unchecked_into();
@@ -130,6 +143,10 @@ pub fn CurveEditor(
             .position(|p| (p[0] - x).abs() < 0.04 && (p[1] - y).abs() < 0.06);
         match near {
             Some(i) => dragging.set_value(Some(i)),
+            // Maybe a scroll: a touch adds a point only once it's lifted (`on_up`).
+            None if ev.pointer_type() == "touch" => {
+                tap.set_value(Some((ev.client_x() as f64, ev.client_y() as f64)));
+            }
             None => {
                 if pts.iter().any(|p| (p[0] - x).abs() < MIN_GAP) {
                     return;
@@ -166,7 +183,26 @@ pub fn CurveEditor(
             c[i] = [x, y];
         });
     };
-    let on_up = move |_| dragging.set_value(None);
+    let on_up = move |ev: web_sys::PointerEvent| {
+        dragging.set_value(None);
+        let Some((x0, y0)) = tap.get_value() else {
+            return;
+        };
+        tap.set_value(None);
+        let still = (ev.client_x() as f64 - x0).abs() < crate::touch_slider::SLOP
+            && (ev.client_y() as f64 - y0).abs() < crate::touch_slider::SLOP;
+        let Some((x, y)) = to_curve(&ev).filter(|_| still) else {
+            return;
+        };
+        let pts = settings.with_untracked(|s| points_or_diagonal(channel.get_untracked().get(s)));
+        if pts.iter().all(|p| (p[0] - x).abs() >= MIN_GAP) {
+            edit(&|c| c.push([x, y]));
+        }
+    };
+    let on_cancel = move |_| {
+        dragging.set_value(None);
+        tap.set_value(None);
+    };
     let on_dblclick = move |ev: web_sys::MouseEvent| {
         // Double-click a middle point to remove it.
         let Some(el) = svg.get_untracked() else {
@@ -203,7 +239,7 @@ pub fn CurveEditor(
             </div>
             <svg node_ref=svg viewBox=format!("0 0 {SIZE} {SIZE}") class="curve-svg"
                 on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up
-                on:dblclick=on_dblclick>
+                on:pointercancel=on_cancel on:dblclick=on_dblclick>
                 <path class="curve-grid" d=format!(
                     "M{q},0 V{SIZE} M{h},0 V{SIZE} M{t},0 V{SIZE} M0,{q} H{SIZE} M0,{h} H{SIZE} M0,{t} H{SIZE}",
                     q = SIZE / 4.0, h = SIZE / 2.0, t = SIZE * 0.75) />

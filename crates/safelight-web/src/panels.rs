@@ -394,6 +394,8 @@ fn folder_items(
 
 #[component]
 pub fn Inspector(app: App) -> impl IntoView {
+    let panel = NodeRef::<leptos::html::Aside>::new();
+    crate::touch_slider::use_touch_sliders(panel);
     let keyword_input = RwSignal::new(String::new());
     // Merge to HDR: the selected raws (2–9), and how the last merge went.
     let hdr_status = RwSignal::new(None::<String>);
@@ -479,7 +481,7 @@ pub fn Inspector(app: App) -> impl IntoView {
     let collection_input = RwSignal::new(String::new());
 
     view! {
-        <aside class="inspector">
+        <aside class="inspector" node_ref=panel>
             {move || {
                 let Some(d) = app.detail.get() else {
                     return view! { <div class="muted">"No photo selected"</div> }.into_any();

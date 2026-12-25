@@ -510,6 +510,13 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 /* ---------- phones (and the installed app on them) ---------- */
 .phone-only, .drawer-backdrop { display: none; }
 .thumb, .strip-cell, .develop-image, button { touch-action: manipulation; }
+/* On touch screens a slider in a scrolling panel doesn't take touches itself (it would
+   grab a swipe meant to scroll): touch_slider.rs moves it on a sideways drag. */
+@media (pointer: coarse) {
+  .develop-panel input[type=range], .inspector input[type=range] { pointer-events: none; }
+  .develop-panel, .inspector { touch-action: pan-y; }
+  .curve-svg { touch-action: pan-y; }
+}
 @media (max-width: 900px) {
   html, body { overscroll-behavior: none; }
   .app, .app.develop-mode, .app.loupe-mode { grid-template-columns: minmax(0, 1fr); height: 100dvh; }
