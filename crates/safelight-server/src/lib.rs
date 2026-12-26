@@ -1261,6 +1261,7 @@ pub async fn serve_on(
     external::spawn(state.clone());
     let left = state.clone();
     tokio::spawn(async move { left.import_left_behind().await });
+    state.refresh_stale_previews();
     if config.scan_on_start {
         let _ = state.start_rescan();
     }

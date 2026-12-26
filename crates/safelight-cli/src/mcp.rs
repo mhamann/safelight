@@ -632,8 +632,14 @@ fn set_develop(cat: &mut Catalog, args: &Value) -> Result<Value> {
         };
         let mut v = serde_json::to_value(&current)?;
         merge(&mut v, changes);
-        let next: safelight_pipeline::DevelopSettings = serde_json::from_value(v)
+        let mut next: safelight_pipeline::DevelopSettings = serde_json::from_value(v)
             .context("the changes don't make a valid edit (see get_develop for the shape)")?;
+        // Changing the profile picks its current version, as in Develop.
+        if next.profile != current.profile && next.process == current.process {
+            let (profile, look) = (next.profile, next.look.take());
+            next.profile = current.profile;
+            next.choose_profile(profile, look);
+        }
         changed.extend(cat.set_develop(&[id], &next, Some(&label))?);
     }
     refresh_previews(cat, &changed)?;

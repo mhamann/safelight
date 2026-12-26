@@ -494,7 +494,7 @@ pub struct LinearDng<'a> {
 }
 
 /// A scene-linear image (camera RGB of the reference raw's camera, 0–1, its
-/// `color.baseline_exposure` recorded) as a linear DNG carrying the reference raw's
+/// exposure recorded) as a linear DNG carrying the reference raw's
 /// camera, color matrices, white balance and metadata.
 pub fn write_linear_dng(
     reference_raw: Arc<Vec<u8>>,
@@ -576,7 +576,8 @@ pub fn write_linear_dng(
         dng.root_ifd_mut()
             .add_tag(ExifTag::Orientation, raw.orientation.to_u16());
     }
-    let baseline = s.color.baseline_exposure;
+    // (With the tag, readers don't look the camera up.)
+    let baseline = s.color.baseline_exposure + s.color.model_exposure;
     dng.root_ifd_mut().add_tag(
         DngTag::BaselineExposure,
         SRational::new((baseline * 1000.0).round() as i32, 1000),

@@ -211,7 +211,7 @@ pub fn adaptive_tone(scene: &SceneImage, white_balance: WhiteBalance) -> crate::
     let base = DevelopSettings {
         white_balance,
         profile: crate::develop::ProfileChoice::Camera,
-        process: 2,
+        process: crate::develop::CURRENT_PROCESS,
         ..Default::default()
     };
     let t = auto_tone(scene, &base);
@@ -312,6 +312,7 @@ mod tests {
                 xyz_to_cam: color::invert(&color::SRGB_TO_XYZ).unwrap(),
                 as_shot,
                 baseline_exposure: 0.0,
+                model_exposure: 0.0,
                 display_referred: false,
                 profile: None,
             },

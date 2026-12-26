@@ -19,7 +19,7 @@ pub mod agent;
 pub use agent::AgentInfo;
 
 /// Bump on any incompatible change to the types below.
-pub const PROTOCOL_VERSION: u32 = 41;
+pub const PROTOCOL_VERSION: u32 = 42;
 
 /// Preview sizes the server generates (long edge, px).
 pub const GRID_EDGE: u32 = 512;

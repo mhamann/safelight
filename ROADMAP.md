@@ -1790,6 +1790,26 @@ end said an import was already running, and there was nothing to do but watch.
 - Not kept on the phone first (reading once made that unnecessary). A page can't go on
   once the phone locks or another app is in front: that takes a native app.
 
+### Slice BB: as bright as Lightroom
+
+Unedited raws came out about 1.5 stops darker than the camera's JPEG (median of 40 from a
+T5i): they were on Safelight's own profile, which didn't open the mid-tones (0.9 EV), and
+CR2s say nothing about the exposure Lightroom adds for the camera (0.35 EV). The rest is
+mostly the camera's Auto Lighting Optimizer, which Lightroom doesn't apply either.
+
+- [x] **The camera's profile is the default** where there is one.
+- [x] **Safelight's own profile** uses Camera Raw's default curve: within about 0.1 EV of
+      Adobe Standard on 16 photos from three cameras.
+- [x] **Per-camera exposure** (`safelight-pipeline::baseline`): 280 bodies from RAWmakase's
+      MIT-licensed table, the make's median for others. Adobe's Canon values follow the
+      white level, so one number per body gives all eight Lightroom wrote for the T5i.
+      Converted DNGs record it (`BaselineExposure`), and ones converted before get it too.
+- [x] **Process version 3**, so saved edits look as they did. Copying a Lightroom edit onto
+      a new photo doesn't bring the old brightness along.
+- [x] Previews of unedited raws are made again in the background after the update.
+- Not covered: Fujifilm's DR200/DR400 and Canon's Highlight Tone Priority, which expose
+  darker on purpose.
+
 ### Later in this stage
 
 - Trying it on a real Windows PC, with a real Tailscale key, and uploading from a real

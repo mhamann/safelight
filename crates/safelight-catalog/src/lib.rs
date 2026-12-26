@@ -80,6 +80,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/011_agents.sql"),
     include_str!("../migrations/012_pending_sidecars.sql"),
     include_str!("../migrations/013_source_heads.sql"),
+    include_str!("../migrations/014_stale_previews.sql"),
 ];
 
 /// A top-level folder Safelight watches.

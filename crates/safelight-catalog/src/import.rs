@@ -109,14 +109,24 @@ fn to_dng(data: Arc<Vec<u8>>, name: &str) -> std::result::Result<Vec<u8>, String
     use rawler::dng::convert::{ConvertParams, convert_raw_source};
     let params = ConvertParams {
         embedded: false,
-        software: concat!("Safelight ", env!("CARGO_PKG_VERSION")).into(),
+        software: format!(
+            "{} {}",
+            safelight_pipeline::raw::SOFTWARE,
+            env!("CARGO_PKG_VERSION")
+        ),
         ..Default::default()
     };
+    let exposure = safelight_pipeline::raw::exposure_to_record(data.clone());
     let source = rawler::rawsource::RawSource::new_from_shared_vec(data);
     let mut out = Cursor::new(Vec::new());
     convert_raw_source(&source, &mut out, name, &params)
         .map_err(|e| format!("DNG conversion: {e}"))?;
-    Ok(out.into_inner())
+    let dng = out.into_inner();
+    // As Adobe's converter does: how much brighter this camera's files are to be shown.
+    Ok(match exposure {
+        Some(ev) => safelight_pipeline::raw::record_exposure(dng.clone(), ev).unwrap_or(dng),
+        None => dng,
+    })
 }
 
 fn prepare(

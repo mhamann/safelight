@@ -876,9 +876,13 @@ impl Catalog {
                             "UPDATE photos SET preview_edge = ?2 WHERE id = ?1",
                             params![id, m.preview_edge],
                         )?;
+                        conn.execute("DELETE FROM stale_previews WHERE photo_id = ?1", [id])?;
                         report.rebuilt += 1;
                     }
-                    Ok(m) => report.failed.push((path, m.warnings.join("; "))),
+                    Ok(m) => {
+                        conn.execute("DELETE FROM stale_previews WHERE photo_id = ?1", [id])?;
+                        report.failed.push((path, m.warnings.join("; ")))
+                    }
                     Err(e) if !path.exists() => {
                         let _ = e;
                         report.skipped_missing += 1;
@@ -892,6 +896,16 @@ impl Catalog {
         result?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(report)
+    }
+
+    /// Up to `limit` photos whose previews are out of date (their default look changed),
+    /// with ids above `after`.
+    pub fn stale_previews(&self, after: i64, limit: usize) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT photo_id FROM stale_previews WHERE photo_id > ?1 ORDER BY photo_id LIMIT ?2",
+        )?;
+        let ids = stmt.query_map(params![after, limit as i64], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 }
 

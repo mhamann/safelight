@@ -1330,18 +1330,18 @@ pub fn DevelopView(app: App) -> impl IntoView {
                             ),
                         };
                         last_label.set("Profile".into());
-                        settings.update(|s| {
-                            s.profile = choice;
-                            s.look = look;
-                        });
+                        settings.update(|s| s.choose_profile(choice, look));
                     }>
                         <option value="safelight"
-                            selected=move || settings.with(|s| s.profile == ProfileChoice::Safelight)>
+                            // (Also what a photo without a camera profile gets.)
+                            selected=move || settings.with(|s| s.profile == ProfileChoice::Safelight
+                                || (s.look.is_none() && info.with(|i| i.as_ref().is_some_and(|d| d.profile_name.is_none()))))>
                             "Safelight"
                         </option>
                         <option value="camera"
                             disabled=move || info.with(|i| i.as_ref().is_none_or(|d| d.profile_name.is_none()))
-                            selected=move || settings.with(|s| s.profile == ProfileChoice::Camera && s.look.is_none())>
+                            selected=move || settings.with(|s| s.profile == ProfileChoice::Camera && s.look.is_none())
+                                && info.with(|i| i.as_ref().is_none_or(|d| d.profile_name.is_some()))>
                             {move || info.with(|i| i.as_ref().and_then(|d| d.profile_name.clone()))
                                 .unwrap_or_else(|| "Camera (none)".to_owned())}
                         </option>
@@ -1441,12 +1441,15 @@ pub fn DevelopView(app: App) -> impl IntoView {
                     <button class="mini" title="Set exposure, highlights, shadows, whites and blacks for this photo"
                         disabled=move || auto_busy.get()
                         on:click=move |_| run_auto(false, true)>"Auto"</button>
-                    <Show when=move || settings.with(|s| s.process < CURRENT_PROCESS)>
-                        <button class="mini" title="This edit uses process version 1, where Highlights and Shadows bend the global tone curve. Version 2 adjusts them by neighborhood brightness, recovering skies and opening shadows without flattening detail. Updating may change how this photo looks."
+                    <Show when=move || {
+                        let camera = info.with(|i| i.as_ref().is_some_and(|d| d.profile_name.is_some()));
+                        info.with(Option::is_some) && settings.with(|s| s.outdated(camera))
+                    }>
+                        <button class="mini" title="This edit was made with an older version of Safelight's develop, and keeps how it looked. Since version 2, Highlights and Shadows adjust by neighborhood brightness, recovering skies and opening shadows without flattening detail. Since version 3, Safelight's own profile is as bright as Lightroom's default. Updating will change how this photo looks."
                             on:click=move |_| {
-                                last_label.set("Process version 2".into());
+                                last_label.set(format!("Process version {CURRENT_PROCESS}"));
                                 settings.update(|s| s.process = CURRENT_PROCESS);
-                            }>"Update to v2"</button>
+                            }>{format!("Update to v{CURRENT_PROCESS}")}</button>
                     </Show>
                     </span>
                 </h3>

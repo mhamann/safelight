@@ -105,7 +105,7 @@ pub fn attach(
 }
 
 /// Bump when adaptive tone is made differently (part of its cache key).
-const ADAPTIVE: &str = "auto1";
+const ADAPTIVE: &str = "auto2";
 
 /// A photo's adaptive tone ([`safelight_pipeline::auto::adaptive_tone`], at its
 /// as-shot white balance): from memory, the disk cache, or made now (~0.5 s).

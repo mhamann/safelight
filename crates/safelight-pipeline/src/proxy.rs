@@ -16,6 +16,7 @@
 //! "SLPX" version:u8 orientation-applied:u8 reserved:u16
 //! width:u32 height:u32
 //! xyz_to_cam:9×f32 as_shot:3×f32 baseline_exposure:f32 display_referred:u8 pad:3
+//! model_exposure:f32
 //! hi_hash:u64 jpeg_len:u32 | jpeg bytes | zstd(residual: i8 per sample)
 //! ```
 //! All integers little-endian. Pixels are already rotated to display orientation.
@@ -23,14 +24,14 @@
 use crate::develop::{CameraColor, SceneImage};
 
 pub const MAGIC: &[u8; 4] = b"SLPX";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Stops of range below sensor white (camera data is normalized to 1 = white).
 pub const STOPS: f32 = 16.0;
 /// Largest 10-bit code.
 pub const MAX_CODE: u32 = 1023;
 /// Long edge of an editing proxy.
 pub const EDGE: usize = 2560;
-const HEADER_LEN: usize = 4 + 4 + 8 + 9 * 4 + 3 * 4 + 4 + 4 + 8 + 4;
+const HEADER_LEN: usize = 4 + 4 + 8 + 9 * 4 + 3 * 4 + 4 + 4 + 4 + 8 + 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
@@ -141,6 +142,7 @@ fn decode_with(bytes: &[u8], mut each: impl FnMut(usize, u32)) -> Result<ProxyIn
     let as_shot = [r.f32()?, r.f32()?, r.f32()?];
     let baseline_exposure = r.f32()?;
     let [display_referred, _, _, _] = r.take::<4>()?;
+    let model_exposure = r.f32()?;
     let hi_hash = u64::from_le_bytes(r.take()?);
     let jpeg_len = r.u32()? as usize;
     let (jpeg, residual) =
@@ -178,6 +180,7 @@ fn decode_with(bytes: &[u8], mut each: impl FnMut(usize, u32)) -> Result<ProxyIn
             xyz_to_cam,
             as_shot,
             baseline_exposure,
+            model_exposure,
             display_referred: display_referred != 0,
             profile: None,
         },
@@ -346,6 +349,7 @@ pub fn encode(scene: &SceneImage, orientation: u16) -> Result<Vec<u8>, ProxyErro
     }
     out.extend_from_slice(&color.baseline_exposure.to_le_bytes());
     out.extend_from_slice(&[color.display_referred as u8, 0, 0, 0]);
+    out.extend_from_slice(&color.model_exposure.to_le_bytes());
     out.extend_from_slice(&fnv1a(&hi_back).to_le_bytes());
     out.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
     debug_assert_eq!(out.len(), HEADER_LEN);
@@ -384,6 +388,7 @@ mod tests {
                 ],
                 as_shot: [2.1, 1.0, 1.5],
                 baseline_exposure: 0.25,
+                model_exposure: 0.4,
                 display_referred: false,
                 profile: None,
             },

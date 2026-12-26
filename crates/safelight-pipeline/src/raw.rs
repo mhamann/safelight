@@ -13,7 +13,7 @@ use rawler::imgop::{Dim2, Rect};
 use rawler::pixarray::{Color2D, PixF32};
 use rawler::rawimage::RawPhotometricInterpretation;
 use rawler::rawsource::RawSource;
-use rawler::tags::DngTag;
+use rawler::tags::{DngTag, TiffCommonTag};
 use rawler::{Orientation, RawImage};
 
 use crate::color::{self, Mat3};
@@ -54,7 +54,11 @@ pub fn decode(data: Arc<Vec<u8>>, demosaicing: Demosaicing) -> Result<SceneImage
         ));
     }
     let orientation = exif_orientation(decoder.as_ref(), &src, &raw);
-    let mut color = camera_color(&raw, baseline_exposure(decoder.as_ref()));
+    let mut color = camera_color(&raw);
+    match baseline_exposure(decoder.as_ref()) {
+        Some(ev) => color.baseline_exposure = ev,
+        None => color.model_exposure = model_exposure(decoder.as_ref(), &src, &raw),
+    }
     // The camera's profile: embedded (DNG), or Adobe's installed one for the model.
     color.profile = embedded
         .map(Arc::new)
@@ -138,7 +142,7 @@ fn crop_default(raw: &RawImage, rgb: Color2D<f32, 3>, half: bool) -> Color2D<f32
 
 /// DNG `BaselineExposure` lives in the root IFD (rawler's `dng_tags` only covers the raw
 /// IFD); the virtual root also covers formats rawler maps onto DNG tags.
-fn baseline_exposure(decoder: &dyn Decoder) -> f32 {
+fn baseline_exposure(decoder: &dyn Decoder) -> Option<f32> {
     [WellKnownIFD::Root, WellKnownIFD::VirtualDngRootTags]
         .into_iter()
         .filter_map(|wk| decoder.ifd(wk).ok().flatten())
@@ -147,7 +151,126 @@ fn baseline_exposure(decoder: &dyn Decoder) -> f32 {
                 .map(|e| e.value.force_f32(0))
         })
         .filter(|v| v.is_finite() && v.abs() < 8.0)
-        .unwrap_or(0.0)
+}
+
+/// What Safelight's own DNGs start their `Software` with.
+pub const SOFTWARE: &str = "Safelight";
+
+/// The camera's usual exposure ([`crate::baseline`]), for a file that doesn't say. A DNG
+/// without the tag means 0, except the ones Safelight converted before it wrote it.
+fn model_exposure(decoder: &dyn Decoder, src: &RawSource, raw: &RawImage) -> f32 {
+    if let Some(root) = decoder.ifd(WellKnownIFD::Root).ok().flatten()
+        && root.get_entry(DngTag::DNGVersion).is_some()
+        && !root
+            .get_entry(TiffCommonTag::Software)
+            .and_then(|e| e.value.as_string().cloned())
+            .is_some_and(|s| s.starts_with(SOFTWARE))
+    {
+        return 0.0;
+    }
+    let mean = |v: &mut dyn Iterator<Item = f32>| {
+        let (sum, n) = v.fold((0.0, 0.0), |(s, n), x| (s + x, n + 1.0));
+        if n > 0.0 { sum / n } else { 0.0 }
+    };
+    let range = mean(&mut raw.whitelevel.0.iter().map(|w| *w as f32))
+        - mean(&mut raw.blacklevel.levels.iter().map(|b| b.as_f32()));
+    let iso = decoder
+        .raw_metadata(src, &RawDecodeParams::default())
+        .ok()
+        .and_then(|m| m.exif.iso_speed_ratings.map(u32::from).or(m.exif.iso_speed));
+    crate::baseline::exposure(&raw.clean_make, &raw.clean_model, range, iso)
+}
+
+/// `dng` with `BaselineExposure` recorded, so every reader shows it as bright: a new
+/// first directory with the tag, at the end of the file. (rawler's converter has no way
+/// to add one.) `None` when it isn't a TIFF or has the tag already.
+pub fn record_exposure(mut dng: Vec<u8>, ev: f32) -> Option<Vec<u8>> {
+    const TAG: u16 = 50730;
+    const SRATIONAL: u16 = 10;
+    let little = match dng.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let u16_of = |b: [u8; 2]| {
+        if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32_of = |b: [u8; 4]| {
+        if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let b16 = |v: u16| {
+        if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        }
+    };
+    let b32 = |v: u32| {
+        if little {
+            v.to_le_bytes()
+        } else {
+            v.to_be_bytes()
+        }
+    };
+    let first = u32_of(dng.get(4..8)?.try_into().ok()?) as usize;
+    let count = u16_of(dng.get(first..first + 2)?.try_into().ok()?) as usize;
+    let entries_at = first + 2;
+    let entries = dng.get(entries_at..entries_at + count * 12)?.to_vec();
+    let next: [u8; 4] = dng
+        .get(entries_at + count * 12..entries_at + count * 12 + 4)?
+        .try_into()
+        .ok()?;
+    let tag_of = |e: &[u8]| u16_of([e[0], e[1]]);
+    if entries.chunks_exact(12).any(|e| tag_of(e) == TAG) {
+        return None;
+    }
+    if dng.len() % 2 == 1 {
+        dng.push(0);
+    }
+    let value_at = u32::try_from(dng.len()).ok()?;
+    dng.extend(b32((ev * 100.0).round() as i32 as u32));
+    dng.extend(b32(100));
+    let directory_at = u32::try_from(dng.len()).ok()?;
+    let mut new = Vec::with_capacity(12);
+    new.extend(b16(TAG));
+    new.extend(b16(SRATIONAL));
+    new.extend(b32(1));
+    new.extend(b32(value_at));
+    dng.extend(b16(u16::try_from(count + 1).ok()?));
+    // Entries are in tag order.
+    let before = entries
+        .chunks_exact(12)
+        .take_while(|e| tag_of(e) < TAG)
+        .count()
+        * 12;
+    dng.extend(&entries[..before]);
+    dng.extend(&new);
+    dng.extend(&entries[before..]);
+    dng.extend(next);
+    dng[4..8].copy_from_slice(&b32(directory_at));
+    Some(dng)
+}
+
+/// The exposure to record in a DNG converted from this raw file (`None`: it already says,
+/// or can't be read).
+pub fn exposure_to_record(data: Arc<Vec<u8>>) -> Option<f32> {
+    let src = RawSource::new_from_shared_vec(data);
+    let decoder = rawler::get_decoder(&src).ok()?;
+    if baseline_exposure(decoder.as_ref()).is_some() {
+        return None;
+    }
+    let raw = decoder
+        .raw_image(&src, &RawDecodeParams::default(), true)
+        .ok()?;
+    Some(model_exposure(decoder.as_ref(), &src, &raw))
 }
 
 /// Adobe's profile for a camera model if one is installed (looked up once per model).
@@ -173,7 +296,7 @@ fn installed_profile(make: &str, model: &str) -> Option<Arc<crate::dcp::Profile>
     found
 }
 
-fn camera_color(raw: &RawImage, baseline_exposure: f32) -> CameraColor {
+fn camera_color(raw: &RawImage) -> CameraColor {
     let xyz_to_cam: Mat3 = raw
         .color_matrix_find_first([
             Illuminant::D65,
@@ -199,7 +322,8 @@ fn camera_color(raw: &RawImage, baseline_exposure: f32) -> CameraColor {
     CameraColor {
         xyz_to_cam,
         as_shot,
-        baseline_exposure,
+        baseline_exposure: 0.0,
+        model_exposure: 0.0,
         display_referred: false,
         profile: None,
     }
@@ -223,5 +347,44 @@ fn exif_orientation(decoder: &dyn Decoder, src: &RawSource, raw: &RawImage) -> u
         Orientation::Rotate90 => 6,
         Orientation::Transverse => 7,
         Orientation::Rotate270 => 8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A TIFF with one directory of short tags.
+    fn tiff(tags: &[u16]) -> Vec<u8> {
+        let mut b = b"II*\0\x08\0\0\0".to_vec();
+        b.extend((tags.len() as u16).to_le_bytes());
+        for t in tags {
+            b.extend(t.to_le_bytes());
+            b.extend(3u16.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend(7u32.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn exposure_is_recorded_in_tag_order() {
+        let before = tiff(&[256, 50706, 50931]);
+        let b = record_exposure(before.clone(), -0.09).unwrap();
+        assert_eq!(b[8..before.len()], before[8..], "nothing else moves");
+        let at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        let dir = at(4);
+        let tags: Vec<u16> = (0..4)
+            .map(|i| u16::from_le_bytes([b[dir + 2 + i * 12], b[dir + 3 + i * 12]]))
+            .collect();
+        assert_eq!(tags, [256, 50706, 50730, 50931]);
+        let value = at(dir + 2 + 2 * 12 + 8);
+        assert_eq!((at(value) as u32 as i32, at(value + 4)), (-9, 100));
+        assert_eq!(at(dir + 2 + 4 * 12), 0, "no further directory");
+        // Not twice, and not in something else.
+        assert!(record_exposure(b, 0.5).is_none());
+        assert!(record_exposure(b"\xff\xd8\xff\xe0 a JPEG".to_vec(), 0.5).is_none());
+        assert!(record_exposure(tiff(&[256])[..12].to_vec(), 0.5).is_none());
     }
 }

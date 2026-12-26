@@ -353,7 +353,7 @@ impl Catalog {
                 // Every Lightroom photo names a camera profile; on its own that's not
                 // an edit (untouched photos keep Safelight's default look).
                 let untouched = safelight_pipeline::DevelopSettings {
-                    profile: safelight_pipeline::ProfileChoice::Safelight,
+                    profile: safelight_pipeline::ProfileChoice::default(),
                     ..mapped.settings.clone()
                 }
                 .is_default();

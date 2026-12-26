@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use safelight_core::PhotoId;
-use safelight_pipeline::{DevelopSettings, SettingGroups};
+use safelight_pipeline::{DevelopSettings, ProfileChoice, SettingGroups};
 
 use crate::{Catalog, CatalogError, Result, now};
 
@@ -44,8 +44,22 @@ pub(crate) fn to_json(settings: &DevelopSettings) -> Result<String> {
 }
 
 fn parse(json: &str) -> Result<DevelopSettings> {
-    serde_json::from_str(json)
-        .map_err(|e| CatalogError::Invalid(format!("bad develop settings: {e}")))
+    let settings: DevelopSettings = serde_json::from_str(json)
+        .map_err(|e| CatalogError::Invalid(format!("bad develop settings: {e}")))?;
+    // Before process version 3 the default was Safelight's profile: "no edit" as saved
+    // then (a reset, in history) is still no edit, not a choice of that profile.
+    let neutral = !settings.brighter_base()
+        && settings.profile == ProfileChoice::Safelight
+        && DevelopSettings {
+            profile: ProfileChoice::default(),
+            ..settings.clone()
+        }
+        .is_default();
+    Ok(if neutral {
+        DevelopSettings::default()
+    } else {
+        settings
+    })
 }
 
 impl Catalog {
@@ -344,6 +358,50 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::test_util::write_jpeg;
+
+    #[test]
+    fn no_edit_as_saved_before_version_3_is_still_no_edit() {
+        // What a reset left in history when Safelight's profile was the default.
+        let old = DevelopSettings {
+            process: 2,
+            profile: ProfileChoice::Safelight,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse(&to_json(&old).unwrap()).unwrap(),
+            DevelopSettings::default()
+        );
+        // An edit keeps its profile and version, and so does choosing the profile now.
+        for kept in [
+            DevelopSettings {
+                exposure: 3.0,
+                ..old.clone()
+            },
+            DevelopSettings { process: 3, ..old },
+        ] {
+            assert_eq!(parse(&to_json(&kept).unwrap()).unwrap(), kept);
+        }
+    }
+
+    #[test]
+    fn previews_noted_as_out_of_date_are_made_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write_jpeg(&dir.path().join("pics/a.jpg"), 1);
+        write_jpeg(&dir.path().join("pics/b.jpg"), 2);
+        let mut cat = Catalog::open(dir.path().join("c.sqlite")).unwrap();
+        cat.scan(&dir.path().join("pics"), &Default::default(), &mut |_| {})
+            .unwrap();
+        assert!(cat.stale_previews(0, 10).unwrap().is_empty());
+        cat.conn
+            .execute("INSERT INTO stale_previews SELECT id FROM photos", [])
+            .unwrap();
+        let ids = cat.stale_previews(0, 10).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(cat.stale_previews(ids[0], 10).unwrap(), ids[1..]);
+        cat.rebuild_previews(Some(&ids[..1]), &Default::default(), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(cat.stale_previews(0, 10).unwrap(), ids[1..]);
+    }
 
     #[test]
     fn edits_are_stored_with_history_and_reset_cleanly() {

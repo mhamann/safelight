@@ -495,6 +495,47 @@ impl AppState {
             }
         });
     }
+
+    /// Make the previews again that an update made out of date (photos whose default look
+    /// changed), a few at a time in the background. What can't be read now (a computer
+    /// or drive that isn't there) waits for the next start.
+    pub(crate) fn refresh_stale_previews(self: &Arc<Self>) {
+        const BATCH: usize = 16;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let refresh = || -> safelight_catalog::Result<usize> {
+                let mut cat = safelight_catalog::Catalog::open(&state.catalog_path)?;
+                let (mut after, mut rebuilt) = (0, 0);
+                loop {
+                    let ids = cat.stale_previews(after, BATCH)?;
+                    let Some(&last) = ids.last() else {
+                        return Ok(rebuilt);
+                    };
+                    after = last;
+                    let report =
+                        cat.rebuild_previews(Some(&ids), &Default::default(), &mut |_, _| {})?;
+                    for (path, e) in &report.failed {
+                        tracing::warn!("{}: preview not made again: {e}", path.display());
+                    }
+                    rebuilt += report.rebuilt as usize;
+                    if report.rebuilt > 0 {
+                        state.emit(Event::PhotosChanged(cat.grid(
+                            &safelight_core::PhotoFilter {
+                                ids: Some(ids),
+                                include_missing: true,
+                                ..Default::default()
+                            },
+                        )?));
+                    }
+                }
+            };
+            match refresh() {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("made {n} previews again with the current default look"),
+                Err(e) => tracing::error!("making out-of-date previews again: {e}"),
+            }
+        });
+    }
 }
 
 /// `GET /render/{id}?w=1280&s=<settings>`: the photo developed with `s` (or its saved

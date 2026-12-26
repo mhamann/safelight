@@ -9,6 +9,7 @@
 pub mod acr3;
 pub mod adjust;
 pub mod auto;
+pub mod baseline;
 pub mod color;
 pub mod dcp;
 pub mod detail;

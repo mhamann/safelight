@@ -2,7 +2,7 @@
 //!
 //! Message in: `{ req, url }` (request number, proxy URL: a photo's or a region's). Message out, with the pixel
 //! buffer transferred (not copied): `{ req, width, height, color, displayReferred, rgba }`
-//! where `color` is `xyz_to_cam` (9, row-major), `as_shot` (3), `baseline_exposure` (1)
+//! where `color` is `xyz_to_cam` (9, row-major), `as_shot` (3), `baseline_exposure` and `model_exposure` (2)
 //! and `rgba` holds RGBA half floats, plus the tone guide for local highlights/shadows
 //! as `guideWidth`, `guideHeight`, `guide` (interleaved a, b, ha, hb floats) and
 //! `atmosphere` (3 floats); or
@@ -54,7 +54,7 @@ async fn handle(scope: DedicatedWorkerGlobalScope, req: JsValue, url: String) {
                 .flatten()
                 .chain(&c.as_shot)
                 .copied()
-                .chain([c.baseline_exposure])
+                .chain([c.baseline_exposure, c.model_exposure])
                 .collect();
             set(&reply, "width", &info.width.into());
             set(&reply, "height", &info.height.into());

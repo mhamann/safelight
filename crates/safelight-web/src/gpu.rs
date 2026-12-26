@@ -273,7 +273,7 @@ mod worker {
                 .ok_or_else(|| format!("proxy worker: no {k}"))
         };
         let c = Float32Array::new(&get("color", data)).to_vec();
-        if c.len() != 13 {
+        if c.len() != 14 {
             return Err("proxy worker: bad color".into());
         }
         let info = ProxyInfo {
@@ -283,6 +283,7 @@ mod worker {
                 xyz_to_cam: [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]],
                 as_shot: [c[9], c[10], c[11]],
                 baseline_exposure: c[12],
+                model_exposure: c[13],
                 display_referred: get("displayReferred", data).as_bool().unwrap_or(false),
                 profile: None,
             },

@@ -159,11 +159,14 @@ pub struct CameraColor {
     pub as_shot: [f32; 3],
     /// Exposure the camera/converter says to add (DNG `BaselineExposure`), in EV.
     pub baseline_exposure: f32,
+    /// Exposure Camera Raw adds to this camera's files, in EV, when the file doesn't say
+    /// (see [`crate::baseline`]); 0 when it does. Used from process version 3 on.
+    pub model_exposure: f32,
     /// Already-rendered source (JPEG, TIFF...) decoded to linear sRGB: the default look
     /// must leave it unchanged, so no base contrast/saturation is added.
     pub display_referred: bool,
     /// The camera's own profile (embedded in a DNG, or Adobe's for the model), used
-    /// when the edit picks [`ProfileChoice::Camera`].
+    /// with [`ProfileChoice::Camera`] (the default).
     pub profile: Option<std::sync::Arc<Profile>>,
 }
 
@@ -174,8 +177,18 @@ impl CameraColor {
             xyz_to_cam: color::invert(&color::SRGB_TO_XYZ).expect("sRGB matrix is invertible"),
             as_shot: [1.0; 3],
             baseline_exposure: 0.0,
+            model_exposure: 0.0,
             display_referred: true,
             profile: None,
+        }
+    }
+
+    /// The exposure this photo gets before the Exposure slider, in EV.
+    pub fn base_exposure(&self, s: &DevelopSettings) -> f32 {
+        if s.brighter_base() {
+            self.baseline_exposure + self.model_exposure
+        } else {
+            self.baseline_exposure
         }
     }
 }
@@ -230,15 +243,20 @@ pub struct DevelopSettings {
     pub highlight_mode: Highlights,
     /// Process version: which math the sliders mean. 1: Highlights and Shadows bend
     /// the global tone curve. 2: they adjust by neighborhood brightness (local tone
-    /// mapping, see [`crate::local`]). New edits get [`CURRENT_PROCESS`]; edits saved
-    /// before the field existed read as 1 so they keep their look.
+    /// mapping, see [`crate::local`]). 3: Safelight's own profile opens the mid-tones as
+    /// Camera Raw's default curve does, and raws that don't say how much exposure their
+    /// camera needs get it ([`CameraColor::model_exposure`]). New edits get
+    /// [`CURRENT_PROCESS`]; edits saved before the field existed read as 1, so they keep
+    /// their look.
     #[serde(default = "legacy_process")]
     pub process: u32,
     /// Crop and straighten (applied to the displayed photo after develop).
     pub crop: Crop,
     /// Sharpening and noise reduction (applied after develop, scaled to the render).
     pub detail: Detail,
-    /// Whose color rendering: Safelight's, or the camera's profile.
+    /// Whose color rendering: the camera's profile, or Safelight's. (Edits saved before
+    /// the field existed were on Safelight's.)
+    #[serde(default = "legacy_profile")]
     pub profile: ProfileChoice,
     /// A look on the camera profile (Adobe Color...), by name; only with
     /// [`ProfileChoice::Camera`].
@@ -265,19 +283,23 @@ pub struct DevelopSettings {
 /// Color profile: how camera colors become working-space colors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ProfileChoice {
-    /// Safelight's: the camera's color matrix plus a little saturation.
-    #[default]
+    /// Safelight's: the camera's color matrix and a tone curve.
     Safelight,
     /// The camera's profile (Adobe Standard in most DNGs, or Adobe's installed DCP for
     /// the model): Lightroom-like color. Falls back to Safelight's without one.
+    #[default]
     Camera,
 }
 
 /// The process version new edits use.
-pub const CURRENT_PROCESS: u32 = 2;
+pub const CURRENT_PROCESS: u32 = 3;
 
 fn legacy_process() -> u32 {
     1
+}
+
+fn legacy_profile() -> ProfileChoice {
+    ProfileChoice::Safelight
 }
 
 impl Default for DevelopSettings {
@@ -296,7 +318,7 @@ impl Default for DevelopSettings {
             process: CURRENT_PROCESS,
             crop: Crop::FULL,
             detail: Detail::default(),
-            profile: ProfileChoice::Safelight,
+            profile: ProfileChoice::default(),
             look: None,
             lens_correction: false,
             clarity: 0.0,
@@ -311,8 +333,8 @@ impl Default for DevelopSettings {
 }
 
 impl DevelopSettings {
-    /// No adjustments. (The process version doesn't count: with every slider at 0,
-    /// all versions render the same.)
+    /// No adjustments. (The process version doesn't count: an edit that changes nothing
+    /// isn't kept, so the photo gets the current one.)
     pub fn is_default(&self) -> bool {
         let defaults = Self::default();
         Self {
@@ -324,6 +346,29 @@ impl DevelopSettings {
     /// Highlights and Shadows act locally (process version 2 and later).
     pub fn local_tone(&self) -> bool {
         self.process >= 2
+    }
+
+    /// Safelight's own profile and the camera's exposure are as bright as Camera Raw's
+    /// (process version 3 and later).
+    pub fn brighter_base(&self) -> bool {
+        self.process >= 3
+    }
+
+    /// Whether updating to the current process version can change how this edit looks on
+    /// a photo of this kind (`camera_profile`: it has one).
+    pub fn outdated(&self, camera_profile: bool) -> bool {
+        self.process < 2
+            || (self.process < 3 && !(camera_profile && self.profile == ProfileChoice::Camera))
+    }
+
+    /// Choose a profile (and look). Safelight's comes in its current version, unless the
+    /// edit was already on it (then it keeps its look) or has version 1's tone sliders.
+    pub fn choose_profile(&mut self, profile: ProfileChoice, look: Option<crate::look::LookRef>) {
+        if profile == ProfileChoice::Safelight && self.profile != profile && self.process == 2 {
+            self.process = CURRENT_PROCESS;
+        }
+        self.profile = profile;
+        self.look = look;
     }
 
     /// Whether anything must be attached before rendering (detections, a look).
@@ -399,8 +444,8 @@ impl DevelopSettings {
 pub struct SettingGroups {
     pub white_balance: bool,
     pub exposure: bool,
-    /// Contrast, highlights, shadows, whites, blacks (and the process version, which
-    /// says what highlights and shadows mean).
+    /// Contrast, highlights, shadows, whites, blacks (and what they mean: the process
+    /// version).
     pub tone: bool,
     /// Vibrance, saturation, clarity (and the color profile).
     pub presence: bool,
@@ -493,7 +538,23 @@ impl SettingGroups {
             out.shadows = from.shadows;
             out.whites = from.whites;
             out.blacks = from.blacks;
-            out.process = from.process;
+        }
+        // The process version says what the tone sliders mean (1, or 2 and later) and how
+        // Safelight's profile looks (2, or 3): it goes with whichever is taken. A version
+        // 2 edit on the camera's profile looks the same in the current one, which also
+        // gives photos that need it their camera's exposure.
+        let version = match from.process {
+            2 if from.profile == ProfileChoice::Camera => CURRENT_PROCESS,
+            v => v,
+        };
+        let same_sliders = (version >= 2) == (out.process >= 2);
+        let taken = if same_sliders {
+            self.presence
+        } else {
+            self.tone
+        };
+        if taken {
+            out.process = version;
         }
         if self.presence {
             out.vibrance = from.vibrance;
@@ -545,7 +606,10 @@ pub enum Highlights {
     Blend,
 }
 
-/// Safelight's base look for raw files (what slider value 0 means).
+/// Safelight's base look for raw files before process version 3 (what slider value 0
+/// means); the contrast is also how strong the Contrast slider is. From version 3 on,
+/// Camera Raw's default curve ([`crate::acr3`]) takes its place: it opens the mid-tones,
+/// and adds the contrast and saturation these did.
 const RAW_BASE_CONTRAST: f32 = 0.45;
 const RAW_BASE_SATURATION: f32 = 1.12;
 /// Where highlights start rolling off toward white, in linear output units.
@@ -622,7 +686,9 @@ pub fn tone_lut_on(
     profile: Option<&Profile>,
 ) -> Vec<f32> {
     let profile = profile.filter(|_| !display_referred);
-    let base = if display_referred || profile.is_some() {
+    // Safelight's own profile, in its current version.
+    let acr = !display_referred && profile.is_none() && settings.brighter_base();
+    let base = if display_referred || profile.is_some() || acr {
         0.0
     } else {
         RAW_BASE_CONTRAST
@@ -631,7 +697,11 @@ pub fn tone_lut_on(
     let mut lut: Vec<f32> = (0..LUT_SIZE)
         .map(|i| {
             let x = i as f32 / (LUT_SIZE - 1) as f32;
-            let x = profile.map_or(x, |p| p.tone(x));
+            let x = match profile {
+                Some(p) => p.tone(x),
+                None if acr => crate::acr3::acr3(x),
+                None => x,
+            };
             tone(color::srgb_encode(x), settings, strength).clamp(0.0, 1.0)
         })
         .collect();
@@ -772,7 +842,13 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
     let adjusted;
     let s = match &look {
         Some(l) => {
-            let tone = s.look.as_ref().and_then(|r| r.tone.0);
+            let mut tone = s.look.as_ref().and_then(|r| r.tone.0);
+            // Made for the current version's exposure.
+            if let Some(t) = &mut tone
+                && !s.brighter_base()
+            {
+                t.exposure += color.model_exposure;
+            }
             adjusted = l.adjust_for(s, look_amount, tone);
             &adjusted
         }
@@ -791,7 +867,8 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
     } else {
         [1.0; 3]
     };
-    let gain = 2f32.powf(s.exposure + color.baseline_exposure);
+    let log_gain = s.exposure + color.base_exposure(s);
+    let gain = 2f32.powf(log_gain);
     let profile = match (s.profile, &color.profile) {
         (ProfileChoice::Camera, Some(p)) => {
             let kelvin = match s.white_balance {
@@ -812,7 +889,7 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         .unwrap_or(color::IDENTITY)
         .map(|r| r.map(|v| v * gain));
     // A camera profile carries its own saturation.
-    let base_saturation = if color.display_referred || profile.is_some() {
+    let base_saturation = if color.display_referred || profile.is_some() || s.brighter_base() {
         1.0
     } else {
         RAW_BASE_SATURATION
@@ -855,7 +932,7 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
         grading: s.color_grading.plan(),
         masks: crate::masks::MaskPlan::new(&s.masks),
         guide_luma: local::guide_luma(color),
-        log_gain: s.exposure + color.baseline_exposure,
+        log_gain,
         luma: color::REC2020_TO_XYZ[1],
         profile,
         prophoto_to_working,
@@ -897,7 +974,7 @@ pub fn plan(color: &CameraColor, s: &DevelopSettings) -> RenderPlan {
                     .collect();
                 LocalTone {
                     luma: local::guide_luma(color),
-                    log_gain: s.exposure + color.baseline_exposure,
+                    log_gain,
                     shadows,
                     highlights,
                     clarity,
@@ -1277,6 +1354,7 @@ mod tests {
             xyz_to_cam: color::invert(&color::SRGB_TO_XYZ).unwrap(),
             as_shot,
             baseline_exposure: 0.0,
+            model_exposure: 0.0,
             display_referred: false,
             profile: None,
         }
@@ -1348,8 +1426,8 @@ mod tests {
             "{p:?}"
         );
         assert!(
-            (90..150).contains(&p[1]),
-            "18% gray should land mid-scale, got {p:?}"
+            (155..180).contains(&p[1]),
+            "18% gray should land where Camera Raw puts it, got {p:?}"
         );
 
         // A warm cast with matching as-shot multipliers comes out neutral.
@@ -1405,7 +1483,7 @@ mod tests {
     fn tone_sliders_move_their_tones_in_the_right_direction() {
         let base = DevelopSettings::default();
         let at = |s: &DevelopSettings, v: f32| render16([v; 3], s)[1];
-        let (deep, shadow, bright, top) = (0.004, 0.03, 0.5, 0.9);
+        let (deep, shadow, bright, top) = (0.004, 0.03, 0.4, 0.6);
         let check = |name: &str, s: DevelopSettings, tone: f32, other: f32| {
             let up = at(&s, tone) - at(&base, tone);
             let elsewhere = (at(&s, other) - at(&base, other)).abs();
@@ -1503,6 +1581,7 @@ mod tests {
             ],
             as_shot: [2.0, 1.0, 1.6],
             baseline_exposure: 0.0,
+            model_exposure: 0.0,
             display_referred: false,
             profile: None,
         };
@@ -1578,6 +1657,7 @@ mod tests {
             xyz_to_cam,
             as_shot: [2.0, 1.0, 1.6],
             baseline_exposure: 0.3,
+            model_exposure: 0.0,
             display_referred: false,
             profile: None,
         };
@@ -1595,7 +1675,7 @@ mod tests {
             wb,
         )
         .map(|v| v * gain);
-        let sat = RAW_BASE_SATURATION * 1.16;
+        let sat = 1.16;
         let y = color::rec2020_luminance(w);
         let w = w.map(|c| y + sat * (c - y));
         let out = color::apply(
@@ -1707,8 +1787,10 @@ mod tests {
 
     #[test]
     fn exposure_brightens_by_stops() {
+        // (Version 2's base is a straight line without its contrast.)
         let s0 = DevelopSettings {
             contrast: -100.0,
+            process: 2,
             ..Default::default()
         };
         let s1 = DevelopSettings {
@@ -1736,12 +1818,16 @@ mod tests {
             ..Default::default()
         };
         assert!(blank_v1.is_default());
-        // Without highlights/shadows, versions render identically.
+        // They were on Safelight's profile.
+        assert_eq!(old.profile, ProfileChoice::Safelight);
+        assert_eq!(DevelopSettings::default().profile, ProfileChoice::Camera);
+        // Without highlights/shadows, versions 1 and 2 render identically.
         let scene = textured_bright_scene();
         let s2 = DevelopSettings {
             exposure: 0.7,
             contrast: 30.0,
             whites: -20.0,
+            process: 2,
             ..Default::default()
         };
         let s1 = DevelopSettings {
@@ -1752,6 +1838,87 @@ mod tests {
         // Sync/presets carry the process version with the tone group.
         let merged = SettingGroups::default().apply(&blank_v1, &DevelopSettings::default());
         assert_eq!(merged.process, 1);
+    }
+
+    #[test]
+    fn version_3_brightens_the_base_and_leaves_older_edits_alone() {
+        let mut scene = flat([0.1; 3], [1.0; 3]);
+        scene.color.model_exposure = 0.25;
+        let at = |scene: &SceneImage, process| {
+            let s = DevelopSettings {
+                process,
+                ..Default::default()
+            };
+            render_srgb16(scene, &s).get_pixel(0, 0).0[1] as f32 / 65535.0
+        };
+        let (old, new) = (at(&scene, 2), at(&scene, 3));
+        let ev = (color::srgb_decode(new) / color::srgb_decode(old)).log2();
+        assert!(ev > 1.0, "only {ev} EV brighter");
+        // The camera's exposure is part of that, and only of that.
+        scene.color.model_exposure = 0.0;
+        assert_eq!(at(&scene, 2), old);
+        assert!(at(&scene, 3) < new);
+        // On a camera profile, only the exposure differs.
+        scene.color.profile = Some(std::sync::Arc::new(test_profile()));
+        assert_eq!(at(&scene, 2), at(&scene, 3));
+        scene.color.model_exposure = 0.25;
+        assert!(at(&scene, 3) > at(&scene, 2));
+    }
+
+    #[test]
+    fn the_process_version_goes_with_what_is_copied() {
+        let with = |process, profile| DevelopSettings {
+            process,
+            profile,
+            contrast: 10.0,
+            ..Default::default()
+        };
+        use ProfileChoice::{Camera, Safelight};
+        let groups = |tone, presence| SettingGroups {
+            tone,
+            presence,
+            ..SettingGroups::default()
+        };
+        let version = |g: SettingGroups, from: &DevelopSettings, onto: &DevelopSettings| {
+            g.apply(from, onto).process
+        };
+        let new = DevelopSettings::default();
+        // A Lightroom-like look from before version 3 doesn't darken a new photo.
+        assert_eq!(version(groups(true, true), &with(2, Camera), &new), 3);
+        assert_eq!(version(groups(false, true), &with(2, Camera), &new), 3);
+        // An old Safelight look is copied as it looks.
+        assert_eq!(version(groups(true, true), &with(2, Safelight), &new), 2);
+        assert_eq!(version(groups(false, true), &with(2, Safelight), &new), 2);
+        // Only the tone sliders: the base stays the photo's own...
+        assert_eq!(version(groups(true, false), &new, &with(2, Safelight)), 2);
+        assert_eq!(version(groups(true, false), &with(2, Safelight), &new), 3);
+        // ...unless they mean something else.
+        assert_eq!(version(groups(true, false), &with(1, Safelight), &new), 1);
+        assert_eq!(version(groups(true, false), &new, &with(1, Safelight)), 3);
+        // Choosing Safelight's profile gives today's; staying on it changes nothing.
+        let mut s = with(2, Camera);
+        s.choose_profile(Safelight, None);
+        assert_eq!((s.process, s.profile), (3, Safelight));
+        let mut s = with(2, Safelight);
+        s.choose_profile(Safelight, None);
+        assert_eq!(s.process, 2);
+        // Updating is offered where it would change something.
+        assert!(with(2, Safelight).outdated(true) && with(2, Camera).outdated(false));
+        assert!(!with(2, Camera).outdated(true) && !with(3, Safelight).outdated(true));
+    }
+
+    fn test_profile() -> Profile {
+        Profile {
+            name: "Test".into(),
+            temperature1: 2856.0,
+            temperature2: 6504.0,
+            forward1: Some(color::IDENTITY),
+            forward2: None,
+            hue_sat1: None,
+            hue_sat2: None,
+            look: None,
+            tone_curve: Vec::new(),
+        }
     }
 
     /// Left half dark, right half bright, both with fine texture.
